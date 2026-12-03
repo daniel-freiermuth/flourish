@@ -69,6 +69,16 @@ pub struct Workspace {
     pub session: PathBuf,
     /// The repo clone `tree` is a worktree of.
     pub clone: PathBuf,
+    /// Files outside `root` this run's worker writes, all in one
+    /// directory (`<work_root>/out`): its sandbox shows it these and no
+    /// other file there (`crate::sandbox`). Empty unless the job names
+    /// some ([`Self::writing`]).
+    pub outputs: Vec<PathBuf>,
+    /// The repo whose clone it is, when the workspace was named from its
+    /// clone's permit ([`Self::in_clone`], [`Self::of_repo`]): what keys
+    /// the sandbox home layer a worker here gets (`crate::sandbox`), so
+    /// only a workspace that knows it can run a worker.
+    pub repo_id: Option<i64>,
 }
 
 impl Workspace {
@@ -80,7 +90,25 @@ impl Workspace {
             session: root.join("session"),
             root,
             clone: clone.to_owned(),
+            outputs: Vec::new(),
+            repo_id: None,
         }
+    }
+
+    /// This workspace, of repo `repo_id`'s clone ([`Self::repo_id`]).
+    #[must_use]
+    pub const fn of_repo(mut self, repo_id: i64) -> Self {
+        self.repo_id = Some(repo_id);
+        self
+    }
+
+    /// This workspace, for a run whose worker also writes `output`, a
+    /// file outside it ([`Self::outputs`]).
+    #[must_use]
+    pub fn writing(&self, output: PathBuf) -> Self {
+        let mut ws = self.clone();
+        ws.outputs.push(output);
+        ws
     }
 
     /// Chain `origin_id`'s workspace in `clone`: how every function that
@@ -88,7 +116,7 @@ impl Workspace {
     /// under, so the tree they change and the clone they hold are one by
     /// construction.
     pub fn in_clone(work_root: &Path, clone: &CloneRef, origin_id: i64) -> Self {
-        Self::for_chain(work_root, clone.dir(), origin_id)
+        Self::for_chain(work_root, clone.dir(), origin_id).of_repo(clone.repo_id())
     }
 
     /// The per-repo cargo build cache a worker compiles into.
@@ -198,6 +226,37 @@ fn missing_worktrees(porcelain: &str) -> impl Iterator<Item = &str> {
         .filter(|p| !Path::new(p).exists())
 }
 
+/// Lock every tree of the daemon's (under `work_root`, as given or as
+/// resolved) in the held clone that is there and not locked yet: a tree
+/// made before trees were added locked ([`add_tree`]), which a worker's
+/// `git worktree prune` would deregister while it is hidden from that
+/// worker. A tree a worker made elsewhere is not the daemon's to lock.
+fn lock_trees(hold: &CloneHold, work_root: &Path) {
+    let (rc, out) = hold.git(&["worktree", "list", "--porcelain", "-z"], GIT_TIMEOUT_S);
+    if rc != 0 {
+        return;
+    }
+    let roots: Vec<PathBuf> = [Some(work_root.to_owned()), work_root.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+        .collect();
+    // Records end in an empty field: a NUL after the last one's NUL.
+    for record in out.split("\0\0") {
+        let fields: Vec<&str> = record.split('\0').collect();
+        let Some(path) = fields.iter().find_map(|f| f.strip_prefix("worktree ")) else {
+            continue;
+        };
+        // `locked`, or `locked <reason>`.
+        let locked = fields.iter().any(|f| f.starts_with("locked"));
+        let ours = roots.iter().any(|root| Path::new(path).starts_with(root));
+        // One whose directory is gone too: `prune_worktrees` unlocks it
+        // again before it prunes.
+        if ours && !locked {
+            hold.git(&["worktree", "lock", path], GIT_TIMEOUT_S);
+        }
+    }
+}
+
 /// `git fetch origin <refs>` into the held clone, then, with
 /// `housekeeping`, the housekeeping git would have run after it, both on
 /// the caller's blocking thread and so both inside the hold.
@@ -271,12 +330,10 @@ fn disable_auto_maintenance(hold: &CloneHold) -> (i32, String) {
 /// a worker's commit would still start detached maintenance under the
 /// next holder.
 ///
-/// Only the daemon's own clones (`<work_root>/repos/repo-<id>`): a repo
-/// row whose path names the operator's own checkout (kept by migration
-/// 007) keeps the operator's config. Best effort per clone, as the sweep
-/// is: a clone whose config cannot be written is logged.
-pub async fn quiet_clones(lane: &mut Lane, work_root: &Path) -> sqlx::Result<()> {
-    let repos_dir = work_root.join("repos");
+/// Every clone is hunter's own (`Store::clone_dir`). Best effort per
+/// clone, as the sweep is: a clone whose config cannot be written is
+/// logged.
+pub async fn quiet_clones(lane: &mut Lane) -> sqlx::Result<()> {
     for repo_id in lane.store().clone_ids().await? {
         let permit = match lane.lock_clone(repo_id).await {
             Ok(permit) => permit,
@@ -284,9 +341,6 @@ pub async fn quiet_clones(lane: &mut Lane, work_root: &Path) -> sqlx::Result<()>
             Err(CloneLockError::NoRepo(_)) => continue,
             Err(CloneLockError::Db(e)) => return Err(e),
         };
-        if !own_clone(&repos_dir, repo_id, permit.clone_dir()) {
-            continue;
-        }
         let (rc, out) = permit
             .blocking(disable_auto_maintenance)
             .await
@@ -302,20 +356,21 @@ pub async fn quiet_clones(lane: &mut Lane, work_root: &Path) -> sqlx::Result<()>
     Ok(())
 }
 
-/// Whether `dir`, the directory repo `repo_id`'s row names, is the
-/// daemon's own clone `<repos_dir>/repo-<id>`, as the filesystem resolves
-/// both. A repo row whose path names the operator's own checkout (kept by
-/// migration 007) is not, and neither is a clone not made yet.
-fn own_clone(repos_dir: &Path, repo_id: i64, dir: &Path) -> bool {
-    std::fs::canonicalize(Store::repo_dir(repos_dir, repo_id))
-        .is_ok_and(|own| std::fs::canonicalize(dir).is_ok_and(|dir| dir == own))
-}
-
 /// The commit `rev` names in `clone` (or one of its trees), or `None`.
 pub fn resolve(clone: &Path, rev: &str) -> Option<String> {
     let (rc, out) = Unheld::Commit { rev }.run(clone, GIT_TIMEOUT_S);
     let sha = out.trim();
     (rc == 0 && !sha.is_empty()).then(|| sha.to_owned())
+}
+
+/// The commit a tree made from `spec` in `clone` would be at, as
+/// [`create`] resolves it, or `None` when it does not resolve (which
+/// [`create`] then reports).
+pub fn tree_commit(clone: &Path, spec: &TreeSpec) -> Option<String> {
+    match spec {
+        TreeSpec::Detached { at } | TreeSpec::Branch { at, .. } => resolve(clone, at),
+        TreeSpec::PrHead { head_ref } => resolve(clone, &format!("origin/{head_ref}")),
+    }
 }
 
 /// Make chain `origin_id`'s workspace in the held clone, and return the
@@ -362,10 +417,16 @@ fn add_tree(permit: &CloneHold, tree: &Path, spec: &TreeSpec) -> Result<String, 
             .ok_or_else(|| format!("{rev} does not resolve to a commit"))
     };
     let git = |args: &[&str]| permit.git(args, GIT_TIMEOUT_S);
+    // Every tree is added locked: the clone's `.git` is shared by every
+    // chain's tree and a worker's git writes into it, but each worker sees
+    // only its own tree, so the others are missing to it and its
+    // `git worktree prune` (or a `gc`) would deregister them. Prune skips
+    // a locked registration; [`release_tree`] removes it with a double
+    // `--force`.
     match spec {
         TreeSpec::Detached { at } => {
             let at = commit(at)?;
-            let (rc, out) = git(&["worktree", "add", "--detach", &t, &at]);
+            let (rc, out) = git(&["worktree", "add", "--lock", "--detach", &t, &at]);
             if rc != 0 {
                 return Err(failed("worktree add", &out));
             }
@@ -373,7 +434,7 @@ fn add_tree(permit: &CloneHold, tree: &Path, spec: &TreeSpec) -> Result<String, 
         }
         TreeSpec::Branch { name, at } => {
             let at = commit(at)?;
-            let add = || git(&["worktree", "add", "-b", name, &t, &at]);
+            let add = || git(&["worktree", "add", "--lock", "-b", name, &t, &at]);
             let (rc, _) = add();
             if rc == 0 {
                 return Ok(at);
@@ -389,6 +450,8 @@ fn add_tree(permit: &CloneHold, tree: &Path, spec: &TreeSpec) -> Result<String, 
             // PR is `pr_open` and never re-enters `fix`. A tree half-made
             // by the failed attempt is removed first, or the retry's add
             // would fail on the directory instead.
+            // The job lane makes trees, and runs no worker while it does,
+            // so no worker's own registration is pruned here.
             let _ = std::fs::remove_dir_all(tree);
             prune_worktrees(permit);
             git(&["branch", "-D", name]);
@@ -401,7 +464,7 @@ fn add_tree(permit: &CloneHold, tree: &Path, spec: &TreeSpec) -> Result<String, 
         TreeSpec::PrHead { head_ref } => {
             let remote = format!("origin/{head_ref}");
             let sha = commit(&remote)?;
-            let (rc, out) = git(&["worktree", "add", "--detach", &t, &sha]);
+            let (rc, out) = git(&["worktree", "add", "--lock", "--detach", &t, &sha]);
             if rc != 0 {
                 return Err(failed("worktree add", &out));
             }
@@ -469,24 +532,45 @@ fn stray_tree_branches(hold: &CloneHold, work_root: &Path) -> Vec<i64> {
 /// it are [`release_if_idle`] and [`sweep`], which do, and [`create`]
 /// undoing its own work. A missing tree is not an error; a tree git will
 /// not remove (a clone that is gone, a corrupt registration) is deleted
-/// outright and its registration pruned, since the chain is finished
-/// either way. `clone` is `None` for a chain whose repo is gone: there is
-/// no registration left to remove, only the directory.
+/// outright, since the chain is finished either way. The tree is locked
+/// ([`add_tree`]), so `worktree remove` takes a double `--force`; a
+/// registration left without its directory is unlocked, for the next
+/// prune to drop, rather than pruned here: a prune drops every registration
+/// whose directory is missing, a live worker's own included
+/// ([`prune_worktrees`], run only where none is). `clone` is `None` for a
+/// chain whose repo is gone: there is no registration left to remove,
+/// only the directory.
 fn release_tree(clone: Option<&CloneHold>, tree: &Path) {
+    // The chain's `/tmp` goes with its tree: each run clears it, and a run
+    // cut short by a dead daemon leaves it to this.
+    if let Some(root) = tree.parent()
+        && let Err(e) = crate::sandbox::clear_scratch(root)
+    {
+        tracing::warn!(
+            "clearing {}: {e}",
+            crate::sandbox::scratch_dir(root).display()
+        );
+    }
     // Git only when the clone is really there: `git -C <missing>` fails,
-    // and nothing would be left to prune.
+    // and nothing would be left to remove.
     let clone = clone.filter(|p| p.clone_dir().is_dir());
+    let t = tree.to_string_lossy();
     if tree.exists() {
         if let Some(p) = clone {
-            let t = tree.to_string_lossy();
-            p.git(&["worktree", "remove", "--force", &t], GIT_TIMEOUT_S);
+            p.git(
+                &["worktree", "remove", "--force", "--force", &t],
+                GIT_TIMEOUT_S,
+            );
         }
         if tree.exists() {
             let _ = std::fs::remove_dir_all(tree);
         }
     }
     if let Some(p) = clone {
-        prune_worktrees(p);
+        // Gone now, whether git removed it or not: no lock is left to keep
+        // a prune from dropping its registration (an error when git
+        // removed it, as it has no registration left).
+        p.git(&["worktree", "unlock", &t], GIT_TIMEOUT_S);
         // The tree's private branch, if it had one: no other tree holds
         // it, and a missing branch is no error.
         p.git(&["branch", "-D", &tree_branch(tree)], GIT_TIMEOUT_S);
@@ -663,14 +747,22 @@ impl ScanTree {
 
 /// Make the scan tree at `path` in the held clone, first removing any
 /// leftover of an interrupted scan: same owner, same purpose, and the
-/// caller's lease says no scan is using it.
+/// caller's lease says no scan is using it. Added locked, as every tree
+/// ([`add_tree`]); with a double `--force`, which also takes the path
+/// over from a leftover registration whose directory is gone (only this
+/// path's, unlike a prune, which would drop a live worker's own).
 fn make_scan_tree(hold: &CloneHold, path: &Path, at: &str) -> Result<(), String> {
     discard_scan_tree(hold, path);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let p = path.to_string_lossy();
-    let (rc, out) = hold.git(&["worktree", "add", "--detach", &p, at], GIT_TIMEOUT_S);
+    let (rc, out) = hold.git(
+        &[
+            "worktree", "add", "--force", "--force", "--lock", "--detach", &p, at,
+        ],
+        GIT_TIMEOUT_S,
+    );
     if rc != 0 {
         discard_scan_tree(hold, path);
         return Err(format!(
@@ -686,14 +778,19 @@ fn scan_tree_path(work_root: &Path, repo_id: i64) -> PathBuf {
     scan_root(work_root).join(format!("repo-{repo_id}"))
 }
 
+/// Remove the scan tree at `path` from the held clone, as
+/// [`release_tree`] removes a chain's: no prune.
 fn discard_scan_tree(permit: &CloneHold, path: &Path) {
+    let p = path.to_string_lossy();
     if path.exists() {
-        let p = path.to_string_lossy();
-        permit.git(&["worktree", "remove", "--force", &p], GIT_TIMEOUT_S);
+        permit.git(
+            &["worktree", "remove", "--force", "--force", &p],
+            GIT_TIMEOUT_S,
+        );
         let _ = std::fs::remove_dir_all(path);
     }
     if permit.clone_dir().is_dir() {
-        prune_worktrees(permit);
+        permit.git(&["worktree", "unlock", &p], GIT_TIMEOUT_S);
     }
 }
 
@@ -765,12 +862,16 @@ pub struct SweepReport {
 ///     sweep before it stops, and each clone may take minutes. Everything
 ///     in a clone that git does not track is cache: cargo's `target/`
 ///     (every worker compiles into it, see [`Workspace::build_cache`]),
-///     Gradle's `.gradle/` and `build/`, whatever the next tool leaves.
-///     When it takes more than the cap on disk, `git clean -ffdx` removes
-///     all of it (tracked files are untouched, and so is a legacy
-///     `NOTES.md` the notes migration left behind), and the next build starts
-///     cold. Only the daemon's own clones (`<work_root>/repos/repo-<id>`),
-///     never a repo row's path naming the operator's checkout; and never
+///     Gradle's `.gradle/` and `build/`, whatever the next tool leaves;
+///     and so is the repo's sandbox home layer
+///     (`<work_root>/homes/repo-<id>`, `crate::sandbox`), what its
+///     workers left in their home and the caches overlaid on it. When
+///     the two take more than the cap on disk together, `git clean
+///     -ffdx` removes all of the clone's (tracked files are untouched,
+///     and so is a legacy `NOTES.md` the notes migration left behind),
+///     the layer goes, and the next build starts cold. Each clone is the
+///     daemon's own (`<work_root>/repos/repo-<id>`, a symlink followed),
+///     never a checkout a repo row's `path` names; and never
 ///     while a chain of the repo holds a [`TreeLease`], since its worker
 ///     may be building into the clone. The lease is taken under the same
 ///     permit, so none appears while the step runs, and no worker runs
@@ -884,6 +985,10 @@ async fn sweep_chains(
                 let _ = std::fs::remove_dir_all(&ws.root);
             }
         };
+        // A tree of a chain whose repo once named a checkout elsewhere is
+        // no worktree of the clone: `worktree remove` in the clone finds
+        // nothing to remove and the directory, hunter's, goes; no git runs
+        // in that checkout.
         match &permit {
             Some(p) => p.blocking(move |hold| release(Some(hold))).await?,
             None => crate::child::spawn_blocking(move || release(None)).await?,
@@ -1017,7 +1122,6 @@ async fn prune_clones_and_scans(
     report: &mut SweepReport,
 ) -> anyhow::Result<()> {
     let store = lane.store().clone();
-    let repos_dir = work_root.join("repos");
     let mut scans: BTreeSet<PathBuf> = child_dirs(&scan_root(work_root)).into_iter().collect();
     for repo_id in store.clone_ids().await? {
         let permit = match lane.lock_clone(repo_id).await {
@@ -1029,14 +1133,13 @@ async fn prune_clones_and_scans(
         let scan = scan_tree_path(work_root, repo_id);
         scans.remove(&scan);
         let leased = store.clones().scan_leased(repo_id);
-        // Under the permit, as every chain lease is taken.
+        // Under the permit, as every chain lease is taken: a worker of the
+        // repo runs only under its chain's lease.
+        let idle = store.clones().repo_chain_leases(repo_id) == 0;
         let cap = caches
-            .filter(|caches| {
-                !*caches.shutdown.borrow()
-                    && own_clone(&repos_dir, repo_id, permit.clone_dir())
-                    && store.clones().repo_chain_leases(repo_id) == 0
-            })
+            .filter(|caches| !*caches.shutdown.borrow() && idle)
             .map(|caches| caches.bytes);
+        let layer = crate::sandbox::home_layer(work_root, repo_id);
         let root = work_root.to_owned();
         let (cleared, strays) = permit
             .blocking(move |hold| {
@@ -1046,9 +1149,18 @@ async fn prune_clones_and_scans(
                 if !hold.clone_dir().is_dir() {
                     return (None, Vec::new());
                 }
-                prune_worktrees(hold);
+                lock_trees(hold, &root);
+                // Not while a worker of the repo may run: a worktree it
+                // added in its own `/tmp` or `$HOME` is missing to the
+                // daemon, and a prune would deregister it under the worker.
+                if idle {
+                    prune_worktrees(hold);
+                }
                 let strays = stray_tree_branches(hold, &root);
-                (cap.and_then(|cap| clear_build_caches(hold, cap)), strays)
+                (
+                    cap.and_then(|cap| clear_build_caches(hold, cap, &layer)),
+                    strays,
+                )
             })
             .await?;
         if let Some(bytes) = cleared {
@@ -1093,9 +1205,10 @@ async fn prune_clones_and_scans(
 }
 
 /// Step (f) of [`sweep`] in the held clone: when what git does not track
-/// there takes more than `cap_bytes` on disk, `git clean -ffdx` it all.
-/// The bytes cleared, or `None` when the clone was within the cap or the
-/// step failed (logged).
+/// there (only in the daemon's `own` clone) and the repo's home `layer`
+/// take more than `cap_bytes` on disk together, `git clean -ffdx` the
+/// clone (only an own one) and remove the layer. The bytes cleared, or
+/// `None` when within the cap or the step failed (logged).
 ///
 /// `ls-files --others` without `--exclude-standard` lists ignored files
 /// too, and `--directory` names a wholly untracked directory once instead
@@ -1107,7 +1220,8 @@ async fn prune_clones_and_scans(
 /// `server::migrate_repo_notes` leaves in place whenever it cannot move it
 /// safely. It is neither counted nor cleared: the same anchored pattern
 /// goes to `ls-files --exclude` and to `clean -e`, which `-x` still obeys.
-fn clear_build_caches(hold: &CloneHold, cap_bytes: u64) -> Option<u64> {
+/// The clone is hunter's own (`Store::clone_dir`), maybe through a link.
+fn clear_build_caches(hold: &CloneHold, cap_bytes: u64, layer: &Path) -> Option<u64> {
     let clone = hold.clone_dir();
     let keep = format!("/{}", Store::LEGACY_NOTES);
     let (rc, out) = hold.git(
@@ -1132,7 +1246,12 @@ fn clear_build_caches(hold: &CloneHold, cap_bytes: u64) -> Option<u64> {
     // which the output carries after stdout.
     let mut entries: Vec<&str> = out.split('\0').collect();
     entries.pop();
-    let size = allocated_bytes(entries.iter().map(|e| clone.join(e)));
+    let size = allocated_bytes(
+        entries
+            .iter()
+            .map(|e| clone.join(e))
+            .chain(std::iter::once(layer.to_owned())),
+    );
     if size <= cap_bytes {
         return None;
     }
@@ -1145,8 +1264,15 @@ fn clear_build_caches(hold: &CloneHold, cap_bytes: u64) -> Option<u64> {
         );
         return None;
     }
+    // No worker has it mounted: none runs without a chain lease, and the
+    // step runs only while the repo has none.
+    if let Err(e) = crate::sandbox::remove_layer(layer) {
+        tracing::warn!("sweep: removing the home layer {}: {e}", layer.display());
+        return None;
+    }
     tracing::info!(
-        "sweep: repo {}: cleared {size} bytes of untracked build caches (cap {cap_bytes} bytes)",
+        "sweep: repo {}: cleared {size} bytes of untracked build caches and its home layer \
+         (cap {cap_bytes} bytes)",
         hold.repo_id()
     );
     Some(size)
@@ -1197,22 +1323,26 @@ fn legacy_wt_name(kind: JobKind, finding_id: Option<i64>) -> Option<String> {
     finding_id.map(|fid| format!("{prefix}{fid}"))
 }
 
-/// Remove a worktree whose owning clone is not known: ask it for its
-/// clone, let git unregister it there if `held` holds that clone, and
-/// delete whatever is left -- including a half-removed leftover with no
-/// `.git` entry at all.
+/// Remove a worktree whose owning clone is not known: find its clone by
+/// its gitfile ([`crate::clones::gitfile_clone`], read without git), let
+/// git unregister it there if `held` holds that clone, and delete
+/// whatever is left -- including a half-removed leftover with no `.git`
+/// entry at all.
 ///
 /// The clone could be any repo's, so the caller holds every one it knows.
-/// One it does not hold (a clone no repo row names) is never changed: the
-/// directory still goes, and its registration is left for git to drop as
-/// prunable from a clone whose permit someone holds.
+/// One it does not hold (a checkout elsewhere, a clone no repo row names)
+/// is never changed and no git runs there: the directory still goes, and
+/// its registration is left for git to drop as prunable.
 fn remove_legacy_tree(held: &[CloneHold], path: &Path) {
     let p = path.to_string_lossy();
-    if path.join(".git").exists()
-        && let Some(clone) = crate::clones::clone_of_tree(path)
+    if let Some(clone) = crate::clones::gitfile_clone(path)
         && let Some(hold) = held.iter().find(|h| h.is_clone(&clone))
     {
-        hold.git(&["worktree", "remove", "--force", &p], GIT_TIMEOUT_S);
+        // A double `--force`: the sweep may have locked it ([`lock_trees`]).
+        hold.git(
+            &["worktree", "remove", "--force", "--force", &p],
+            GIT_TIMEOUT_S,
+        );
     }
     if path.exists() {
         let _ = std::fs::remove_dir_all(path);

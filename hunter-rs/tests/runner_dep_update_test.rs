@@ -76,7 +76,7 @@ impl Rig {
         )
         .unwrap();
         let mut cfg = support::load_config(dir.path());
-        cfg.work_root = dir.subdir("work_root");
+        cfg.work_root = dir.path().to_owned();
         let model_ran = Arc::new(AtomicBool::new(false));
         // The AI scan, when one runs: it finds nothing to update, a valid
         // and empty answer.

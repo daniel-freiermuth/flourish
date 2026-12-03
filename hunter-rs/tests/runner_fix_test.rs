@@ -53,6 +53,8 @@ async fn fixture_on(label: &str, url: &str, forge: ForgeName) -> Fixture {
         .unwrap();
     let repo_dir = hunter::store::Store::repo_dir(&repos_root, rid);
     std::fs::rename(&repo.work, &repo_dir).unwrap();
+    // The row names a checkout elsewhere, which hunter never looks at.
+    support::point_row_elsewhere(&db, rid, &repo_dir).await;
     // No test reaches a forge. A push or `ls-remote` to the repo's URL that
     // a test does not route ([`route_push`]) lands on a path that does not
     // exist, failing at once and offline, as a refusing forge would. Keyed
@@ -112,7 +114,7 @@ async fn fixture_on(label: &str, url: &str, forge: ForgeName) -> Fixture {
     let playbooks = dir.subdir("playbooks");
     std::fs::write(playbooks.join("fix.md"), "fix {{WORKTREE}}\n").unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     Fixture {
         _dir: dir,
         cfg,
@@ -210,6 +212,8 @@ async fn clean_repo_runs_the_fix() {
     .unwrap();
 
     assert_eq!(summary.outcome.as_deref(), Some("rejected"));
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    support::assert_repo_elsewhere_untouched(&f.store, rid);
 }
 
 /// A cycle hands a queued finding to the fix runner: the same fix as
@@ -3419,7 +3423,7 @@ const LIB: &str = "lib";
 /// submodule [`LIB`] of the fixture's `main`, at the newer one, and publish
 /// it: every fix tree has it to check out.
 fn vendor_lib(f: &Fixture) {
-    let lib = f.cfg.work_root.with_file_name("lib-origin");
+    let lib = f.cfg.work_root.join("lib-origin");
     std::fs::create_dir(&lib).unwrap();
     git(&lib, &["init", "-q"]);
     for text in ["one", "two"] {
@@ -6640,11 +6644,15 @@ async fn bystander_on_gitlab(f: &Fixture) -> &'static str {
         .add_repo("other", gitlab, &repos_root, "main", ForgeName::Gitlab)
         .await
         .unwrap();
-    std::os::unix::fs::symlink(
-        &f.repo_dir,
-        hunter::store::Store::repo_dir(&repos_root, rid),
-    )
-    .unwrap();
+    // A copy of the clone as the new repo's own: a link at a repo's clone
+    // path is not hunter's clone, and gets no job.
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(&f.repo_dir)
+        .arg(hunter::store::Store::repo_dir(&repos_root, rid))
+        .status()
+        .unwrap();
+    assert!(copied.success());
     let pool = support::open_pool(&f.db).await;
     sqlx::query("UPDATE findings SET repo_id = ?1 WHERE id = ?2")
         .bind(rid)
@@ -11496,4 +11504,86 @@ async fn an_answer_to_a_settled_issue_is_dropped() {
     assert_eq!(new.answers.len(), 1, "{new:?}");
     let body = pr_body(&bins);
     assert!(!body.contains("not reviewed"), "{body}");
+}
+
+/// With no clone at all, the fix clones it and runs.
+#[tokio::test]
+async fn a_fix_with_no_clone_clones_it_and_runs() {
+    let f = fixture("fix-no-clone").await;
+    let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
+    let bins = support::FakeBins::acquire("fix-no-clone");
+    let _route = bins.remove_clone(&f.store, finding.repo_id).await;
+    let backend =
+        ScriptedBackend::writing("NOT-A-BUG.md", "Classification: wrong\nmisread the code");
+
+    let summary = hunter::scheduler::run_fix(
+        &support::scope(&f.store),
+        f.store.test_lane(),
+        &f.cfg,
+        Attempt::Cold(&finding),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.outcome.as_deref(), Some("rejected"), "{summary:?}");
+    support::assert_cloned(&f.store, finding.repo_id);
+    support::assert_repo_elsewhere_untouched(&f.store, finding.repo_id);
+}
+
+/// A fix whose repo has no clone, and whose clone cannot be made: the job
+/// ends with the clone's failure, before any worker, counted on the repo's
+/// `sync` and not on the fix; while the repo's host is unreachable,
+/// nothing is counted.
+#[tokio::test]
+async fn a_fix_whose_clone_cannot_be_made_counts_on_the_repos_sync() {
+    let host = support::FORGE_HOST;
+    let bins = support::FakeBins::acquire("fix-clone-fails");
+    for reachable in [true, false] {
+        let url = format!("https://{host}/acme/widget");
+        let mut f = fixture_on("fix-clone-fails", &url, ForgeName::Github).await;
+        f.cfg.network_gate = true;
+        let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+        std::fs::remove_dir_all(f.store.clone_dir(rid)).unwrap();
+        // The clone goes nowhere, and fails at once, without a network.
+        let nowhere = f.cfg.work_root.join("no-such-remote.git");
+        let rule = format!("url.{}.insteadOf", nowhere.display());
+        let _route = [
+            bins.env("GIT_CONFIG_COUNT", std::path::Path::new("1")),
+            bins.env("GIT_CONFIG_KEY_0", std::path::Path::new(&rule)),
+            bins.env("GIT_CONFIG_VALUE_0", std::path::Path::new(&url)),
+        ];
+        let down: &[&str] = if reachable { &[] } else { &[host] };
+        let backend = ScriptedBackend::noop().offline(down);
+
+        let summary = fix(&f, &backend).await;
+
+        assert!(backend.runs().is_empty(), "no worker");
+        assert!(
+            summary
+                .skipped
+                .as_deref()
+                .is_some_and(|why| why.starts_with("clone failed")),
+            "{summary:?}"
+        );
+        assert_eq!(fix_streak(&f).await.streak, 0, "not the fix's");
+        assert!(held(&f).await.is_none());
+        let after = f.store.get_finding(f.fid).await.unwrap().unwrap();
+        assert_eq!(after.status, hunter::domain::FindingStatus::Queued);
+        let sync = f
+            .store
+            .repo_work_streak(rid, hunter::domain::RepoWorkKind::Sync)
+            .await
+            .unwrap();
+        if reachable {
+            assert_eq!(
+                (sync.streak, sync.last_failure.as_deref()),
+                (1, Some("clone failed")),
+                "the repo's"
+            );
+        } else {
+            assert_eq!(sync.streak, 0, "the network's: nothing counted");
+            assert_eq!(summary.unreachable.as_deref(), Some(host), "{summary:?}");
+        }
+    }
 }

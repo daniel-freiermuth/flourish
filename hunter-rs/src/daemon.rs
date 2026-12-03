@@ -648,9 +648,9 @@ pub async fn supervise_duty<F, Fut>(
 /// Turn off automatic maintenance in every clone of the daemon's own on
 /// disk (`workspace::quiet_clones`). Startup only, before the first job;
 /// best effort, since a fetch runs with it off regardless.
-async fn quiet_clones(store: &Store, work_root: &Path) {
+async fn quiet_clones(store: &Store) {
     let quieted = store
-        .lane(async |lane| crate::workspace::quiet_clones(lane, work_root).await)
+        .lane(async |lane| crate::workspace::quiet_clones(lane).await)
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r.map_err(anyhow::Error::from));
@@ -825,6 +825,18 @@ pub fn next_wake_ms(now_ms: i64, sleep_s: f64) -> i64 {
               startup contract"
 )]
 pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
+    // Sandboxed workers have no omp login of their own (`crate::sandbox`)
+    // and reach their provider only through the daemon's auth gateway,
+    // which today serves Anthropic alone. Refused before anything starts,
+    // rather than run workers that cannot authenticate.
+    anyhow::ensure!(
+        cfg.llm_provider == LlmProvider::Anthropic,
+        "backend.llmProvider {:?} is not supported yet: hunter runs every worker in a \
+         sandbox without your omp login, and sandboxed workers reach their provider only \
+         through hunter's auth gateway, which serves anthropic so far (other providers \
+         follow in the next release). Use \"anthropic\", or stay on the previous hunter",
+        cfg.llm_provider.name()
+    );
     // The lock first, then the store under it: the daemon's startup
     // token comes only with the lock, and the store holds the lock until
     // its last clone is gone. A second daemon on this work root stops
@@ -871,7 +883,7 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
         std::future::pending::<()>().await;
     });
     let (store, unreconciled) = Store::connect_exclusive(lock).await?;
-    let store = Arc::new(store);
+    let store = Arc::new(store.with_work_root(&cfg.work_root));
     // Every process the daemon starts runs in a cgroup of its own, below
     // the one the daemon runs in, inside the cgroup of its unit of work
     // (`crate::child`): that is what keeps any of them from outliving it.
@@ -885,6 +897,48 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
     // Git run through ssh by anything the daemon starts shares no ssh
     // connection (`child::install_ssh_wrapper`).
     crate::child::install_ssh_wrapper(&cfg.work_root);
+    // Every worker runs in a bwrap sandbox (`crate::sandbox`): without one
+    // that works here, the daemon does not start rather than run workers
+    // that exit at once.
+    crate::sandbox::check(
+        &cfg.work_root,
+        &cfg.private_paths(),
+        &cfg.omp_bin,
+        &cfg.sandbox_extra_paths,
+    )?;
+    // A tool in a `PATH` directory the sandbox does not show is missing in
+    // every worker: said once, here, rather than by every failing job.
+    let private = cfg.private_paths();
+    for (dir, why) in crate::sandbox::unshown_path_entries(&cfg.work_root, &private) {
+        tracing::warn!(
+            "PATH entry {} is not shown to workers: {why}",
+            dir.display()
+        );
+    }
+    for (dir, why) in
+        crate::sandbox::unshown_caches(&cfg.work_root, &private, &cfg.sandbox_extra_paths)
+    {
+        tracing::warn!("{} is not shown to workers: {why}", dir.display());
+    }
+    for (exe, target, add) in
+        crate::sandbox::unshown_path_executables(&cfg.work_root, &private, &cfg.sandbox_extra_paths)
+    {
+        let hint = add.map_or_else(String::new, |dir| {
+            format!("; add {} to sandbox.extraPaths to show it", dir.display())
+        });
+        tracing::warn!(
+            "{} on PATH is not usable in workers: it resolves to {}, which they do not see{hint}",
+            exe.display(),
+            target.display()
+        );
+    }
+    for model in cfg.short_model_names() {
+        tracing::warn!(
+            "model {model:?} looks like a short name: workers resolve it without the \
+             operator's omp state and may pick an older model; name the exact model \
+             (e.g. anthropic/claude-opus-5-5)"
+        );
+    }
     // Before anything else reads the job table: every `running` row and
     // every `fixing` claim is the dead prior process's, and no worker of
     // it runs (`child::start`). The lanes need the `Recovered` the token
@@ -908,7 +962,7 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
     if reaped > 0 {
         tracing::info!("reclaimed {reaped} repo director(ies) left by earlier deletions");
     }
-    quiet_clones(&store, &cfg.work_root).await;
+    quiet_clones(&store).await;
     // Without the cache cap: measuring every clone and clearing tens of
     // gigabytes would hold up the start, and the admin lane's own sweep
     // runs it beside the lanes once they are up (`workspace::sweep` f).
@@ -920,8 +974,8 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
     );
     // Workers reach their provider through the daemon's auth gateway, one
     // token per run (`backends::omp_scavenge::gateway`). Anthropic only:
-    // no gateway route is verified for the other providers, whose workers
-    // keep omp's local login. Started before the first cycle and stopped
+    // the other providers have no gateway route yet and are refused at
+    // the top of this function. Started before the first cycle and stopped
     // after the job lane's last one, so no worker outlives its gateway.
     let (auth_gateway, auth_services) = match cfg.llm_provider {
         LlmProvider::Anthropic => {

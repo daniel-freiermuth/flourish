@@ -82,6 +82,8 @@ async fn fixture(label: &str, status: FindingStatus) -> Fixture {
         .await
         .unwrap();
     std::fs::rename(&repo.work, Store::repo_dir(&repos_root, rid)).unwrap();
+    // The row names a checkout elsewhere, which hunter never looks at.
+    support::point_row_elsewhere(&db, rid, &Store::repo_dir(&repos_root, rid)).await;
     let (fid, _) = store
         .upsert_finding(
             rid,
@@ -115,7 +117,7 @@ async fn fixture(label: &str, status: FindingStatus) -> Fixture {
     .unwrap();
     std::fs::write(playbooks.join("harvest.md"), "merged {{WORKTREE}}\n").unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     Fixture {
         cfg,
         store,
@@ -425,6 +427,8 @@ async fn follow_ups_are_filed_with_their_provenance() {
             && e.message.contains("+1 follow-up")),
         "the filing must be logged against the reviewed finding: {events:?}"
     );
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    support::assert_repo_elsewhere_untouched(&f.store, rid);
 }
 
 /// A follow-up that shares a rejected finding's fingerprint is a duplicate,
@@ -2249,7 +2253,7 @@ async fn a_denied_harvest_leaves_the_pr_pending() {
     assert!(summary.denied.is_some(), "{summary:?}");
     assert_eq!(f.scalar("SELECT COUNT(*) FROM jobs").await, Some(0));
     assert!(bins.calls_to("gh").is_empty(), "{:?}", bins.calls());
-    let trees: Vec<_> = std::fs::read_dir(&f.cfg.work_root)
+    let trees: Vec<_> = std::fs::read_dir(f.cfg.work_root.join("jobs"))
         .map_or_default(|d| d.map(|e| e.unwrap().path()).collect());
     assert!(trees.is_empty(), "no worktree may be left: {trees:?}");
     assert_eq!(harvest_streak(&f).await, 0);
@@ -2262,4 +2266,70 @@ async fn a_denied_harvest_leaves_the_pr_pending() {
         .map(|p| p.id)
         .collect();
     assert_eq!(pending, [f.fid]);
+}
+
+/// A harvest of a repo whose default branch uses Git LFS stops the repo,
+/// not the harvest: no worker, and nothing counted against the harvest.
+#[tokio::test]
+async fn a_harvest_of_a_repo_using_git_lfs_counts_nothing_against_it() {
+    let bins = FakeBins::acquire("harvest-lfs");
+    gh_default(&bins);
+    let f = fixture("harvest-lfs", FindingStatus::Merged).await;
+    f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
+    support::push_lfs_to_origin(&support::clone_of_finding(&f.store, f.fid).await, "main");
+    let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
+    let backend = ScriptedBackend::new(|_| panic!("no worker may start on a repo using Git LFS"));
+
+    let summary = run_harvest(
+        &support::scope(&f.store),
+        f.store.test_lane(),
+        &f.cfg,
+        Attempt::Cold(&finding),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        summary
+            .skipped
+            .as_deref()
+            .is_some_and(|s| s.starts_with("uses Git LFS: ")),
+        "{summary:?}"
+    );
+    assert_eq!(harvest_streak(&f).await, 0, "not counted");
+}
+
+/// With no clone at all, a harvest clones it before fetching the default
+/// branch, and runs.
+#[tokio::test]
+async fn a_harvest_with_no_clone_clones_it_and_runs() {
+    let bins = FakeBins::acquire("harvest-no-clone");
+    gh_default(&bins);
+    let f = fixture("harvest-no-clone", FindingStatus::Closed).await;
+    let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
+    let _route = bins.remove_clone(&f.store, finding.repo_id).await;
+    let backend = ScriptedBackend::new(|tree| {
+        std::fs::write(tree.join("CLOSE-REASON.json"), close_reason("superseded")).unwrap();
+        std::fs::write(tree.join("FOLLOW-UPS.json"), FOLLOW_UP).unwrap();
+        support::done()
+    });
+
+    let summary = run_harvest(
+        &support::scope(&f.store),
+        f.store.test_lane(),
+        &f.cfg,
+        Attempt::Cold(&finding),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        summary.ingest.as_ref().map(|i| i.inserted),
+        Some(1),
+        "{summary:?}"
+    );
+    support::assert_cloned(&f.store, finding.repo_id);
+    support::assert_repo_elsewhere_untouched(&f.store, finding.repo_id);
 }

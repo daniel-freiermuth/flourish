@@ -42,7 +42,7 @@ async fn setup() -> (
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
 
     (dir, store, cfg, repo)
 }

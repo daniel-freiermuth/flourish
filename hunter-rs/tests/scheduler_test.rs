@@ -455,9 +455,11 @@ const FRESH: Ran = Ran {
     simplification: 0.0,
 };
 
-/// An enabled, cloned repo (its path exists) whose scans last ran as
-/// `ran` says; `dep_update` ran just now.
+/// An enabled, cloned repo (its clone directory `<path>/repos/repo-<id>`
+/// exists, beside the database) whose scans last ran as `ran` says;
+/// `dep_update` ran just now.
 async fn seed_scanned_repo(pool: &SqlitePool, id: i64, name: &str, path: &Path, ran: Ran) {
+    std::fs::create_dir_all(path.join("repos").join(format!("repo-{id}"))).unwrap();
     let now = now_ms();
     #[allow(clippy::cast_possible_truncation, reason = "whole milliseconds")]
     let ago = |days: f64| now - (days * DAY_MS as f64) as i64;

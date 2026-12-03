@@ -183,7 +183,7 @@ async fn fixture_on(label: &str, forge: ForgeName, repo_url: &str, pr_url: &str)
         .unwrap();
     store.set_finding_pr_open(fid, pr_url).await.unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     Fixture {
         cfg,
         db,

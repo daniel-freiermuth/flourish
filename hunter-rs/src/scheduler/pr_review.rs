@@ -232,25 +232,17 @@ pub(super) async fn run_pr_review(
         )));
     }
 
-    // The permit only now, after every forge read.
+    // The permit only now, after every forge read. A repo no job has
+    // cloned yet (one added disabled, whose scans never ran) is cloned by
+    // the fetch below (`fetch_held`).
     let permit = lane.lock_clone(repo.id).await?;
-    // A repo no job has cloned yet (one added disabled, whose scans never
-    // ran) is cloned first, as a scan's sync would: the fetch below needs
-    // a clone to fetch into.
-    if !permit.clone_dir().exists()
-        && let Err(failure) = super::sync_repo(store, &permit, Fetcher::Job).await?
-    {
-        drop(permit);
-        let ctx = (cfg, backend, &repo);
-        return prefetch_failed(store, ctx, &review, "clone", &failure.detail).await;
-    }
     let refspec = fg.pr_head_refspec(n);
     let base_ref = if pr.base_ref.is_empty() {
         review.base_ref.clone()
     } else {
         pr.base_ref.clone()
     };
-    let (rc, out) = fetch_held(&permit, &[&refspec, &base_ref], Fetcher::Job).await;
+    let (rc, out) = fetch_held(store, &permit, &[&refspec, &base_ref], Fetcher::Job).await;
     if rc != 0 {
         drop(permit);
         let tail = crate::util::tail(&out, 300);
@@ -370,7 +362,7 @@ pub(super) async fn run_pr_review(
     let job = created.job.id();
     let (ws, _pinned, running) = match open_workspace(
         store,
-        cfg,
+        (cfg, backend),
         (permit, &repo),
         created,
         None,
@@ -382,6 +374,8 @@ pub(super) async fn run_pr_review(
     .await?
     {
         Ok(opened) => opened,
+        // Git LFS on the repo's default branch: counted on its `sync`.
+        Err(failed) if failed.skipped.is_some() => return Ok(failed),
         Err(mut failed) => {
             let why = failed.failure.clone().unwrap_or_default();
             let on_hold = count_failure(store, &review, Some(job), (&base, &head), &why).await;

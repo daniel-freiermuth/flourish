@@ -39,17 +39,42 @@ use sqlx::sqlite::SqliteConnectOptions;
 // ---------------------------------------------------------------------------
 
 /// A scratch directory removed on drop, panic or not.
+///
+/// Shown read-write to every sandboxed worker started from now on, in
+/// this process or a daemon it starts ([`hunter::sandbox::TEST_BINDS_ENV`]):
+/// the tests' scripted programs log and read their fixtures here. A test
+/// of what a worker must NOT see makes its directories
+/// [`TempDir::hidden`].
 pub struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
+        let dir = Self::hidden(label);
+        let mut shown: Vec<PathBuf> = std::env::var_os(hunter::sandbox::TEST_BINDS_ENV)
+            .map_or_else(Vec::new, |v| std::env::split_paths(&v).collect());
+        shown.push(dir.path.clone());
+        let joined = std::env::join_paths(shown).expect("join sandbox binds");
+        // SAFETY: the suite runs one test per process (nextest only, see
+        // `require_process_isolation`); a test makes its directories
+        // before it starts anything that reads the environment.
+        unsafe { std::env::set_var(hunter::sandbox::TEST_BINDS_ENV, joined) };
+        dir
+    }
+
+    /// A scratch directory no sandboxed worker sees.
+    pub fn hidden(label: &str) -> Self {
+        Self::hidden_in(&std::env::temp_dir(), label)
+    }
+
+    /// [`Self::hidden`] in `base`, on another filesystem, say.
+    pub fn hidden_in(base: &Path, label: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let path = base.join(format!(
             "hunter-test-{label}-{}-{nanos}",
             std::process::id()
         ));
@@ -75,7 +100,9 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        // A sandboxed worker's home layer holds overlay work directories
+        // mode 000, which a plain `remove_dir_all` cannot enter.
+        let _ = hunter::sandbox::remove_layer(&self.path);
     }
 }
 
@@ -140,6 +167,7 @@ pub fn test_config(root: &Path) -> hunter::config::Config {
         provider_hosts: None,
         network_gate: false,
         auth_gateway: hunter::config::AuthGatewayConfig::default(),
+        sandbox_extra_paths: Vec::new(),
         hunt_max_wall_s: 1800,
         hunt_max_findings: 8,
         hunt_rehunt_days: 90,
@@ -709,6 +737,9 @@ pub struct ScriptedBackend {
     /// Why workers get no credentials (`Backend::auth_unavailable`),
     /// [`ScriptedBackend::auth_down`].
     auth_down: Option<String>,
+    /// Run the scripted `omp` on `PATH` in the real worker sandbox under
+    /// this config ([`ScriptedBackend::in_sandbox`]) before the closure.
+    sandbox: Option<hunter::config::Config>,
 }
 
 impl ScriptedBackend {
@@ -740,6 +771,7 @@ impl ScriptedBackend {
             on_decide: None,
             usage_delta: None,
             auth_down: None,
+            sandbox: None,
         }
     }
 
@@ -748,6 +780,18 @@ impl ScriptedBackend {
     #[must_use]
     pub fn denying_above(mut self, tokens: i64) -> Self {
         self.deny_above = Some(tokens);
+        self
+    }
+
+    /// First run the scripted `omp` (on `PATH`, [`FakeBins::omp`]) as the
+    /// worker, in the real sandbox under `cfg` (`harness::run_worker`), so
+    /// what it writes reaches the daemon only as the sandbox lets it; then
+    /// the closure, whose result is the run's when the worker exited 0
+    /// (the scripted worker writes no ledger: metering is not under test
+    /// here). Otherwise the worker's own result.
+    #[must_use]
+    pub fn in_sandbox(mut self, cfg: hunter::config::Config) -> Self {
+        self.sandbox = Some(cfg);
         self
     }
 
@@ -953,6 +997,22 @@ impl Backend for ScriptedBackend {
             // chain reaches the operator or only the outermost message.
             return Err(anyhow::anyhow!("test: the blocking task panicked")
                 .context("test: the backend failed before the worker ran"));
+        }
+        if let Some(cfg) = &self.sandbox {
+            let worker = hunter::backends::omp_scavenge::harness::run_worker(
+                cfg,
+                ws,
+                prompt,
+                cap_tokens,
+                max_wall_s,
+                None,
+                resume_from,
+                None,
+                &hunter::child::Leash::default(),
+            );
+            if worker.exit_code != Some(0) {
+                return Ok(worker);
+            }
         }
         let mut result = (self.run)(&run);
         if self.usage_delta.is_some() {
@@ -1336,4 +1396,194 @@ pub fn private_cgroup(label: &str) -> PathBuf {
     std::fs::create_dir(&dir).expect("make a cgroup: run the tests in a delegated one");
     std::fs::write(dir.join("cgroup.procs"), "0").expect("move into the test's cgroup");
     dir
+}
+
+/// Make the default branch `branch` of `clone`'s origin use Git LFS: a
+/// `.gitattributes` assigning `filter=lfs`, committed in a throwaway tree
+/// of the clone, pushed through the clone's own remote (its URL rewrites
+/// included), and fetched back.
+pub fn push_lfs_to_origin(clone: &Path, branch: &str) {
+    let author = clone.with_extension("lfs-author");
+    let a = author.to_string_lossy().into_owned();
+    git(
+        clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &a,
+            &format!("origin/{branch}"),
+        ],
+    );
+    std::fs::write(
+        author.join(".gitattributes"),
+        "*.psd filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .expect("write .gitattributes");
+    git(&author, &["add", ".gitattributes"]);
+    git(
+        &author,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "lfs",
+        ],
+    );
+    git(
+        &author,
+        &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+    );
+    git(clone, &["worktree", "remove", "--force", &a]);
+    git(clone, &["fetch", "-q", "origin"]);
+}
+
+/// The clone of the repo `finding_id` belongs to, as its row names it.
+pub async fn clone_of_finding(store: &hunter::store::Store, finding_id: i64) -> PathBuf {
+    let finding = store.get_finding(finding_id).await.unwrap().unwrap();
+    let repo = store
+        .get_repo_by_id(finding.repo_id)
+        .await
+        .unwrap()
+        .unwrap();
+    PathBuf::from(repo.path)
+}
+
+/// Point repo `repo_id`'s row, in the database at `db`, at a checkout
+/// elsewhere, as an older database might name the operator's own: a copy
+/// of `clone` beside its `repos/` directory, whose git state (`HEAD`,
+/// `config`, `FETCH_HEAD`, `packed-refs`, every ref, the worktree
+/// registry) is kept beside it for [`assert_elsewhere_untouched`]. hunter
+/// works in its own clone and never looks there. Returns the copy.
+pub async fn point_row_elsewhere(db: &Path, repo_id: i64, clone: &Path) -> PathBuf {
+    let elsewhere = clone
+        .parent()
+        .and_then(Path::parent)
+        .expect("a clone under repos/")
+        .join(format!("elsewhere-repo-{repo_id}"));
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(clone)
+        .arg(&elsewhere)
+        .status()
+        .expect("cp");
+    assert!(copied.success(), "copying {} failed", clone.display());
+    std::fs::write(
+        elsewhere.with_extension("state"),
+        format!("{:?}", git_state(&elsewhere)),
+    )
+    .expect("write the checkout's state");
+    sqlx::query("UPDATE repos SET path = ?1 WHERE id = ?2")
+        .bind(elsewhere.to_string_lossy().to_string())
+        .bind(repo_id)
+        .execute(&open_pool(db).await)
+        .await
+        .expect("point the row elsewhere");
+    elsewhere
+}
+
+/// Assert the checkout [`point_row_elsewhere`] made is byte for byte as it
+/// was: hunter ran no git there.
+pub fn assert_elsewhere_untouched(elsewhere: &Path) {
+    let before =
+        std::fs::read_to_string(elsewhere.with_extension("state")).expect("the checkout's state");
+    assert_eq!(
+        format!("{:?}", git_state(elsewhere)),
+        before,
+        "{} was changed",
+        elsewhere.display()
+    );
+}
+
+/// `dir`'s git state as files: `HEAD`, `config`, `FETCH_HEAD`,
+/// `packed-refs`, `index`, and everything under `refs/`, `worktrees/` and
+/// `logs/`, by path, in order.
+fn git_state(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(at: &Path, base: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let Ok(meta) = std::fs::symlink_metadata(at) else {
+            return;
+        };
+        if meta.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(at)
+                .expect("read dir")
+                .map(|e| e.expect("entry").path())
+                .collect();
+            entries.sort();
+            for entry in entries {
+                walk(&entry, base, out);
+            }
+        } else {
+            let rel = at.strip_prefix(base).expect("under base").to_owned();
+            out.push((rel, std::fs::read(at).unwrap_or_default()));
+        }
+    }
+    let git = dir.join(".git");
+    let mut out = Vec::new();
+    for part in [
+        "HEAD",
+        "config",
+        "FETCH_HEAD",
+        "packed-refs",
+        "index",
+        "refs",
+        "worktrees",
+        "logs",
+    ] {
+        walk(&git.join(part), &git, &mut out);
+    }
+    out
+}
+
+/// Where [`point_row_elsewhere`] put repo `repo_id`'s checkout elsewhere,
+/// from the repo's own clone `clone`.
+pub fn elsewhere_of(clone: &Path, repo_id: i64) -> PathBuf {
+    clone
+        .parent()
+        .and_then(Path::parent)
+        .expect("a clone under repos/")
+        .join(format!("elsewhere-repo-{repo_id}"))
+}
+
+/// [`assert_elsewhere_untouched`] for repo `repo_id`, its row pointed
+/// elsewhere by its fixture.
+pub fn assert_repo_elsewhere_untouched(store: &Store, repo_id: i64) {
+    assert_elsewhere_untouched(&elsewhere_of(&store.clone_dir(repo_id), repo_id));
+}
+
+impl FakeBins {
+    /// Remove hunter's own clone of `repo_id` (`Store::clone_dir`), as
+    /// after an upgrade whose row named a checkout elsewhere: whichever
+    /// job of the repo runs next has to make it. The fixtures' repo URLs
+    /// name forges no test reaches, so for this process the repo's URL
+    /// leads to the removed clone's origin (`url.<origin>.insteadOf`,
+    /// through `GIT_CONFIG_*`), which the new clone is made from; the
+    /// clone keeps the row's URL as its origin, as a real one does.
+    pub async fn remove_clone(&self, store: &Store, repo_id: i64) -> [EnvGuard; 3] {
+        let clone = store.clone_dir(repo_id);
+        let origin = git(&clone, &["config", "--get", "remote.origin.url"]);
+        let url = store.get_repo_by_id(repo_id).await.unwrap().unwrap().url;
+        std::fs::remove_dir_all(&clone).unwrap();
+        let rule = format!("url.{}.insteadOf", origin.trim());
+        [
+            self.env("GIT_CONFIG_COUNT", Path::new("1")),
+            self.env("GIT_CONFIG_KEY_0", Path::new(&rule)),
+            self.env("GIT_CONFIG_VALUE_0", Path::new(&url)),
+        ]
+    }
+}
+
+/// A job made the clone [`FakeBins::remove_clone`] removed, where
+/// hunter's own is.
+pub fn assert_cloned(store: &Store, repo_id: i64) {
+    let clone = store.clone_dir(repo_id);
+    assert!(
+        clone.join(".git").is_dir(),
+        "{} was cloned by the job",
+        clone.display()
+    );
 }

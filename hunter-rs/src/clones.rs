@@ -537,14 +537,19 @@ impl CloneHold {
         run_git(tree, args, timeout_s)
     }
 
-    /// Whether `tree` is a worktree (or the checkout) of this clone.
+    /// Whether `tree` is a worktree of this clone, by its gitfile
+    /// ([`gitfile_clone`]), or the clone itself. Read without git: a tree
+    /// may be a worktree of a checkout elsewhere (a chain made while its
+    /// repo row named one), where no git is run.
     pub fn owns_tree(&self, tree: &Path) -> bool {
-        clone_of_tree(tree).is_some_and(|clone| self.is_clone(&clone))
+        tree.canonicalize().is_ok_and(|dir| self.is_clone(&dir))
+            || gitfile_clone(tree).is_some_and(|clone| self.is_clone(&clone))
     }
 
     /// Whether `dir`, already resolved by the filesystem, is this clone.
-    /// Compared resolved because a repo row's path may run through a
-    /// symlink, while git names a common dir by its real path.
+    /// Compared resolved because the clone's directory may be a symlink
+    /// (a clone moved to another disk), while git names a common dir by
+    /// its real path.
     pub fn is_clone(&self, dir: &Path) -> bool {
         std::fs::canonicalize(self.clone_dir()).is_ok_and(|held| held == dir)
     }
@@ -572,16 +577,25 @@ impl CloneHold {
     }
 }
 
-/// The clone `tree` is a worktree (or the checkout) of, resolved by the
-/// filesystem: the parent of its git common dir. `None` when `tree` is no
-/// git tree.
-pub fn clone_of_tree(tree: &Path) -> Option<PathBuf> {
-    let (rc, out) = Unheld::CommonDir.run(tree, 30);
-    if rc != 0 {
+/// The git directory the gitfile of `tree` names, read as a file (no git
+/// runs, in `tree` or wherever it leads) and not resolved: a relative
+/// `gitdir` (what `worktree.useRelativePaths` makes git write) is
+/// relative to the tree, as git reads it. `None` without a gitfile.
+pub fn gitfile_gitdir(tree: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(tree.join(".git")).ok()?;
+    Some(tree.join(text.strip_prefix("gitdir: ")?.trim_end()))
+}
+
+/// The clone, resolved, that the worktree `tree` belongs to, by its
+/// gitfile (`gitdir: <clone>/.git/worktrees/<name>`, [`gitfile_gitdir`]).
+/// `None` for anything else, or a clone that is not there.
+pub fn gitfile_clone(tree: &Path) -> Option<PathBuf> {
+    let gitdir = gitfile_gitdir(tree)?;
+    let worktrees = gitdir.parent()?;
+    if worktrees.file_name()? != "worktrees" {
         return None;
     }
-    let common = PathBuf::from(out.trim());
-    std::fs::canonicalize(common.parent()?).ok()
+    worktrees.parent()?.parent()?.canonicalize().ok()
 }
 
 fn run_git(dir: &Path, args: &[&str], timeout_s: u64) -> (i32, String) {
@@ -639,9 +653,6 @@ pub enum Unheld<'a> {
     },
     /// `ls-files --error-unmatch -- <path>`: 0 when tracked, 1 when not.
     IsTracked { path: &'a str },
-    /// `rev-parse --path-format=absolute --git-common-dir`: the `.git` of
-    /// the clone a tree belongs to.
-    CommonDir,
     /// `rev-parse --verify --quiet <rev>^{commit}`: the commit `rev` names.
     Commit { rev: &'a str },
     /// `rev-list -1 --before=<before> <rev>`: the newest commit reachable
@@ -659,6 +670,92 @@ pub enum Unheld<'a> {
     /// prefixes over the whole tree, and no external diff, textconv or
     /// color.
     Diff { from: &'a str, to: &'a str },
+    /// `config --get <key>`: the value the operator's effective git
+    /// configuration gives `key` in `dir` (system, global, the clone's
+    /// own, includes and `includeIf` followed); rc 1 when unset. Reads,
+    /// never writes.
+    Config { key: &'a str },
+    /// `grep -z -F -a -e filter=lfs <commit> -- :(glob)**/.gitattributes`:
+    /// the lines of every `.gitattributes` in `commit`'s tree, in any
+    /// directory, that name `filter=lfs`, each as `<commit>:<path>\0<line>`;
+    /// rc 1 when none does. Submodules are not searched.
+    LfsAttributeLines { commit: &'a str },
+}
+
+/// [`Unheld::LfsAttributeLines`]'s command before its commit, its output
+/// pinned against the operator's config and the repo's attributes: no
+/// color, line number or column (`grep.lineNumber`, `grep.column` would
+/// put them between path and line), paths from the top (`grep.fullName`),
+/// no textconv, no submodules (`submodule.recurse`), a fixed string
+/// whatever `grep.patternType` says, and every file read as text (`-a`:
+/// with `-I`, a `* -diff` or `* binary` covering `.gitattributes` itself
+/// would hide it).
+const LFS_GREP: [&str; 12] = [
+    "grep",
+    "--no-color",
+    "--no-line-number",
+    "--no-column",
+    "--full-name",
+    "--no-textconv",
+    "--no-recurse-submodules",
+    "-z",
+    "-F",
+    "-a",
+    "-e",
+    "filter=lfs",
+];
+
+/// Where the tree of `commit` in `clone` uses Git LFS: the first
+/// `.gitattributes`, in any directory, with a line assigning
+/// `filter=lfs` (a macro defining it, `[attr]lfs filter=lfs`, counts; a
+/// comment, `-filter` or `!filter` does not), by its path. Read from the
+/// repo's content at that commit, not from anyone's git config. A repo
+/// that uses LFS gets no worker: hunter's workers would see pointer files
+/// as the content, or commit the content in place of the pointers. An
+/// error when git cannot say (the commit missing, git failing), which is
+/// not "no LFS". A submodule's own `.gitattributes` is not read.
+pub fn uses_lfs(clone: &Path, commit: &str) -> Result<Option<String>, String> {
+    let (rc, out) = Unheld::LfsAttributeLines { commit }.run(clone, 60);
+    match rc {
+        0 => Ok(out.lines().find_map(|hit| {
+            let (file, line) = hit.split_once('\0')?;
+            assigns_lfs(line).then(|| {
+                file.split_once(':')
+                    .map_or(file, |(_, path)| path)
+                    .to_owned()
+            })
+        })),
+        1 => Ok(None),
+        _ => Err(format!(
+            "reading {commit}'s .gitattributes failed: {}",
+            crate::util::tail(&out, 300)
+        )),
+    }
+}
+
+/// Whether the `.gitattributes` line `line` assigns `filter=lfs` to its
+/// pattern (or a macro: `[attr]name` is a pattern here): a blank line or
+/// a comment does not, nor a pattern that only names it (quoted patterns
+/// are C-style, so a quote inside one is escaped), nor `-filter` or
+/// `!filter`.
+fn assigns_lfs(line: &str) -> bool {
+    let line = line.trim_start();
+    if line.starts_with('#') {
+        return false;
+    }
+    let attributes = if let Some(quoted) = line.strip_prefix('"') {
+        let mut escaped = false;
+        let end = quoted.char_indices().find_map(|(i, c)| {
+            let closes = !escaped && c == '"';
+            escaped = !escaped && c == '\\';
+            closes.then_some(i + 1)
+        });
+        end.map_or("", |end| &quoted[end..])
+    } else {
+        line.split_once(char::is_whitespace)
+            .map_or("", |(_, rest)| rest)
+    };
+    attributes.split_whitespace().any(|a| a == "filter=lfs")
 }
 
 /// How an [`Unheld::Push`] may replace the remote branch.
@@ -727,9 +824,6 @@ impl Unheld<'_> {
                 args.extend(paths.iter().map(String::as_str));
             }
             Self::IsTracked { path } => args.extend(["ls-files", "--error-unmatch", "--", path]),
-            Self::CommonDir => {
-                args.extend(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-            }
             Self::Commit { rev } => {
                 spec = format!("{rev}^{{commit}}");
                 args.extend(["rev-parse", "--verify", "--quiet", &spec]);
@@ -761,6 +855,11 @@ impl Unheld<'_> {
                     to,
                     "--",
                 ]);
+            }
+            Self::Config { key } => args.extend(["config", "--get", key]),
+            Self::LfsAttributeLines { commit } => {
+                args.extend(LFS_GREP);
+                args.extend([commit, "--", ":(glob)**/.gitattributes"]);
             }
         }
         run_git(dir, &args, timeout_s)
