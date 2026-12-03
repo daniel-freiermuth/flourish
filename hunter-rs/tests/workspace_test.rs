@@ -760,6 +760,194 @@ async fn a_release_with_no_lease_of_its_own_keeps_a_leased_tree() {
     assert!(released && !ws.tree.exists(), "and released once unleased");
 }
 
+/// What a release that already ran leaves of chain `id`: its transcript,
+/// and no tree, registration or branch in the clone.
+async fn released_workspace(f: &Fixture, id: i64, finished_at: i64) -> Workspace {
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, repo_id, state, started_at, finished_at) \
+         VALUES (?1, 'hunt', 1, 'done', 1000, ?2)",
+    )
+    .bind(id)
+    .bind(finished_at)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, id);
+    std::fs::create_dir_all(&ws.session).unwrap();
+    std::fs::write(ws.session.join("session.jsonl"), format!("{USAGE}\n")).unwrap();
+    ws
+}
+
+/// Where the real `git` is, for a fake one that records and runs it.
+fn real_git() -> String {
+    let out = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Nearly every directory under `jobs/` is a finished chain whose tree
+/// was released long ago, thousands of them on a daemon that has run a
+/// while. The sweep runs no git for those: what it runs per clone stays
+/// the same however many there are, while a chain that still has its
+/// tree is released as before, branch and all.
+#[tokio::test]
+async fn the_sweep_runs_no_git_for_a_chain_whose_tree_is_gone() {
+    let f = fixture("ws-sweep-treeless", "main").await;
+    let now = hunter::util::now_ms();
+    let ws = made_workspace(&f, 10, "done", now - 1_000).await;
+    let branch = workspace::tree_branch(&ws.tree);
+    git(&ws.tree, &["checkout", "-q", "-b", &branch]);
+    let mut recent = Vec::new();
+    let mut old = Vec::new();
+    for id in 100..120 {
+        recent.push(released_workspace(&f, id, now - 1_000).await);
+        old.push(released_workspace(&f, id + 100, now - SESSION_RETENTION_MS - 60_000).await);
+    }
+    let real = real_git();
+    let bins = FakeBins::acquire("ws-sweep-treeless");
+    bins.script("git", &format!("exec '{real}' \"$@\""));
+
+    let report = workspace::sweep(&support::admin(&f.store), &f.cfg.work_root, now, None)
+        .await
+        .unwrap();
+    let calls = bins.calls_to("git");
+    drop(bins);
+
+    assert!(
+        calls.len() < recent.len(),
+        "git runs per clone, not per tree-less chain: {} calls {calls:?}",
+        calls.len()
+    );
+    for treeless in recent.iter().chain(&old) {
+        let name = workspace::tree_branch(&treeless.tree);
+        let root = treeless.root.to_string_lossy();
+        assert!(
+            !calls
+                .iter()
+                .flatten()
+                .any(|a| *a == name || a.contains(root.as_ref())),
+            "no git names tree-less chain {}: {calls:?}",
+            treeless.origin_id
+        );
+    }
+    assert!(
+        recent.iter().all(|w| w.session.is_dir()),
+        "inside retention a tree-less workspace stays"
+    );
+    assert!(
+        old.iter().all(|w| !w.root.exists()),
+        "past retention it goes"
+    );
+    assert_eq!(report.workspaces_removed, old.len());
+
+    assert_eq!(report.trees_released, 1);
+    assert!(!ws.tree.exists(), "the chain with a tree has it released");
+    assert!(
+        !git(&f.clone, &["worktree", "list", "--porcelain"])
+            .contains(ws.tree.to_string_lossy().as_ref()),
+        "and unregistered from the clone"
+    );
+    assert!(
+        git(&f.clone, &["branch", "--list", &branch])
+            .trim()
+            .is_empty(),
+        "and its branch deleted"
+    );
+}
+
+/// A tree removed by hand, or by a daemon killed between removing it and
+/// deleting its branch, leaves the chain's [`workspace::tree_branch`] in
+/// the clone. The sweep deletes it once per clone, also when the chain's
+/// whole workspace has aged out since, but never a live chain's.
+#[tokio::test]
+async fn the_sweep_deletes_the_branch_of_a_tree_gone_without_it() {
+    let f = fixture("ws-sweep-stray-branch", "main").await;
+    let now = hunter::util::now_ms();
+    let done = made_workspace(&f, 30, "done", now - 1_000).await;
+    let live = made_workspace(&f, 31, "suspended", now - 1_000).await;
+    support::point_repo_checkpoint(&f.pool, 1, "hunt", Some(31)).await;
+    let aged = made_workspace(&f, 32, "done", now - 1_000).await;
+    for ws in [&done, &live, &aged] {
+        git(
+            &ws.tree,
+            &["checkout", "-q", "-b", &workspace::tree_branch(&ws.tree)],
+        );
+        std::fs::remove_dir_all(&ws.tree).unwrap();
+    }
+    std::fs::remove_dir_all(&aged.root).unwrap();
+
+    workspace::sweep(&support::admin(&f.store), &f.cfg.work_root, now, None)
+        .await
+        .unwrap();
+
+    let left = git(&f.clone, &["branch", "--list", "hunter/tree-*"]);
+    for gone in [&done, &aged] {
+        assert!(
+            !left.contains(&workspace::tree_branch(&gone.tree)),
+            "a finished chain's stray branch goes: {left}"
+        );
+    }
+    assert!(
+        left.contains(&workspace::tree_branch(&live.tree)),
+        "a live chain's is kept: {left}"
+    );
+}
+
+/// Retention is a strict bound: a tree-less workspace whose chain
+/// finished exactly [`SESSION_RETENTION_MS`] ago is still inside it, and
+/// one a millisecond older is past it.
+#[tokio::test]
+async fn the_sweep_keeps_a_workspace_exactly_at_the_retention_bound() {
+    let f = fixture("ws-sweep-bound", "main").await;
+    let now = hunter::util::now_ms();
+    let at_bound = released_workspace(&f, 50, now - SESSION_RETENTION_MS).await;
+    let past = released_workspace(&f, 51, now - SESSION_RETENTION_MS - 1).await;
+
+    let report = workspace::sweep(&support::admin(&f.store), &f.cfg.work_root, now, None)
+        .await
+        .unwrap();
+
+    assert!(
+        at_bound.session.is_dir(),
+        "at the bound the workspace stays"
+    );
+    assert!(!past.root.exists(), "a millisecond past it, it goes");
+    assert_eq!(report.workspaces_removed, 1);
+}
+
+/// A tree-less workspace inside retention has nothing to change in its
+/// clone, so the sweep passes it without waiting for the clone's permit:
+/// a runner holding the clone for minutes (a fetch, a `worktree add`)
+/// does not hold up the rest of the sweep behind it. Here the rest is
+/// step (c), which removes an aged-out legacy session directory before
+/// step (d) waits for the clone.
+#[tokio::test]
+async fn the_sweep_passes_a_tree_less_workspace_without_waiting_for_its_clone() {
+    let f = fixture("ws-sweep-treeless-busy", "main").await;
+    let now = hunter::util::now_ms();
+    let kept = released_workspace(&f, 60, now - 1_000).await;
+    let legacy = f.cfg.work_root.join("sessions").join("old-run");
+    std::fs::create_dir_all(&legacy).unwrap();
+    age_dir(&legacy, SESSION_RETENTION_MS + 86_400_000);
+
+    let held = permit(&f).await;
+    let sweep = tokio::spawn({
+        let (store, root) = (f.store.clone(), f.cfg.work_root.clone());
+        async move { workspace::sweep(&support::admin(&store), &root, now, None).await }
+    });
+    support::until_waiting(&f.store, 1, 1).await;
+    assert!(
+        !legacy.exists(),
+        "the sweep got past step (a) without the busy clone"
+    );
+
+    drop(held);
+    sweep.await.unwrap().unwrap();
+    assert!(kept.session.is_dir(), "and left the workspace as it was");
+}
+
 // -- build caches: everything in a clone git does not track ------------------
 
 /// [`fixture`] with the work root whose `repos/repo-1` its clone is, so the
