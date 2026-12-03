@@ -418,7 +418,7 @@ pub(super) async fn run_pr_review(
         Err(e) => {
             let why = format!("no reviewer prompt: {e}");
             log_write_failure(
-                running.fail_unstarted(&why).await,
+                running.fail_unstarted(&why, None).await,
                 format_args!("job {job}: failing unstarted"),
             );
             close_workspace(lane, ws).await;

@@ -79,6 +79,7 @@ async fn record_job_done_state() {
         exit_code: Some(0),
         killed_reason: None,
         tokens_new: 42_000,
+        tokens_worked: 42_000,
         calls: 15,
         session_file: Some("/tmp/sess.jsonl".to_owned()),
         duration_s: 120.5,
@@ -125,6 +126,7 @@ async fn record_job_failed_state() {
         exit_code: Some(1),
         killed_reason: None,
         tokens_new: 30_000,
+        tokens_worked: 30_000,
         calls: 10,
         session_file: None,
         duration_s: 60.0,
@@ -168,6 +170,7 @@ async fn record_job_cap_kill_without_a_session_stays_killed() {
         exit_code: None,
         killed_reason: Some("cap".to_owned()),
         tokens_new: 50_000,
+        tokens_worked: 50_000,
         calls: 20,
         session_file: None,
         duration_s: 300.0,
@@ -212,6 +215,7 @@ async fn record_job_cap_kill_with_a_session_suspends() {
         exit_code: None,
         killed_reason: Some("cap".to_owned()),
         tokens_new: 50_000,
+        tokens_worked: 50_000,
         calls: 20,
         session_file: Some("/tmp/sess.jsonl".to_owned()),
         duration_s: 300.0,
@@ -259,6 +263,7 @@ async fn record_job_wallclock_kill_with_work_and_a_session_suspends() {
         exit_code: None,
         killed_reason: Some("wallclock".to_owned()),
         tokens_new,
+        tokens_worked: tokens_new,
         calls: 20,
         session_file: Some("/tmp/sess.jsonl".to_owned()),
         duration_s: 1800.0,
@@ -287,6 +292,117 @@ async fn record_job_wallclock_kill_with_work_and_a_session_suspends() {
         .map(|j| j.id)
         .collect();
     assert_eq!(resumable, vec![worked_id]);
+}
+
+/// A scripted `omp` that writes a session in its `--session-dir` with
+/// `records` (JSON lines after the header), prints nothing and exits 1:
+/// a worker whose provider failed it.
+fn failing_omp(records: &[serde_json::Value]) -> String {
+    let mut sh = String::from(
+        "SDIR=\"\"\nfor a in \"$@\"; do case \"$a\" in --session-dir=*) SDIR=\"${a#--session-dir=}\";; esac; done\n\
+         mkdir -p \"$SDIR\"\nL=\"$SDIR/session-01.jsonl\"\n\
+         printf '%s\\n' '{\"type\":\"session\",\"version\":3,\"id\":\"s1\"}' > \"$L\"\n",
+    );
+    for record in records {
+        use std::fmt::Write as _;
+        let _ = writeln!(sh, "printf '%s\\n' '{record}' >> \"$L\"");
+    }
+    sh.push_str("exit 1\n");
+    sh
+}
+
+/// With `auto` thinking omp pays the smol model's effort judgment (a
+/// `model_usage` record) before the conversation's first turn, so a
+/// worker its provider refuses at that turn (`model_not_supported`, a
+/// rate limit) has spent tokens and left a transcript without doing
+/// anything. It fails rather than being suspended and resumed into the
+/// same wall; a worker that answered before it failed is suspended as
+/// before. End to end: `run_worker` over the session the failing worker
+/// wrote, then `record_job`.
+#[tokio::test]
+async fn a_worker_refused_before_its_first_answer_fails_though_omp_spent_judging() {
+    let (dir, path, pool) = fresh_db().await;
+    seed_repo(&pool).await;
+    let store = rw_store(&path).await;
+    let bins = support::FakeBins::acquire("refused-first-turn");
+    let mut cfg = support::load_config(dir.path());
+    cfg.poll_s = 0.02;
+
+    let judged = serde_json::json!({
+        "type": "model_usage",
+        "purpose": "auto-thinking",
+        "usage": {"input": 900, "output": 40, "cacheWrite": 0},
+    });
+    let refused = serde_json::json!({
+        "type": "message",
+        "message": {
+            "role": "assistant",
+            "stopReason": "error",
+            "errorMessage": "model_not_supported",
+            "usage": {"input": 0, "output": 0, "cacheWrite": 0},
+        },
+    });
+    let answered = serde_json::json!({
+        "type": "message",
+        "message": {
+            "role": "assistant",
+            "usage": {"input": 3000, "output": 500, "cacheWrite": 200},
+        },
+    });
+
+    let mut states = Vec::new();
+    for (chain, kind, records) in [
+        (1, RepoJobKind::Hunt, vec![judged.clone(), refused.clone()]),
+        (2, RepoJobKind::TestGap, vec![judged, answered, refused]),
+    ] {
+        bins.script("omp", &failing_omp(&records));
+        let ws = hunter::workspace::Workspace::for_chain(&cfg.work_root, &dir.join("clone"), chain)
+            .of_repo(1);
+        std::fs::create_dir_all(&ws.tree).unwrap();
+        let rr = hunter::backends::omp_scavenge::harness::run_worker(
+            &cfg,
+            &ws,
+            "hunt",
+            Some(1_000_000),
+            30,
+            None,
+            None,
+            None,
+            &hunter::child::Leash::default(),
+        );
+        assert_eq!(rr.exit_code, Some(1), "{rr:?}");
+        assert!(rr.tokens_new > 0 && rr.session_file.is_some(), "{rr:?}");
+        let job = support::scope(&store)
+            .create_job(JobStart::fresh_repo(kind, 1), Some(1_000_000), None)
+            .await
+            .unwrap()
+            .job;
+        states.push(
+            hunter::scheduler::record_job(&store, job, &rr, None, None)
+                .await
+                .unwrap()
+                .state(),
+        );
+    }
+    assert_eq!(
+        states,
+        [
+            hunter::domain::JobState::Failed,
+            hunter::domain::JobState::Suspended
+        ],
+        "refused before answering: failed; answered, then failed: suspended"
+    );
+    // Both spends are the window's; the work is recorded apart, for the
+    // resume chain's count of tries (`Store::resume_chain_stats`).
+    let rows: Vec<(Option<i64>, Option<i64>)> =
+        sqlx::query_as("SELECT tokens_new, tokens_worked FROM jobs ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        [(Some(940), Some(0)), (Some(940 + 3_700), Some(3_700))]
+    );
 }
 
 // -- 2. create_job + update_job round-trip -----------------------------------
@@ -322,6 +438,7 @@ async fn create_and_update_job_round_trip() {
     job.complete(&JobOutcome {
         state: hunter::domain::FinishedState::Done,
         tokens_new: 80_000,
+        tokens_worked: 80_000,
         calls: 25,
         exit_code: Some(0),
         killed_reason: None,
@@ -609,6 +726,7 @@ async fn a_downgrade_fails_the_recorded_job_and_no_other() {
         let outcome = JobOutcome {
             state: FinishedState::Done,
             tokens_new: 1_000,
+            tokens_worked: 1_000,
             calls: 1,
             exit_code: Some(0),
             killed_reason: None,
@@ -756,6 +874,7 @@ async fn a_settled_claim_spares_a_finding_a_running_job_works_on() {
         .complete(&JobOutcome {
             state: hunter::domain::FinishedState::Failed,
             tokens_new: 0,
+            tokens_worked: 0,
             calls: 0,
             exit_code: Some(1),
             killed_reason: None,

@@ -1473,6 +1473,7 @@ fn withdraw_then_classify(keep_transcript: bool) -> ScriptedBackend {
                 exit_code: None,
                 killed_reason: Some("resume-unavailable".to_owned()),
                 tokens_new: 0,
+                tokens_worked: 0,
                 calls: 0,
                 session_file: None,
                 duration_s: 0.0,
@@ -3922,6 +3923,7 @@ async fn a_released_engage_retry_that_did_nothing_still_publishes() {
     let rate_limited = ScriptedBackend::staged(|_, session| RunResult {
         exit_code: Some(1),
         tokens_new: 0,
+        tokens_worked: 0,
         session_file: session.map(|p| p.to_string_lossy().into_owned()),
         ..done()
     });
@@ -4565,6 +4567,7 @@ fn suspended_by(tree: &std::path::Path, killed_reason: &str) -> hunter::types::R
         exit_code: None,
         killed_reason: Some(killed_reason.to_owned()),
         tokens_new: 30_000,
+        tokens_worked: 30_000,
         calls: 3,
         session_file: Some(session.to_string_lossy().into_owned()),
         duration_s: 1.0,

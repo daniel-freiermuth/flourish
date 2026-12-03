@@ -636,6 +636,7 @@ async fn an_unmetered_failure_counts_only_while_the_provider_is_reachable() {
         let failing = ScriptedBackend::new(move |_| RunResult {
             exit_code: Some(1),
             tokens_new,
+            tokens_worked: tokens_new,
             ..support::done()
         })
         .needing(&[provider])
@@ -661,6 +662,49 @@ async fn an_unmetered_failure_counts_only_while_the_provider_is_reachable() {
         );
         assert_eq!(f.finding().await.status, FindingStatus::Rechecking);
     }
+}
+
+/// A worker that spent before it worked -- omp's effort judgment of `auto`
+/// thinking, paid before the first turn -- and then failed while its
+/// provider could not be reached never got to the finding: not counted,
+/// its job closed as unstarted. What it spent is the window's all the
+/// same, so the job row records it and the budget's ledger counts it.
+#[tokio::test]
+async fn a_run_that_only_judged_before_an_outage_still_records_its_spend() {
+    use hunter::backend::SpendLedger as _;
+    let provider = support::PROVIDER_HOST;
+    let mut f = fixture("recheck-judged-offline", FindingStatus::Rechecking).await;
+    f.cfg.network_gate = true;
+    let judged = ScriptedBackend::new(move |_| RunResult {
+        exit_code: Some(1),
+        tokens_new: 900,
+        tokens_worked: 0,
+        calls: 1,
+        ..support::done()
+    })
+    .needing(&[provider])
+    .offline(&[provider]);
+
+    let summary = f.recheck(&judged).await;
+
+    assert_eq!(
+        summary.unreachable.as_deref(),
+        Some(provider),
+        "{summary:?}"
+    );
+    assert_eq!(f.streak().await.streak, 0, "not counted: {summary:?}");
+    // Its work recorded as none (`tokens_worked = 0`), so it is no try at
+    // the work for a later resume chain (`Store::resume_chain_stats`).
+    let (state, tokens, worked, calls): (String, Option<i64>, Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT state, tokens_new, tokens_worked, calls FROM jobs")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (state.as_str(), tokens, worked, calls),
+        ("failed", Some(900), Some(0), Some(1))
+    );
+    assert_eq!(f.store.finished_since(0).await.unwrap(), 900);
 }
 
 /// A recheck whose backend cannot run its worker is a failed recheck

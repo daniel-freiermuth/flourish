@@ -623,19 +623,17 @@ impl Config {
             auth_gateway.broker_port,
             auth_gateway.gateway_port
         );
-        // Anthropic workers reach their provider through the auth gateway
-        // with `--api-key`, and omp (18.12.3) refuses `--api-key` unless it
-        // is also told the model with `--model`: without one every worker
-        // exits at once, a resume always (omp takes no model from its
-        // settings when resuming). Each job class therefore needs a model.
+        // Workers run with hunter's committed omp settings and nothing of
+        // the operator's (`harness::WORKER_CONFIG`), which name no model:
+        // `--model` is the only model a worker is told, whichever the
+        // provider, and without one it would run on whatever omp picks by
+        // default. Each job class therefore needs a model.
         let models = &raw.models;
         let has_model = |class: &Option<String>| class.is_some() || models.default.is_some();
         anyhow::ensure!(
-            llm_provider != LlmProvider::Anthropic
-                || has_model(&models.hunt) && has_model(&models.fix),
-            "{}: models.default (or both models.hunt and models.fix) must name a model when \
-             backend.llmProvider is anthropic: workers reach it through the auth gateway with \
-             --api-key, which omp accepts only together with --model",
+            has_model(&models.hunt) && has_model(&models.fix),
+            "{}: models.default (or both models.hunt and models.fix) must name a model: \
+             workers have no model settings of their own and are told theirs with --model",
             cfg_path.display()
         );
 
