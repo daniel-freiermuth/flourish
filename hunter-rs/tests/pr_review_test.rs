@@ -894,7 +894,8 @@ async fn a_first_round_with_nothing_to_review_is_recorded_not_retried() {
 /// gave nothing is no clean one): each round fails, counted toward the
 /// review's hold, its retry waits out the backoff, and the
 /// [`PR_REVIEW_HOLD_AT`]th holds the review, which is then not picked:
-/// no reviewer is paid for again without end.
+/// no reviewer is paid for again without end. A reviewer that ran is
+/// recorded with its spend and work all the same.
 async fn unread_pr_review_rounds(label: &str, before: bool) {
     let real = support::real_bwrap();
     let bins = FakeBins::acquire(label);
@@ -943,6 +944,15 @@ async fn unread_pr_review_rounds(label: &str, before: bool) {
     assert_eq!(support::guard_events(&f.store).await, Vec::<String>::new());
     let runs = if before { 0 } else { rounds as usize };
     assert_eq!(backend.runs().len(), runs);
+    // Each reviewer here worked all it spent (1,000 tokens).
+    let paid = i64::try_from(runs).unwrap() * 1_000;
+    let recorded: (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(tokens_new), 0), COALESCE(SUM(tokens_worked), 0) FROM jobs",
+    )
+    .fetch_one(&f.pool().await)
+    .await
+    .unwrap();
+    assert_eq!(recorded, (paid, paid));
     let pick = pick_next(&support::scope(&f.store), &f.cfg, None)
         .await
         .unwrap();

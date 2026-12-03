@@ -787,6 +787,7 @@ async fn a_continued_fix_resumes_its_checkpoint_and_is_ordinary_again() {
         let mut result = support::done();
         result.exit_code = Some(1);
         result.tokens_new = 0;
+        result.tokens_worked = 0;
         result.stdout_tail = "provider access denied".to_owned();
         result.session_file = session.map(|path| path.to_string_lossy().into_owned());
         result
@@ -894,6 +895,7 @@ async fn an_interrupted_continue_resumes_as_an_ordinary_resume() {
         let mut result = support::done();
         result.exit_code = Some(1);
         result.tokens_new = 0;
+        result.tokens_worked = 0;
         result.session_file = session.map(|path| path.to_string_lossy().into_owned());
         result
     });
@@ -2820,6 +2822,7 @@ fn ended(mut result: hunter::types::RunResult, ending: Ending) -> hunter::types:
         Ending::Failed => {
             result.exit_code = Some(1);
             result.tokens_new = 0;
+            result.tokens_worked = 0;
             result.calls = 0;
         }
         Ending::Wallclock => {
@@ -3706,6 +3709,90 @@ async fn a_clean_review_ships_and_the_reviewer_ran_fresh_in_its_own_session() {
     );
     assert_eq!(shipped_subject(&f), "fix: the real bug");
     assert_eq!(pr_body(&bins), "the body", "a clean review adds nothing");
+    // The job's spend and work are its fixer's and its reviewer's, summed
+    // alike: each run here worked all it spent (1,000 tokens).
+    let recorded: (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT tokens_new, tokens_worked FROM jobs WHERE id = ?1")
+            .bind(summary.job_id)
+            .fetch_one(&support::open_pool(&f.db).await)
+            .await
+            .unwrap();
+    assert_eq!(recorded, (Some(2_000), Some(2_000)));
+}
+
+/// The omp agent directory of a run in `session` (beside it,
+/// `agent-<name>`), as the harness makes it, with an omp database in it.
+fn agent_dir_like_the_harness(session: &std::path::Path) -> std::path::PathBuf {
+    let name = session.file_name().unwrap().to_string_lossy();
+    let agent = session.with_file_name(format!("agent-{name}"));
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("models.db"), "omp's model cache").unwrap();
+    agent
+}
+
+/// Every session's omp agent directory holds omp's databases (a 4.6 MB
+/// `models.db`), and none outlives its session: a review round's goes
+/// when the round ends, the chain's own when the chain is released (a
+/// shipped fix), and with it a round's a dead daemon left (here planted
+/// by the first run); a suspended chain's, which its resume continues,
+/// stays. A worker that closed its directory (`chmod 000`, here the
+/// reviewer and the dead round) does not keep it from going.
+#[tokio::test]
+async fn a_sessions_agent_directory_goes_once_nothing_resumes_the_session() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let close = |dir: &std::path::Path| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    };
+    let made = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let worker = |acts: Vec<Act>, made: std::sync::Arc<std::sync::Mutex<Vec<_>>>| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        ScriptedBackend::seeing(move |run| {
+            let agent = agent_dir_like_the_harness(&run.session);
+            made.lock().unwrap().push(agent.clone());
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if i == 0 {
+                let left = run.session.parent().unwrap().join("review-9-1");
+                let left = agent_dir_like_the_harness(&left);
+                close(&left);
+                made.lock().unwrap().push(left);
+            } else {
+                close(&agent);
+            }
+            run_act(run, i, acts[i])
+        })
+    };
+
+    let bins = support::FakeBins::acquire("fix-agent-dirs");
+    bins.ok("gh", "https://github.com/acme/widget/pull/42");
+    let f = reviewed_fixture("fix-agent-dirs", 3).await;
+    let summary = fix(
+        &f,
+        &worker(vec![Act::Fix, Act::Review(CLEAN)], made.clone()),
+    )
+    .await;
+    assert_eq!(summary.outcome.as_deref(), Some("pr_open"), "{summary:?}");
+    let shipped = std::mem::take(&mut *made.lock().unwrap());
+    assert_eq!(
+        shipped.len(),
+        3,
+        "the fixer's, a dead daemon's round's and the reviewer's"
+    );
+    for agent in &shipped {
+        assert!(!agent.exists(), "{} outlived its session", agent.display());
+    }
+
+    let f = reviewed_fixture("fix-agent-dirs-suspended", 3).await;
+    let summary = fix(
+        &f,
+        &worker(vec![Act::FixThen(Ending::Capped)], made.clone()),
+    )
+    .await;
+    let suspended = std::mem::take(&mut *made.lock().unwrap());
+    assert_eq!(suspended.len(), 2, "{summary:?}");
+    assert!(
+        suspended[0].join("models.db").exists(),
+        "a suspended chain's agent directory is its resume's: {summary:?}"
+    );
 }
 
 /// A worker owns its repository and may plant there what makes git run
@@ -11202,8 +11289,8 @@ async fn an_unread_tree_after_a_review_is_read_again() {
 
 /// The jail failing on both reads of the tree after the reviewer ran: the
 /// round is no changed tree, and the attempt is kept at it, the daemon's
-/// failure; its retry puts the tree back, has the round again, its
-/// reviewer too, and ships.
+/// failure, its reviewer's spend and work counted; its retry puts the
+/// tree back, has the round again, its reviewer too, and ships.
 #[tokio::test]
 async fn an_unread_tree_after_a_review_keeps_the_round() {
     let real = support::real_bwrap();
@@ -11225,6 +11312,15 @@ async fn an_unread_tree_after_a_review_keeps_the_round() {
     );
     assert_eq!(checkpoint(&f).await, kept.job_id, "kept at the round");
     assert!(!bins.called_with("gh", "create"), "nothing ships");
+    // The reviewer's spend and work are the kept job's, beside its
+    // fixer's: each run here worked all it spent (1,000 tokens).
+    let recorded: (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT tokens_new, tokens_worked FROM jobs WHERE id = ?1")
+            .bind(kept.job_id)
+            .fetch_one(&support::open_pool(&f.db).await)
+            .await
+            .unwrap();
+    assert_eq!(recorded, (Some(2_000), Some(2_000)));
     let plan = pending_resume(&f).await;
     let retry = reviewed_worker(vec![Act::Review(CLEAN)]);
     let shipped = resume(&f, &plan, &retry).await;
