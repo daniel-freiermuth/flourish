@@ -327,18 +327,33 @@ async fn upgrading_rewrites_name_derived_clone_paths() {
     pool.close().await;
 
     let store = Store::connect(&path).await.expect("roll forward");
+    // The column as migrated: no reader uses it for the clone any more
+    // (`Store::clone_dir`), but the migration's rewrite still holds.
+    let column = |id: i64| {
+        let path = path.clone();
+        async move {
+            let pool = support::open_pool(&path).await;
+            let value: String = sqlx::query_scalar("SELECT path FROM repos WHERE id = ?1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+            value
+        }
+    };
 
-    let widget = store.get_repo_by_id(1).await.unwrap().unwrap();
     assert_eq!(
-        widget.path, "/wr/repos/repo-1",
+        column(1).await,
+        "/wr/repos/repo-1",
         "a name-derived path must become id-derived"
     );
     // A path that is not `<dir>/<name>` was put there by hand, and the
     // migration's WHERE guard leaves it alone: guessing at it would be
     // worse than leaving it visible.
-    let odd = store.get_repo_by_id(2).await.unwrap().unwrap();
     assert_eq!(
-        odd.path, "/somewhere/else",
+        column(2).await,
+        "/somewhere/else",
         "an unrecognised path is left alone"
     );
 

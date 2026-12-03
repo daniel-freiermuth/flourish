@@ -39,17 +39,42 @@ use sqlx::sqlite::SqliteConnectOptions;
 // ---------------------------------------------------------------------------
 
 /// A scratch directory removed on drop, panic or not.
+///
+/// Shown read-write to every sandboxed worker started from now on, in
+/// this process or a daemon it starts ([`hunter::sandbox::TEST_BINDS_ENV`]):
+/// the tests' scripted programs log and read their fixtures here. A test
+/// of what a worker must NOT see makes its directories
+/// [`TempDir::hidden`].
 pub struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
+        let dir = Self::hidden(label);
+        let mut shown: Vec<PathBuf> = std::env::var_os(hunter::sandbox::TEST_BINDS_ENV)
+            .map_or_else(Vec::new, |v| std::env::split_paths(&v).collect());
+        shown.push(dir.path.clone());
+        let joined = std::env::join_paths(shown).expect("join sandbox binds");
+        // SAFETY: the suite runs one test per process (nextest only, see
+        // `require_process_isolation`); a test makes its directories
+        // before it starts anything that reads the environment.
+        unsafe { std::env::set_var(hunter::sandbox::TEST_BINDS_ENV, joined) };
+        dir
+    }
+
+    /// A scratch directory no sandboxed worker sees.
+    pub fn hidden(label: &str) -> Self {
+        Self::hidden_in(&std::env::temp_dir(), label)
+    }
+
+    /// [`Self::hidden`] in `base`, on another filesystem, say.
+    pub fn hidden_in(base: &Path, label: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let path = base.join(format!(
             "hunter-test-{label}-{}-{nanos}",
             std::process::id()
         ));
@@ -75,7 +100,9 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        // A sandboxed worker's home layer holds overlay work directories
+        // mode 000, which a plain `remove_dir_all` cannot enter.
+        let _ = hunter::trees::remove(&self.path);
     }
 }
 
@@ -140,6 +167,7 @@ pub fn test_config(root: &Path) -> hunter::config::Config {
         provider_hosts: None,
         network_gate: false,
         auth_gateway: hunter::config::AuthGatewayConfig::default(),
+        sandbox_extra_paths: Vec::new(),
         hunt_max_wall_s: 1800,
         hunt_max_findings: 8,
         hunt_rehunt_days: 90,
@@ -709,6 +737,9 @@ pub struct ScriptedBackend {
     /// Why workers get no credentials (`Backend::auth_unavailable`),
     /// [`ScriptedBackend::auth_down`].
     auth_down: Option<String>,
+    /// Run the scripted `omp` on `PATH` in the real worker sandbox under
+    /// this config ([`ScriptedBackend::in_sandbox`]) before the closure.
+    sandbox: Option<hunter::config::Config>,
 }
 
 impl ScriptedBackend {
@@ -740,6 +771,7 @@ impl ScriptedBackend {
             on_decide: None,
             usage_delta: None,
             auth_down: None,
+            sandbox: None,
         }
     }
 
@@ -748,6 +780,18 @@ impl ScriptedBackend {
     #[must_use]
     pub fn denying_above(mut self, tokens: i64) -> Self {
         self.deny_above = Some(tokens);
+        self
+    }
+
+    /// First run the scripted `omp` (on `PATH`, [`FakeBins::omp`]) as the
+    /// worker, in the real sandbox under `cfg` (`harness::run_worker`), so
+    /// what it writes reaches the daemon only as the sandbox lets it; then
+    /// the closure, whose result is the run's when the worker exited 0
+    /// (the scripted worker writes no ledger: metering is not under test
+    /// here). Otherwise the worker's own result.
+    #[must_use]
+    pub fn in_sandbox(mut self, cfg: hunter::config::Config) -> Self {
+        self.sandbox = Some(cfg);
         self
     }
 
@@ -953,6 +997,22 @@ impl Backend for ScriptedBackend {
             // chain reaches the operator or only the outermost message.
             return Err(anyhow::anyhow!("test: the blocking task panicked")
                 .context("test: the backend failed before the worker ran"));
+        }
+        if let Some(cfg) = &self.sandbox {
+            let worker = hunter::backends::omp_scavenge::harness::run_worker(
+                cfg,
+                ws,
+                prompt,
+                cap_tokens,
+                max_wall_s,
+                None,
+                resume_from,
+                None,
+                &hunter::child::Leash::default(),
+            );
+            if worker.exit_code != Some(0) {
+                return Ok(worker);
+            }
         }
         let mut result = (self.run)(&run);
         if self.usage_delta.is_some() {
@@ -1336,4 +1396,647 @@ pub fn private_cgroup(label: &str) -> PathBuf {
     std::fs::create_dir(&dir).expect("make a cgroup: run the tests in a delegated one");
     std::fs::write(dir.join("cgroup.procs"), "0").expect("move into the test's cgroup");
     dir
+}
+
+/// Make the default branch `branch` of `clone`'s origin use Git LFS: a
+/// `.gitattributes` assigning `filter=lfs`, committed in a throwaway tree
+/// of the clone, pushed through the clone's own remote (its URL rewrites
+/// included), and fetched back.
+pub fn push_lfs_to_origin(clone: &Path, branch: &str) {
+    let author = clone.with_extension("lfs-author");
+    let a = author.to_string_lossy().into_owned();
+    git(
+        clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &a,
+            &format!("origin/{branch}"),
+        ],
+    );
+    std::fs::write(
+        author.join(".gitattributes"),
+        "*.psd filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .expect("write .gitattributes");
+    git(&author, &["add", ".gitattributes"]);
+    git(
+        &author,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "lfs",
+        ],
+    );
+    git(
+        &author,
+        &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+    );
+    git(clone, &["worktree", "remove", "--force", &a]);
+    git(clone, &["fetch", "-q", "origin"]);
+}
+
+/// The clone of the repo `finding_id` belongs to, as its row names it.
+pub async fn clone_of_finding(store: &hunter::store::Store, finding_id: i64) -> PathBuf {
+    let finding = store.get_finding(finding_id).await.unwrap().unwrap();
+    let repo = store
+        .get_repo_by_id(finding.repo_id)
+        .await
+        .unwrap()
+        .unwrap();
+    PathBuf::from(repo.path)
+}
+
+/// Make `clone`, cloned from a local origin, hunter's own clone of the repo
+/// at `url`, a forge no test reaches: its configured origin is `url`, as
+/// `git clone -- <url>` records it and the daemon checks before any job
+/// works in it, while git itself goes on using the local one. `git config
+/// --get` answers with the last of several `remote.origin.url`, and a fetch
+/// uses the first; a rewrite of `url` (`insteadOf`) would send a push to
+/// `url` there too, which a test routes, or lets fail, on its own.
+/// Run again after the repo's URL changed.
+pub fn record_origin(clone: &Path, url: &str) {
+    let local = local_origin(clone);
+    git(
+        clone,
+        &["config", "--replace-all", "remote.origin.url", &local],
+    );
+    git(clone, &["config", "--add", "remote.origin.url", url]);
+    git(clone, &["config", "remote.origin.pushurl", &local]);
+}
+
+/// The origin git fetches `clone` from ([`record_origin`]).
+pub fn local_origin(clone: &Path) -> String {
+    git(clone, &["config", "--get-all", "remote.origin.url"])
+        .lines()
+        .next()
+        .expect("a clone has an origin")
+        .to_owned()
+}
+
+/// Point repo `repo_id`'s row, in the database at `db`, at a checkout
+/// elsewhere, as an older database might name the operator's own: a copy
+/// of `clone` beside its `repos/` directory, whose git state (`HEAD`,
+/// `config`, `FETCH_HEAD`, `packed-refs`, every ref, the worktree
+/// registry) is kept beside it for [`assert_elsewhere_untouched`]. hunter
+/// works in its own clone and never looks there. Returns the copy.
+pub async fn point_row_elsewhere(db: &Path, repo_id: i64, clone: &Path) -> PathBuf {
+    let elsewhere = clone
+        .parent()
+        .and_then(Path::parent)
+        .expect("a clone under repos/")
+        .join(format!("elsewhere-repo-{repo_id}"));
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(clone)
+        .arg(&elsewhere)
+        .status()
+        .expect("cp");
+    assert!(copied.success(), "copying {} failed", clone.display());
+    std::fs::write(
+        elsewhere.with_extension("state"),
+        format!("{:?}", git_state(&elsewhere)),
+    )
+    .expect("write the checkout's state");
+    sqlx::query("UPDATE repos SET path = ?1 WHERE id = ?2")
+        .bind(elsewhere.to_string_lossy().to_string())
+        .bind(repo_id)
+        .execute(&open_pool(db).await)
+        .await
+        .expect("point the row elsewhere");
+    elsewhere
+}
+
+/// Assert the checkout [`point_row_elsewhere`] made is byte for byte as it
+/// was: hunter ran no git there.
+pub fn assert_elsewhere_untouched(elsewhere: &Path) {
+    let before =
+        std::fs::read_to_string(elsewhere.with_extension("state")).expect("the checkout's state");
+    assert_eq!(
+        format!("{:?}", git_state(elsewhere)),
+        before,
+        "{} was changed",
+        elsewhere.display()
+    );
+}
+
+/// `dir`'s git state as files: `HEAD`, `config`, `FETCH_HEAD`,
+/// `packed-refs`, `index`, and everything under `refs/`, `worktrees/` and
+/// `logs/`, by path, in order.
+fn git_state(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(at: &Path, base: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let Ok(meta) = std::fs::symlink_metadata(at) else {
+            return;
+        };
+        if meta.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(at)
+                .expect("read dir")
+                .map(|e| e.expect("entry").path())
+                .collect();
+            entries.sort();
+            for entry in entries {
+                walk(&entry, base, out);
+            }
+        } else {
+            let rel = at.strip_prefix(base).expect("under base").to_owned();
+            out.push((rel, std::fs::read(at).unwrap_or_default()));
+        }
+    }
+    let git = dir.join(".git");
+    let mut out = Vec::new();
+    for part in [
+        "HEAD",
+        "config",
+        "FETCH_HEAD",
+        "packed-refs",
+        "index",
+        "refs",
+        "worktrees",
+        "logs",
+    ] {
+        walk(&git.join(part), &git, &mut out);
+    }
+    out
+}
+
+/// Where [`point_row_elsewhere`] put repo `repo_id`'s checkout elsewhere,
+/// from the repo's own clone `clone`.
+pub fn elsewhere_of(clone: &Path, repo_id: i64) -> PathBuf {
+    clone
+        .parent()
+        .and_then(Path::parent)
+        .expect("a clone under repos/")
+        .join(format!("elsewhere-repo-{repo_id}"))
+}
+
+/// [`assert_elsewhere_untouched`] for repo `repo_id`, its row pointed
+/// elsewhere by its fixture.
+pub fn assert_repo_elsewhere_untouched(store: &Store, repo_id: i64) {
+    assert_elsewhere_untouched(&elsewhere_of(&store.clone_dir(repo_id), repo_id));
+}
+
+impl FakeBins {
+    /// Remove hunter's own clone of `repo_id` (`Store::clone_dir`), as
+    /// after an upgrade whose row named a checkout elsewhere: whichever
+    /// job of the repo runs next has to make it. The fixtures' repo URLs
+    /// name forges no test reaches, so for this process the repo's URL
+    /// leads to the removed clone's origin (`url.<origin>.insteadOf`,
+    /// through `GIT_CONFIG_*`), which the new clone is made from; the
+    /// clone keeps the row's URL as its origin, as a real one does.
+    pub async fn remove_clone(&self, store: &Store, repo_id: i64) -> [EnvGuard; 3] {
+        let clone = store.clone_dir(repo_id);
+        let origin = local_origin(&clone);
+        let url = store.get_repo_by_id(repo_id).await.unwrap().unwrap().url;
+        std::fs::remove_dir_all(&clone).unwrap();
+        self.route(&url, Path::new(&origin))
+    }
+}
+
+/// A job made the clone [`FakeBins::remove_clone`] removed, where
+/// hunter's own is.
+pub fn assert_cloned(store: &Store, repo_id: i64) {
+    let clone = store.clone_dir(repo_id);
+    assert!(
+        clone.join(".git").is_dir(),
+        "{} was cloned by the job",
+        clone.display()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// N cycles make progress
+// ---------------------------------------------------------------------------
+
+/// How many job-lane cycles each step of [`assert_progress`] runs: more
+/// than any streak holds at, so work that is retried at once, uncounted,
+/// shows as more attempts than that.
+pub const CYCLES: usize = 10;
+
+/// Longer than any pause a repo's failures make it wait
+/// (`scheduler::stopped_repos`).
+pub const PAST_ANY_PAUSE_MS: i64 = 7 * 86_400_000;
+
+/// A repo no job of which can work in its clone until [`Self::mend`].
+pub struct BrokenClone {
+    pub repo_id: i64,
+    /// The failure its `sync` counts.
+    key: &'static str,
+    how: Broken,
+}
+
+enum Broken {
+    /// Gone, and not to be made again ([`FakeBins::break_clone`]).
+    Unmade {
+        url: String,
+        /// The origin the clone was made from, which mending leads the URL
+        /// back to.
+        origin: String,
+        route: Option<[EnvGuard; 3]>,
+    },
+    /// Another repository's ([`misplace_clone`]).
+    Foreign {
+        config: PathBuf,
+        /// The clone's own configuration, which mending puts back.
+        was: String,
+    },
+}
+
+impl BrokenClone {
+    /// Let the repo's jobs work again: its clone can be made from the
+    /// origin it was cloned from, or is the repo's again.
+    pub fn mend(&mut self, bins: &FakeBins) {
+        match &mut self.how {
+            Broken::Unmade { url, origin, route } => {
+                // The old guards first: each restores what it found, and
+                // the new ones must find the environment as it was before
+                // the break.
+                drop(route.take());
+                *route = Some(bins.route(url, Path::new(origin)));
+            }
+            Broken::Foreign { config, was } => std::fs::write(config, was).unwrap(),
+        }
+    }
+}
+
+/// Make hunter's clone of `repo_id` one of another repository, as a
+/// directory a failed reclamation left behind is: its origin is another
+/// one, which can be fetched and has every branch the repo's own has, so
+/// only the origin's name tells a job that it is in the wrong clone.
+pub fn misplace_clone(store: &Store, repo_id: i64) -> BrokenClone {
+    let clone = store.clone_dir(repo_id);
+    let other = clone.with_file_name("somebody-elses.git");
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .arg(local_origin(&clone))
+        .arg(&other)
+        .status()
+        .expect("cp");
+    assert!(copied.success(), "copying the origin failed");
+    let config = clone.join(".git/config");
+    let was = std::fs::read_to_string(&config).unwrap();
+    git(
+        &clone,
+        &[
+            "config",
+            "--replace-all",
+            "remote.origin.url",
+            &other.to_string_lossy(),
+        ],
+    );
+    BrokenClone {
+        repo_id,
+        key: "origin mismatch",
+        how: Broken::Foreign { config, was },
+    }
+}
+
+impl FakeBins {
+    /// For this process, repo URL `url` leads to `to`
+    /// (`url.<to>.insteadOf`, through `GIT_CONFIG_*`).
+    pub fn route(&self, url: &str, to: &Path) -> [EnvGuard; 3] {
+        let rule = format!("url.{}.insteadOf", to.display());
+        [
+            self.env("GIT_CONFIG_COUNT", Path::new("1")),
+            self.env("GIT_CONFIG_KEY_0", Path::new(&rule)),
+            self.env("GIT_CONFIG_VALUE_0", Path::new(url)),
+        ]
+    }
+
+    /// Remove hunter's own clone of `repo_id`, and lead its URL nowhere,
+    /// so every job of the repo fails making it again, at once and
+    /// without a network, as against a forge that does not answer.
+    pub async fn break_clone(&self, store: &Store, repo_id: i64) -> BrokenClone {
+        let clone = store.clone_dir(repo_id);
+        let origin = local_origin(&clone);
+        let url = store.get_repo_by_id(repo_id).await.unwrap().unwrap().url;
+        std::fs::remove_dir_all(&clone).unwrap();
+        let nowhere = clone.with_file_name("no-such-remote.git");
+        BrokenClone {
+            repo_id,
+            key: "clone failed",
+            how: Broken::Unmade {
+                route: Some(self.route(&url, &nowhere)),
+                url,
+                origin,
+            },
+        }
+    }
+}
+
+/// Add repo `good`, never hunted, whose local origin works, with a stub
+/// playbook for each scan the rotation offers it: the work
+/// [`assert_progress`] expects to run while another repo is stuck. Its id.
+pub async fn add_good_repo(store: &Store, cfg: &hunter::config::Config) -> i64 {
+    let root = cfg.work_root.join("good-repo");
+    let origin = root.join("origin.git");
+    let seed = root.join("seed");
+    std::fs::create_dir_all(&root).unwrap();
+    git(
+        &root,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            &origin.to_string_lossy(),
+        ],
+    );
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            &origin.to_string_lossy(),
+            &seed.to_string_lossy(),
+        ],
+    );
+    std::fs::write(seed.join("README.md"), "good\n").unwrap();
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-qm", "seed"]);
+    git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+    let playbooks = hunter::playbooks::playbook_dir(&cfg.root);
+    std::fs::create_dir_all(&playbooks).unwrap();
+    for kind in [
+        "hunt",
+        "test_gap",
+        "refactor",
+        "modernization",
+        "standards",
+        "simplification",
+    ] {
+        let path = playbooks.join(format!("{kind}.md"));
+        if !path.exists() {
+            std::fs::write(path, format!("{kind}\n")).unwrap();
+        }
+    }
+    let repos = store.clone_dir(0);
+    store
+        .add_repo(
+            "good",
+            &origin.to_string_lossy(),
+            repos.parent().unwrap(),
+            "main",
+            hunter::domain::ForgeName::Github,
+        )
+        .await
+        .unwrap()
+}
+
+/// One line per cycle of `summaries`: its work, how it ended, and the head
+/// of its error or skip, for an assertion's message.
+pub fn brief(summaries: &[hunter::scheduler::CycleSummary]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for s in summaries {
+        let why = s.error.as_deref().or(s.skipped.as_deref()).unwrap_or("");
+        let why: String = why.chars().take(80).collect();
+        let _ = write!(
+            out,
+            "\n  {:?} {:?} {:?} {:?} {:?} {why}",
+            s.repo,
+            s.kind,
+            s.state,
+            s.outcome,
+            s.idle.as_deref().or(s.denied.as_deref()),
+        );
+    }
+    out
+}
+
+/// Run [`CYCLES`] job-lane cycles on `jobs`; their summaries.
+pub async fn run_cycles(
+    jobs: &mut hunter::recovery::JobAuthority,
+    cfg: &hunter::config::Config,
+    backend: &dyn Backend,
+) -> Vec<hunter::scheduler::CycleSummary> {
+    let mut summaries = Vec::with_capacity(CYCLES);
+    for _ in 0..CYCLES {
+        summaries.push(hunter::scheduler::run_cycle(jobs, cfg, backend, None).await);
+    }
+    summaries
+}
+
+/// Repo `repo_id`'s `sync` streak: with nothing else counted on it, how
+/// many times its clone would not do since it last succeeded or was
+/// restarted.
+pub async fn sync_streak(store: &Store, repo_id: i64) -> i64 {
+    store
+        .repo_work_streak(repo_id, hunter::domain::RepoWorkKind::Sync)
+        .await
+        .unwrap()
+        .streak
+}
+
+/// The active hold on repo `repo_id`'s `sync`, if any.
+pub async fn sync_hold(store: &Store, repo_id: i64) -> Option<hunter::store::RepoHold> {
+    store
+        .active_repo_holds()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.repo_id == repo_id && h.kind == hunter::domain::RepoWorkKind::Sync)
+}
+
+/// How many jobs repo `repo_id` has had.
+pub async fn jobs_of(store: &Store, repo_id: i64) -> usize {
+    job_states(store, repo_id).await.len()
+}
+
+/// How each job repo `repo_id` has had ended, or is.
+async fn job_states(store: &Store, repo_id: i64) -> Vec<hunter::domain::JobState> {
+    store
+        .list_jobs(i64::MAX)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|j| j.job.repo_id == repo_id)
+        .map(|j| j.job.state)
+        .collect()
+}
+
+/// "N cycles make progress": the job lane, cycle after cycle, with repo
+/// `broken`'s clone broken ([`FakeBins::break_clone`], [`misplace_clone`])
+/// and its work the first the lane would pick, and repo `good`
+/// ([`add_good_repo`]) with work that can run.
+///
+/// - [`CYCLES`] cycles try the clone once: the repo waits out a pause
+///   after each failure instead of being picked again at once, and the
+///   other repo's work runs meanwhile.
+/// - Each pause passed, the next [`CYCLES`] try it once more, and the
+///   third failure holds the repo's `sync` (`<key>: ...`).
+/// - Held, nothing of the repo starts, pause or not. Until here, every job
+///   of the repo that was made failed.
+/// - Mended and restarted, the repo's work has its clone and runs.
+pub async fn assert_progress(
+    store: &Store,
+    cfg: &hunter::config::Config,
+    backend: &dyn Backend,
+    bins: &FakeBins,
+    mut broken: BrokenClone,
+    good: i64,
+) {
+    let stuck = broken.repo_id;
+    let mut jobs = jobs(store);
+    let unfailed = async || {
+        let states = job_states(store, stuck).await;
+        let failed = |s: &&_| **s != hunter::domain::JobState::Failed;
+        states.iter().filter(failed).count()
+    };
+    let before = unfailed().await;
+
+    let first = run_cycles(&mut jobs, cfg, backend).await;
+    assert_eq!(
+        sync_streak(store, stuck).await,
+        1,
+        "one attempt: {}",
+        brief(&first)
+    );
+    assert!(
+        jobs_of(store, good).await > 0,
+        "the other repo's work ran: {}",
+        brief(&first)
+    );
+    assert_cloned(store, good);
+    assert!(sync_hold(store, stuck).await.is_none(), "not held yet");
+    // The cycle it stopped says whose work it was.
+    let (tried, name) = (&first[0], store.get_repo_by_id(stuck).await.unwrap());
+    let place = tried
+        .kind
+        .map(|kind| hunter::store::JobPlace::of(kind, stuck, tried.finding_id));
+    assert_eq!(place, tried.place, "{tried:?}");
+    assert_eq!(tried.repo, name.map(|repo| repo.name), "{tried:?}");
+
+    let age = async || {
+        store
+            .age_repo_failures(stuck, PAST_ANY_PAUSE_MS)
+            .await
+            .unwrap();
+    };
+    age().await;
+    let second = run_cycles(&mut jobs, cfg, backend).await;
+    assert_eq!(sync_streak(store, stuck).await, 2, "{}", brief(&second));
+    assert!(sync_hold(store, stuck).await.is_none(), "not held yet");
+    age().await;
+    let third = run_cycles(&mut jobs, cfg, backend).await;
+    let held = sync_hold(store, stuck).await;
+    let held = held.unwrap_or_else(|| panic!("held at the third: {}", brief(&third)));
+    let named = format!("{}: ", broken.key);
+    assert!(held.detail.starts_with(&named), "{held:?}");
+
+    let (started, streak) = (jobs_of(store, stuck).await, sync_streak(store, stuck).await);
+    age().await;
+    let after = run_cycles(&mut jobs, cfg, backend).await;
+    assert_eq!(
+        jobs_of(store, stuck).await,
+        started,
+        "held: {}",
+        brief(&after)
+    );
+    assert_eq!(sync_streak(store, stuck).await, streak, "{}", brief(&after));
+    assert!(sync_hold(store, stuck).await.is_some());
+    assert_eq!(unfailed().await, before, "no job worked in the clone");
+
+    broken.mend(bins);
+    let by = operator(store).await;
+    store
+        .release_repo_hold(
+            stuck,
+            hunter::domain::RepoWorkKind::Sync,
+            hunter::domain::ReleaseAction::Restart,
+            &by,
+        )
+        .await
+        .unwrap();
+    let restarted = run_cycles(&mut jobs, cfg, backend).await;
+    assert_cloned(store, stuck);
+    assert!(
+        jobs_of(store, stuck).await > started,
+        "the repo works again: {}",
+        brief(&restarted)
+    );
+}
+
+/// Refuse every count of a failure on repo `repo_id`'s work in the database
+/// at `db`, as a write that keeps failing would: a finding's or the repo's
+/// streak, and a PR review's round.
+pub async fn refuse_counts(db: &Path, repo_id: i64) {
+    let streaks = |table: &str, event: &str, of: &str| {
+        format!(
+            "CREATE TRIGGER refuse_{table}_{event} BEFORE {event} ON {table} \
+             WHEN NEW.streak > 0 AND {of} = {repo_id} \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END"
+        )
+    };
+    let finding = "(SELECT repo_id FROM findings WHERE id = NEW.finding_id)";
+    let mut triggers = vec![format!(
+        "CREATE TRIGGER refuse_rounds BEFORE INSERT ON review_rounds \
+         WHEN (SELECT p.repo_id FROM reviews v JOIN pr_reviews p ON p.id = v.pr_review_id \
+               WHERE v.id = NEW.review_id) = {repo_id} \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END"
+    )];
+    for event in ["INSERT", "UPDATE"] {
+        triggers.push(streaks("finding_work", event, finding));
+        triggers.push(streaks("repo_work", event, "NEW.repo_id"));
+    }
+    let pool = open_pool(db).await;
+    for trigger in triggers {
+        sqlx::query(sqlx::AssertSqlSafe(trigger))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// How a job's attempt fails in the [`assert_loop_passed_over`] tests: its
+/// worker exits 1 (`errs` false), or the backend cannot run one, which the
+/// runner returns as its error.
+pub fn failing_worker(errs: bool) -> ScriptedBackend {
+    if errs {
+        return ScriptedBackend::failing();
+    }
+    ScriptedBackend::new(|_| RunResult {
+        exit_code: Some(1),
+        ..done()
+    })
+}
+
+/// The errors the job lane's loop guard logged.
+pub async fn guard_events(store: &Store) -> Vec<String> {
+    store
+        .recent_events(1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "error" && e.message.contains("left its work as it was"))
+        .map(|e| e.message)
+        .collect()
+}
+
+/// The job lane's last line against a loop, over [`CYCLES`] real cycles:
+/// work at `stuck`, the first the lane picks, whose every attempt fails with
+/// the failure counted nowhere ([`refuse_counts`]), is passed over after
+/// the fourth, and repo `other`'s work runs.
+pub async fn assert_loop_passed_over(
+    store: &Store,
+    cfg: &hunter::config::Config,
+    backend: &dyn Backend,
+    stuck: hunter::store::JobPlace,
+    other: i64,
+) {
+    let ran = run_cycles(&mut jobs(store), cfg, backend).await;
+
+    let on_stuck: Vec<bool> = ran.iter().map(|s| s.place == Some(stuck)).collect();
+    let expected: Vec<bool> = (0..CYCLES).map(|n| n < 4).collect();
+    assert_eq!(on_stuck, expected, "{}", brief(&ran));
+    assert!(jobs_of(store, other).await > 0, "{}", brief(&ran));
+    let tripped = guard_events(store).await;
+    assert_eq!(tripped.len(), 1, "{tripped:?}");
 }

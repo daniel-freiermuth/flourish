@@ -474,6 +474,9 @@ pub struct RepoStreak {
     pub kind: RepoWorkKind,
     pub streak: i64,
     pub last_failure: String,
+    /// When it last failed, epoch ms; `None` for a failure counted before
+    /// migration 043.
+    pub last_failure_at: Option<i64>,
 }
 
 /// One active hold (`work_holds`), with what its release depends on.
@@ -811,14 +814,30 @@ pub struct Store {
     /// recovered or drop owed work. Shared by clones, which are the same
     /// handle.
     recovery: Recovery,
-    /// Whether a [`PrSyncPass`] is live on this handle: set by its
-    /// `begin`, cleared by its drop. Shared by clones, which are the same
-    /// handle.
-    pr_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What clones of the handle share: whether a [`PrSyncPass`] is live,
+    /// and where the clones are ([`Shared`]).
+    shared: std::sync::Arc<Shared>,
     /// Who may change each repo clone, and which chain trees runners
     /// hold (`crate::clones`). Shared by clones of the handle, so the HTTP
     /// handlers and the scheduler wait for each other.
     clones: Clones,
+}
+
+/// What a [`Store`] handle's clones share.
+#[derive(Debug, Default)]
+pub(crate) struct Shared {
+    /// Whether a [`PrSyncPass`] is live on this handle: set by its
+    /// `begin`, cleared by its drop.
+    pub(crate) pr_sync: std::sync::atomic::AtomicBool,
+    /// Where every repo's clone is: `<work_root>/repos`
+    /// ([`Store::with_work_root`]), else `repos/` beside the database;
+    /// each repo's at [`Store::repo_dir`] by its id ([`Store::clone_dir`]).
+    /// The row's `path` column is never read for it: hunter works only in
+    /// the clones it makes, so another checkout a row may name is never
+    /// looked at.
+    repos_dir: std::sync::OnceLock<PathBuf>,
+    /// `repos/` beside the database, until a work root is named.
+    beside_db: PathBuf,
 }
 
 /// INSERT one event row on `ex` — the pool, or an open transaction when
@@ -1193,7 +1212,7 @@ impl Store {
             .max_connections(4)
             .connect_with(opts)
             .await?;
-        Ok(Self::new(pool, Recovery::default()))
+        Ok(Self::new(pool, Recovery::default(), db_path))
     }
 
     /// Open the live DB read-write. Runs embedded migrations on connect —
@@ -1207,6 +1226,7 @@ impl Store {
         Ok(Self::new(
             Self::open_rw(db_path).await?,
             Recovery::default(),
+            db_path,
         ))
     }
 
@@ -1218,7 +1238,8 @@ impl Store {
     /// second daemon can reconcile this database while they exist.
     pub async fn connect_exclusive(lock: DaemonLock) -> anyhow::Result<(Self, Unreconciled)> {
         let pool = Self::open_rw(lock.db_path()).await?;
-        let store = Self::new(pool, Recovery::exclusive(lock));
+        let db_path = lock.db_path().to_owned();
+        let store = Self::new(pool, Recovery::exclusive(lock), &db_path);
         let token = crate::recovery::take_unreconciled(&store)
             .ok_or_else(|| anyhow::anyhow!("a store just connected has no startup token"))?;
         Ok((store, token))
@@ -1246,13 +1267,53 @@ impl Store {
         Ok(pool)
     }
 
-    fn new(pool: SqlitePool, recovery: Recovery) -> Self {
+    /// A handle whose clones are under `repos/` beside the database (the
+    /// default layout, `data/hunter.db` and `data/repos/`), until
+    /// [`Self::with_work_root`] names the work root.
+    fn new(pool: SqlitePool, recovery: Recovery, db_path: &Path) -> Self {
         Self {
             pool,
             recovery,
-            pr_sync: std::sync::Arc::default(),
+            shared: std::sync::Arc::new(Shared {
+                pr_sync: std::sync::atomic::AtomicBool::new(false),
+                repos_dir: std::sync::OnceLock::new(),
+                beside_db: db_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("repos"),
+            }),
             clones: Clones::default(),
         }
+    }
+
+    /// This handle, and every clone of it (the startup token's included),
+    /// with its clones under `<work_root>/repos`: what the daemon uses,
+    /// the config's work root and database being separate settings. The
+    /// first one named holds.
+    #[must_use]
+    pub fn with_work_root(self, work_root: &Path) -> Self {
+        let _ = self.shared.repos_dir.set(work_root.join("repos"));
+        self
+    }
+
+    /// The one place a repo's clone directory comes from:
+    /// `<work_root>/repos/repo-<id>` ([`Self::repo_dir`]), whatever the
+    /// row's `path` says. The directory may be a symlink (a clone moved to
+    /// another disk); everything works through it.
+    pub fn clone_dir(&self, repo_id: i64) -> PathBuf {
+        let repos_dir = self
+            .shared
+            .repos_dir
+            .get()
+            .unwrap_or(&self.shared.beside_db);
+        Self::repo_dir(repos_dir, repo_id)
+    }
+
+    /// `repo` with its `path` the clone directory ([`Self::clone_dir`]),
+    /// for every reader of a repo.
+    fn with_clone_dir(&self, mut repo: Repo) -> Repo {
+        repo.path = self.clone_dir(repo.id).to_string_lossy().into_owned();
+        repo
     }
 
     /// This handle's clone locks and tree leases.
@@ -1260,17 +1321,18 @@ impl Store {
         &self.clones
     }
 
-    /// Which clone repo `repo_id`'s row names, for
-    /// [`Lane::lock_clone`](crate::clones::Lane::lock_clone). A row flagged deleted still names one: it
+    /// Which clone repo `repo_id` has ([`Self::clone_dir`]), for
+    /// [`Lane::lock_clone`](crate::clones::Lane::lock_clone). A row flagged deleted still has one: it
     /// stays until its clone is removed.
     pub(crate) async fn clone_ref(&self, repo_id: i64) -> Result<CloneRef, CloneLockError> {
-        let path = sqlx::query_scalar!("SELECT path FROM repos WHERE id = ?1", repo_id)
+        // The row must exist; its `path` is not the clone's.
+        sqlx::query_scalar!("SELECT path FROM repos WHERE id = ?1", repo_id)
             .fetch_optional(&self.pool)
             .await?
             .ok_or(CloneLockError::NoRepo(repo_id))?;
         Ok(CloneRef {
             repo_id,
-            dir: PathBuf::from(path),
+            dir: self.clone_dir(repo_id),
         })
     }
 
@@ -2413,6 +2475,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await
+        .map(|repos| repos.into_iter().map(|r| self.with_clone_dir(r)).collect())
     }
 
     pub async fn get_repo_by_id(&self, id: i64) -> sqlx::Result<Option<Repo>> {
@@ -2432,6 +2495,7 @@ impl Store {
         )
         .fetch_optional(&self.pool)
         .await
+        .map(|repo| repo.map(|r| self.with_clone_dir(r)))
     }
 
     pub async fn get_repo_by_name(&self, name: &str) -> sqlx::Result<Option<Repo>> {
@@ -2451,6 +2515,7 @@ impl Store {
         )
         .fetch_optional(&self.pool)
         .await
+        .map(|repo| repo.map(|r| self.with_clone_dir(r)))
     }
 
     pub async fn finding_exists(&self, id: i64) -> sqlx::Result<bool> {
@@ -4002,7 +4067,14 @@ impl Store {
         )
         .fetch_one(&self.pool)
         .await
-        .map(ChainStatus::from)
+        .map(|row| {
+            let mut status = ChainStatus::from(row);
+            // The clone is the repo's own directory, not the row's `path`.
+            if let Some(clone) = &mut status.clone {
+                clone.dir = self.clone_dir(clone.repo_id);
+            }
+            status
+        })
     }
 
     /// Every running job and every checkpoint (see [`Self::chain_status`]),
@@ -5477,20 +5549,39 @@ impl Store {
         kind: RepoWorkKind,
         key: &str,
     ) -> sqlx::Result<i64> {
+        let now = crate::util::now_ms();
         sqlx::query_scalar!(
-            r#"INSERT INTO repo_work (repo_id, kind, streak, last_failure)
-               VALUES (?1, ?2, 1, ?3)
+            r#"INSERT INTO repo_work (repo_id, kind, streak, last_failure, last_failure_at)
+               VALUES (?1, ?2, 1, ?3, ?4)
                ON CONFLICT(repo_id, kind) DO UPDATE SET
                  streak = CASE WHEN repo_work.last_failure IS excluded.last_failure
                      THEN repo_work.streak + 1 ELSE 1 END,
-                 last_failure = excluded.last_failure
+                 last_failure = excluded.last_failure,
+                 last_failure_at = excluded.last_failure_at
                RETURNING streak AS "streak!: i64""#,
             repo_id,
             kind,
-            key
+            key,
+            now
         )
         .fetch_one(&self.pool)
         .await
+    }
+
+    /// Move the time of every failure counted on repo `repo_id`'s work
+    /// `by_ms` into the past, as if that long had passed since: a fixture
+    /// write, only in a `test-support` build, for a test of what waits on
+    /// that time (`scheduler::stopped_repos`).
+    #[cfg(feature = "test-support")]
+    pub async fn age_repo_failures(&self, repo_id: i64, by_ms: i64) -> sqlx::Result<()> {
+        sqlx::query!(
+            "UPDATE repo_work SET last_failure_at = last_failure_at - ?2 WHERE repo_id = ?1",
+            repo_id,
+            by_ms
+        )
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
     }
 
     /// `repo_id`'s `kind` work succeeded (§6.3): its streak ends and its
@@ -5541,13 +5632,95 @@ impl Store {
         ))
     }
 
+    /// What a job at `place` moves on when it does anything: a mark that
+    /// differs between two reads exactly when the place's work changed in
+    /// between (`scheduler::LoopGuard`). A finding's status and work items
+    /// (streaks, checkpoints, steps), its holds and its PR's engage and
+    /// harvest marks; a repo's watermark and last-run times, its work items
+    /// and holds; a repo's PR reviews (state, reviewed head, waiting
+    /// request, failures, hold, newest round). A job row alone is not a
+    /// change: a worker that ran and recorded nothing moved nothing on.
+    /// Nor is a fix's claim and its release, so `findings.updated_at`,
+    /// which both rewrite, is not in the mark.
+    pub async fn work_mark(&self, place: JobPlace) -> sqlx::Result<String> {
+        let mark =
+            match place {
+                JobPlace::Finding(fid) => {
+                    sqlx::query_scalar!(
+                        r#"SELECT f.status || '|' || COALESCE((SELECT group_concat(w.kind || ':' || w.streak || ':'
+                              || COALESCE(w.last_failure, '') || ':'
+                              || COALESCE(w.checkpoint_job_id, '') || ':'
+                              || COALESCE(w.step, ''), ',')
+                            FROM finding_work w WHERE w.finding_id = f.id), '') || '|'
+                         || COALESCE((SELECT group_concat(h.id, ',') FROM work_holds h
+                            WHERE h.finding_id = f.id AND h.released_at IS NULL), '') || '|'
+                         || COALESCE((SELECT COALESCE(p.addressed_fingerprint, '') || ':'
+                              || COALESCE(p.addressed_head_sha, '') || ':'
+                              || COALESCE(p.last_engaged_activity_at, '') || ':'
+                              || COALESCE(p.harvested_at, '')
+                            FROM pr_state p WHERE p.finding_id = f.id), '') || '|'
+                         || COALESCE((SELECT w.streak || ':' || COALESCE(w.last_failure_at, '')
+                            FROM repo_work w
+                            WHERE w.repo_id = f.repo_id AND w.kind = 'sync'), '')
+                         AS "mark!: String"
+                       FROM findings f WHERE f.id = ?1"#,
+                        fid
+                    )
+                    .fetch_optional(&self.pool)
+                    .await?
+                }
+                JobPlace::RepoWork {
+                    repo_id,
+                    kind: JobKind::Pr(_),
+                } => Some(
+                    sqlx::query_scalar!(
+                        r#"SELECT COALESCE(group_concat(p.id || ':' || p.state || ':'
+                         || COALESCE(p.last_reviewed_sha, '') || ':'
+                         || COALESCE(p.round_requested_at, '') || ':' || p.failures || ':'
+                         || p.held || ':'
+                         || COALESCE((SELECT max(rr.id) FROM review_rounds rr
+                              JOIN reviews v ON v.id = rr.review_id
+                              WHERE v.pr_review_id = p.id), ''), ','), '')
+                         AS "mark!: String"
+                       FROM pr_reviews p WHERE p.repo_id = ?1"#,
+                        repo_id
+                    )
+                    .fetch_one(&self.pool)
+                    .await?,
+                ),
+                JobPlace::RepoWork { repo_id, .. } => sqlx::query_scalar!(
+                    r#"SELECT COALESCE(r.last_hunt_sha, '') || '|' || COALESCE(r.last_hunt_at, '')
+                         || '|' || COALESCE(r.last_test_gap_at, '')
+                         || '|' || COALESCE(r.last_dep_update_at, '')
+                         || '|' || COALESCE(r.last_refactor_at, '')
+                         || '|' || COALESCE(r.last_modernization_at, '')
+                         || '|' || COALESCE(r.last_standards_at, '')
+                         || '|' || COALESCE(r.last_simplification_at, '')
+                         || '|' || COALESCE(r.full_hunt_request_attempted, '') || '|'
+                         || COALESCE((SELECT group_concat(w.kind || ':' || w.streak || ':'
+                              || COALESCE(w.last_failure, '') || ':'
+                              || COALESCE(w.checkpoint_job_id, ''), ',')
+                            FROM repo_work w WHERE w.repo_id = r.id), '') || '|'
+                         || COALESCE((SELECT group_concat(h.id, ',') FROM work_holds h
+                            WHERE h.repo_id = r.id AND h.released_at IS NULL), '')
+                         AS "mark!: String"
+                       FROM repos r WHERE r.id = ?1"#,
+                    repo_id
+                )
+                .fetch_optional(&self.pool)
+                .await?,
+            };
+        Ok(mark.unwrap_or_default())
+    }
+
     /// Every live repo's work item that is failing and not yet held: its
     /// streak and the key it fails with, by repo then kind.
     pub async fn repo_streaks(&self) -> sqlx::Result<Vec<RepoStreak>> {
         sqlx::query_as!(
             RepoStreak,
             r#"SELECT w.repo_id AS "repo_id!: i64", w.kind AS "kind!: RepoWorkKind",
-                      w.streak AS "streak!: i64", w.last_failure AS "last_failure!: String"
+                      w.streak AS "streak!: i64", w.last_failure AS "last_failure!: String",
+                      w.last_failure_at AS "last_failure_at: i64"
                FROM repo_work w
                JOIN repos r ON r.id = w.repo_id
                WHERE r.deleted_at IS NULL AND w.streak > 0 AND w.last_failure IS NOT NULL

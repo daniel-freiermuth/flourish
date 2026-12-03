@@ -39,7 +39,7 @@ async fn fixture_with(label: &str, deps_due: bool) -> (TempDir, Store, Config, i
     let dir = TempDir::new(label);
     let (path, pool) = support::fresh_pool(&dir, "lanes").await;
     let repo = GitRepo::with_branch(&dir, "feature");
-    let clone = dir.path().join("repo-1");
+    let clone = dir.subdir("repos").join("repo-1");
     std::fs::rename(&repo.work, &clone).unwrap();
     let future = hunter::util::now_ms() + 999_999;
     let (alpha_deps, alpha_forge) = if deps_due {
@@ -59,7 +59,12 @@ async fn fixture_with(label: &str, deps_due: bool) -> (TempDir, Store, Config, i
     .bind(repo.origin.to_string_lossy().to_string())
     .bind(clone.to_string_lossy().to_string())
     .bind(future)
-    .bind(dir.path().join("repo-2").to_string_lossy().to_string())
+    .bind(
+        dir.subdir("repos")
+            .join("repo-2")
+            .to_string_lossy()
+            .to_string(),
+    )
     .bind(alpha_deps)
     .bind(alpha_forge)
     .execute(&pool)
@@ -72,7 +77,7 @@ async fn fixture_with(label: &str, deps_due: bool) -> (TempDir, Store, Config, i
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     let store = Store::connect(&path).await.unwrap();
     let (fid, _) = store
         .upsert_finding(

@@ -18,7 +18,7 @@ use hunter::config::Config;
 use hunter::domain::{
     BudgetOverride, FindingJobKind, FindingStatus, ForgeName, JobState, ReleaseAction,
 };
-use hunter::scheduler::{Attempt, Candidate, Resumed, pick_next, run_harvest};
+use hunter::scheduler::{Attempt, Candidate, Resumed, pick_next, run_cycle, run_harvest};
 use hunter::store::{FindingInsert, Store};
 use hunter::types::RunResult;
 use support::{FakeBins, GitRepo, ScriptedBackend, TempDir, fresh_store};
@@ -82,6 +82,9 @@ async fn fixture(label: &str, status: FindingStatus) -> Fixture {
         .await
         .unwrap();
     std::fs::rename(&repo.work, Store::repo_dir(&repos_root, rid)).unwrap();
+    support::record_origin(&Store::repo_dir(&repos_root, rid), REPO_URL);
+    // The row names a checkout elsewhere, which hunter never looks at.
+    support::point_row_elsewhere(&db, rid, &Store::repo_dir(&repos_root, rid)).await;
     let (fid, _) = store
         .upsert_finding(
             rid,
@@ -115,7 +118,7 @@ async fn fixture(label: &str, status: FindingStatus) -> Fixture {
     .unwrap();
     std::fs::write(playbooks.join("harvest.md"), "merged {{WORKTREE}}\n").unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     Fixture {
         cfg,
         store,
@@ -425,6 +428,8 @@ async fn follow_ups_are_filed_with_their_provenance() {
             && e.message.contains("+1 follow-up")),
         "the filing must be logged against the reviewed finding: {events:?}"
     );
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    support::assert_repo_elsewhere_untouched(&f.store, rid);
 }
 
 /// A follow-up that shares a rejected finding's fingerprint is a duplicate,
@@ -1141,9 +1146,10 @@ async fn a_failing_pr_view_counts_toward_the_streak() {
 }
 
 /// The same for a clone whose default branch will not fetch, which comes
-/// before the view: here the clone is gone, as migration 007 leaves a repo
-/// whose directory was not moved. Uncounted, the harvest is picked on
-/// every cycle and the hunt that would re-clone never runs. (#62)
+/// before the view: here the clone's origin leads nowhere. Uncounted, the
+/// harvest is picked on every cycle. (#62) A clone that is gone is the
+/// repo's failure, not the harvest's (`clone_gate`; the
+/// `*_whose_clone_keeps_failing_*` tests).
 #[tokio::test]
 async fn a_failing_fetch_counts_toward_the_streak() {
     let bins = FakeBins::acquire("harvest-fetch-fails");
@@ -1151,7 +1157,8 @@ async fn a_failing_fetch_counts_toward_the_streak() {
     let f = fixture("harvest-fetch-fails", FindingStatus::Merged).await;
     f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
     let repo = f.store.list_repos().await.unwrap().remove(0);
-    std::fs::remove_dir_all(&repo.path).unwrap();
+    let origin = support::local_origin(&f.store.clone_dir(repo.id));
+    let _route = bins.route(&origin, &f.cfg.work_root.join("no-such-remote.git"));
     let never_runs = ScriptedBackend::new(|_| panic!("no worker without a fetched clone"));
 
     for attempt in 1..=3 {
@@ -1596,11 +1603,13 @@ async fn a_resumed_harvest_keeps_its_chains_base_while_origin_moves() {
 /// up to the test backend (`ScriptedBackend::offline`).
 async fn served_at(f: &mut Fixture, host: &str) {
     let pool = support::open_pool(&f.db).await;
+    let url = format!("https://{host}/acme/widget");
     sqlx::query("UPDATE repos SET url = ?1")
-        .bind(format!("https://{host}/acme/widget"))
+        .bind(&url)
         .execute(&pool)
         .await
         .unwrap();
+    support::record_origin(&f.store.clone_dir(1), &url);
     f.cfg.network_gate = true;
 }
 
@@ -1842,9 +1851,9 @@ async fn a_failing_fetch_while_the_forge_is_unreachable_counts_nothing() {
     let mut f = fixture("harvest-fetch-offline", FindingStatus::Merged).await;
     f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
     let repo = f.store.list_repos().await.unwrap().remove(0);
-    std::fs::remove_dir_all(&repo.path).unwrap();
     let down = support::FORGE_HOST;
     served_at(&mut f, down).await;
+    std::fs::remove_dir_all(&repo.path).unwrap();
     let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
     let never_runs =
         ScriptedBackend::new(|_| panic!("no worker without a fetched clone")).offline(&[down]);
@@ -2249,7 +2258,7 @@ async fn a_denied_harvest_leaves_the_pr_pending() {
     assert!(summary.denied.is_some(), "{summary:?}");
     assert_eq!(f.scalar("SELECT COUNT(*) FROM jobs").await, Some(0));
     assert!(bins.calls_to("gh").is_empty(), "{:?}", bins.calls());
-    let trees: Vec<_> = std::fs::read_dir(&f.cfg.work_root)
+    let trees: Vec<_> = std::fs::read_dir(f.cfg.work_root.join("jobs"))
         .map_or_default(|d| d.map(|e| e.unwrap().path()).collect());
     assert!(trees.is_empty(), "no worktree may be left: {trees:?}");
     assert_eq!(harvest_streak(&f).await, 0);
@@ -2262,4 +2271,161 @@ async fn a_denied_harvest_leaves_the_pr_pending() {
         .map(|p| p.id)
         .collect();
     assert_eq!(pending, [f.fid]);
+}
+
+/// A harvest of a repo whose default branch uses Git LFS stops the repo,
+/// not the harvest: no worker, and nothing counted against the harvest.
+#[tokio::test]
+async fn a_harvest_of_a_repo_using_git_lfs_counts_nothing_against_it() {
+    let bins = FakeBins::acquire("harvest-lfs");
+    gh_default(&bins);
+    let f = fixture("harvest-lfs", FindingStatus::Merged).await;
+    f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
+    support::push_lfs_to_origin(&support::clone_of_finding(&f.store, f.fid).await, "main");
+    let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
+    let backend = ScriptedBackend::new(|_| panic!("no worker may start on a repo using Git LFS"));
+
+    let summary = run_harvest(
+        &support::scope(&f.store),
+        f.store.test_lane(),
+        &f.cfg,
+        Attempt::Cold(&finding),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        summary
+            .skipped
+            .as_deref()
+            .is_some_and(|s| s.starts_with("uses Git LFS: ")),
+        "{summary:?}"
+    );
+    assert_eq!(harvest_streak(&f).await, 0, "not counted");
+}
+
+/// With no clone at all, a harvest clones it before fetching the default
+/// branch, and runs.
+#[tokio::test]
+async fn a_harvest_with_no_clone_clones_it_and_runs() {
+    let bins = FakeBins::acquire("harvest-no-clone");
+    gh_default(&bins);
+    let f = fixture("harvest-no-clone", FindingStatus::Closed).await;
+    let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
+    let _route = bins.remove_clone(&f.store, finding.repo_id).await;
+    let backend = ScriptedBackend::new(|tree| {
+        std::fs::write(tree.join("CLOSE-REASON.json"), close_reason("superseded")).unwrap();
+        std::fs::write(tree.join("FOLLOW-UPS.json"), FOLLOW_UP).unwrap();
+        support::done()
+    });
+
+    let summary = run_harvest(
+        &support::scope(&f.store),
+        f.store.test_lane(),
+        &f.cfg,
+        Attempt::Cold(&finding),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        summary.ingest.as_ref().map(|i| i.inserted),
+        Some(1),
+        "{summary:?}"
+    );
+    support::assert_cloned(&f.store, finding.repo_id);
+    support::assert_repo_elsewhere_untouched(&f.store, finding.repo_id);
+}
+
+/// A harvest whose default branch fetches but does not resolve (its clone
+/// has no refspec for it) is held at the third failure: counted once each
+/// time, not again as a cycle error, which would start its streak over.
+#[tokio::test]
+async fn a_harvest_whose_base_does_not_resolve_is_held() {
+    let bins = FakeBins::acquire("harvest-no-base");
+    gh_default(&bins);
+    let f = fixture("harvest-no-base", FindingStatus::Merged).await;
+    f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    let clone = f.store.clone_dir(rid);
+    support::git(&clone, &["config", "--unset-all", "remote.origin.fetch"]);
+    support::git(&clone, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let never_runs = ScriptedBackend::new(|_| panic!("no worker without a base"));
+
+    for attempt in 1..=3 {
+        run_cycle(&mut support::jobs(&f.store), &f.cfg, &never_runs, None).await;
+        let held = f.store.held_work().await.unwrap();
+        let held = held.finding(f.fid, FindingJobKind::Harvest);
+        assert_eq!(held, attempt == 3, "attempt {attempt}");
+    }
+}
+
+/// N cycles make progress past a harvest whose repo's clone cannot be
+/// made ([`support::assert_progress`]).
+#[tokio::test]
+async fn a_harvest_whose_clone_keeps_failing_does_not_starve_another_repo() {
+    let bins = FakeBins::acquire("harvest-stuck");
+    gh_default(&bins);
+    let f = fixture("harvest-stuck", FindingStatus::Merged).await;
+    f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    let broken = bins.break_clone(&f.store, rid).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
+/// N cycles make progress past a harvest whose repo's clone is another
+/// repository's ([`support::assert_progress`]).
+#[tokio::test]
+async fn a_harvest_whose_clone_is_another_repositorys_does_not_starve_another_repo() {
+    let bins = FakeBins::acquire("harvest-foreign");
+    gh_default(&bins);
+    let f = fixture("harvest-foreign", FindingStatus::Merged).await;
+    f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    let broken = support::misplace_clone(&f.store, rid);
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
+/// A harvest whose failures are counted nowhere (the write is refused), its
+/// worker's or its runner's error, is passed over by the job lane after the
+/// fourth, and another repo's work runs
+/// ([`support::assert_loop_passed_over`]).
+#[tokio::test]
+async fn a_harvest_that_counts_nothing_is_passed_over() {
+    let bins = support::FakeBins::acquire("harvest-loop");
+    for errs in [false, true] {
+        gh_default(&bins);
+        let f = fixture("harvest-loop", FindingStatus::Merged).await;
+        f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
+        let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+        let other = support::add_good_repo(&f.store, &f.cfg).await;
+        support::refuse_counts(&f.db, rid).await;
+        let stuck = hunter::store::JobPlace::Finding(f.fid);
+        let backend = support::failing_worker(errs);
+
+        support::assert_loop_passed_over(&f.store, &f.cfg, &backend, stuck, other).await;
+    }
+    drop(bins);
 }

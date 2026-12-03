@@ -80,7 +80,7 @@ async fn fixture(label: &str, history: History) -> Fixture {
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     Fixture {
         cfg,
         store,

@@ -5,7 +5,7 @@
 //! endpoint and the loop cannot disagree about what runs next. The
 //! `run_*` executors below are the other half.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -247,6 +247,16 @@ impl Candidate {
             | Self::Pr { repo_id, .. } => *repo_id,
             Self::Resume { plan, .. } => plan.repo_id,
         }
+    }
+
+    /// The place its job runs on ([`JobPlace::of`]).
+    pub fn place(&self) -> JobPlace {
+        let finding_id = match self {
+            Self::Finding { finding_id, .. } => Some(*finding_id),
+            Self::Resume { plan, .. } => plan.finding_id,
+            Self::Repo { .. } | Self::Pr { .. } => None,
+        };
+        JobPlace::of(self.job_kind(), self.repo_id(), finding_id)
     }
 
     pub fn label(&self) -> Option<&str> {
@@ -564,13 +574,24 @@ async fn select(
         pending_harvest.retain(|f| f.repo_id == rid);
         queued.retain(|f| f.repo_id == rid);
     }
+    // A repo stopped by its `sync` ([`stopped_repos`]: Git LFS, a clone
+    // that cannot be made or is another repository's, held or within its
+    // pause) starts no job: its findings, its PR reviews, its suspended
+    // chains and its rotation are passed over like an offline repo's,
+    // uncounted. Its next job after the pause tries again.
+    let passed_over: Vec<i64> = offline
+        .iter()
+        .copied()
+        .chain(stopped_repos(store, now_ms()).await?)
+        .collect();
+    let passed_over = passed_over.as_slice();
     for tier in [
         &mut rechecking,
         &mut attention,
         &mut pending_harvest,
         &mut queued,
     ] {
-        tier.retain(|f| !offline.contains(&f.repo_id));
+        tier.retain(|f| !passed_over.contains(&f.repo_id));
     }
     // Held work waits for the operator: every tier, the resume tier and the
     // repo rotation skip it, through the one shared query (WORK-MODEL.md
@@ -587,8 +608,12 @@ async fn select(
     // A place a job is running on takes no second attempt: the insert
     // would be refused (migration 031). It is skipped like held work, so a
     // job still `running` keeps only its own place, not the whole
-    // selection, from being picked.
-    let running = store.running_places().await?;
+    // selection, from being picked. So is a place the job lane's
+    // [`LoopGuard`] passes over for now.
+    let mut running = store.running_places().await?;
+    if let Pick::Run(scope) = mode {
+        running.extend(scope.cooling().iter().copied());
+    }
     let busy = |place: JobPlace| running.contains(&place);
     for tier in [
         &mut rechecking,
@@ -605,7 +630,7 @@ async fn select(
     let mut due_reviews = store.list_due_pr_reviews(now_ms()).await?;
     due_reviews.retain(|r| {
         force_id.is_none_or(|rid| r.repo_id == rid)
-            && !offline.contains(&r.repo_id)
+            && !passed_over.contains(&r.repo_id)
             && !busy(JobPlace::RepoWork {
                 repo_id: r.repo_id,
                 kind: pr_kind,
@@ -694,7 +719,7 @@ async fn select(
     // re-cache ratio 1.00 across 112 production events) where restarting
     // costs a flat ~37,000-token session floor plus every token already
     // spent, and advances no watermark to show for it.
-    match pick_resume(store, cfg, force_id, offline, (&held, &running), mode).await? {
+    match pick_resume(store, cfg, force_id, passed_over, (&held, &running), mode).await? {
         Picked::Work(c) => return Ok(Some(c)),
         // A repo chain given up there was counted as a failure, which may
         // have held its work: select again, from the top.
@@ -722,7 +747,7 @@ async fn select(
             } else {
                 r.enabled != 0
             };
-            wanted && !offline.contains(&r.id)
+            wanted && !passed_over.contains(&r.id)
         })
         .collect();
     let hunt_busy = |r: &Repo| {
@@ -1367,7 +1392,7 @@ async fn count_given_up_repo_chain(
 ) {
     let detail = format!("{CHAIN_GAVE_UP}: {why}");
     record_repo_failure(
-        RepoStreak::Job(scope.store(), kind.into()),
+        RepoStreak::Job(scope.store(), kind),
         (repo_id, name),
         Some(job),
         CHAIN_GAVE_UP,
@@ -2040,6 +2065,97 @@ pub struct CycleSummary {
     /// instead of leaving it for the next tick.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub posts_approved: bool,
+    /// Where the cycle's pick ran, was refused or ended in an error: what
+    /// the job lane's [`LoopGuard`] watches. `None` when nothing was picked.
+    #[serde(skip)]
+    pub place: Option<JobPlace>,
+}
+
+/// How many cycles in a row may end on one place with its work as it was
+/// before the [`LoopGuard`] trips: one more than the streak that holds any
+/// work item.
+const LOOP_LIMIT: i64 = MAX_CONSECUTIVE_SAME_FAILURE + 1;
+/// How long the [`LoopGuard`] passes over a place it tripped on.
+const LOOP_PAUSE_MS: i64 = 10 * 60 * 1000;
+
+/// The job lane's last line against a pick that moves nothing on, which
+/// the lane would otherwise take again at once, every cycle, before any
+/// other work (WORK-MODEL.md §17): a failure counted nowhere the pick
+/// respects, or a worker that ran, cost tokens and recorded nothing. A
+/// cycle moved its place's work on when the place's [`Store::work_mark`]
+/// (its status, streaks, checkpoints, holds, watermarks, reviewed heads
+/// and rounds) changed: a counted failure, a finished round, a hunt's
+/// watermark, a resume's new checkpoint all do, so legitimate work back to
+/// back on one place never trips it. [`LOOP_LIMIT`] cycles in a row on
+/// one place that leave its mark as it was, whatever their state, an error
+/// their runner returned included, log an `error`, and the lane's picks
+/// pass over that place for [`LOOP_PAUSE_MS`], other work going ahead. A
+/// denied cycle ran no job and moved nothing: it neither counts nor starts
+/// the count over, so a place whose attempts alternate with denials (a
+/// flapping network, a budget at its edge) is still caught by the attempts
+/// that ran.
+#[derive(Debug, Default, Clone)]
+pub struct LoopGuard {
+    /// The place the lane's last cycles ended on, its mark after them, and
+    /// how many cycles in a row left it so.
+    last: Option<(JobPlace, String, i64)>,
+    /// The places passed over, each until its time, epoch ms.
+    cooling: HashMap<JobPlace, i64>,
+}
+
+impl LoopGuard {
+    /// Note the cycle that ended with `summary` at `now`.
+    pub async fn observe(&mut self, store: &Store, summary: &CycleSummary, now: i64) {
+        if summary.denied.is_some() {
+            return;
+        }
+        let Some(place) = summary.place else {
+            self.last = None;
+            return;
+        };
+        let mark = match store.work_mark(place).await {
+            Ok(mark) => mark,
+            Err(e) => {
+                tracing::warn!("{place}: reading what the cycle moved on: {e}");
+                self.last = None;
+                return;
+            }
+        };
+        let n = match &self.last {
+            Some((last, was, n)) if *last == place && *was == mark => n + 1,
+            _ => 1,
+        };
+        if n < LOOP_LIMIT {
+            self.last = Some((place, mark, n));
+            return;
+        }
+        self.last = None;
+        self.cooling.insert(place, now + LOOP_PAUSE_MS);
+        let ended = match (summary.state, &summary.error, &summary.skipped) {
+            (Some(state), ..) => state.to_string(),
+            (None, Some(_), _) => "an error".to_owned(),
+            (None, None, Some(_)) => "skipped".to_owned(),
+            (None, None, None) => "no job".to_owned(),
+        };
+        let msg = format!(
+            "{place}: {n} cycles in a row left its work as it was (the last: {ended}); \
+             passed over for {} minutes. A bug: report it",
+            LOOP_PAUSE_MS / 60_000
+        );
+        tracing::error!("{msg}");
+        let _ = store
+            .log_event("error", &msg, summary.job_id, summary.finding_id)
+            .await;
+    }
+
+    /// The places the lane's picks pass over at `now`.
+    pub fn cooling(&self, now: i64) -> Vec<JobPlace> {
+        self.cooling
+            .iter()
+            .filter(|&(_, &until)| until > now)
+            .map(|(&place, _)| place)
+            .collect()
+    }
 }
 
 /// Maximum consecutive identical failures before giving up (`scheduler.MAX_CONSECUTIVE_SAME_FAILURE`).
@@ -2360,13 +2476,202 @@ struct SyncFailure {
     network: bool,
 }
 
-/// The `sync` failure keys. Fixed strings, so one broken clone counts as
-/// identical failures however git words it.
-const CLONE_FAILED: &str = "clone failed";
+/// The `sync` failure keys that are only the syncing job's ([`RepoStopKey`]
+/// has the rest). Fixed strings, so one broken clone counts as identical
+/// failures however git words it. Counted on the repo's `sync` by its hunts
+/// and scans, which cannot start without a sync, and never there by a
+/// finding's work or a PR review: a fix makes its tree without a fetch, so
+/// these do not stop it, and a job they do end counts them on its own work.
 const FETCH_FAILED: &str = "fetch failed";
-const ORIGIN_MISMATCH: &str = "origin mismatch";
 const BRANCH_NOT_FOUND: &str = "branch not found";
-const REPO_NOT_CLONED: &str = "repo not cloned";
+/// Whether the default branch uses Git LFS could not be read: a failure,
+/// not "no LFS".
+const LFS_CHECK_FAILED: &str = "Git LFS check failed";
+
+/// The `sync` failures that stop the whole repo: while one is the repo's
+/// last, no job of the repo can start, whatever its kind, so counting it on
+/// each work item that tried would hold them all for one cause. The repo's
+/// `sync` counts it and holds at [`Self::hold_at`]
+/// ([`record_repo_failure`]), and [`select`] passes over every tier of the
+/// repo while it fails or is held for one ([`stopped_repos`]). The one way
+/// a finding's work or a PR review counts a failure on the repo's `sync` is
+/// [`stop_repo`], which takes no other key: counted there under a key that
+/// stops nothing, the same job would be picked again at once, forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoStopKey {
+    /// The default branch uses Git LFS, which hunter does not support. Held
+    /// at once: there is always a hold to restart, and nothing to gain from
+    /// asking again.
+    UsesLfs,
+    /// The clone is missing and could not be made.
+    CloneFailed,
+    /// What is in the clone's place is not a clone of the repo's URL.
+    OriginMismatch,
+}
+
+impl RepoStopKey {
+    /// Every key: one missing here stops nothing.
+    const ALL: [Self; 3] = [Self::UsesLfs, Self::CloneFailed, Self::OriginMismatch];
+
+    /// The fixed string the repo's `sync` counts.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::UsesLfs => "uses Git LFS",
+            Self::CloneFailed => "clone failed",
+            Self::OriginMismatch => "origin mismatch",
+        }
+    }
+
+    /// The streak that holds the repo's `sync`. Below it the repo is
+    /// retried, with growing pauses in between ([`stop_pause_ms`]).
+    const fn hold_at(self) -> i64 {
+        match self {
+            Self::UsesLfs => 1,
+            Self::CloneFailed | Self::OriginMismatch => MAX_CONSECUTIVE_SAME_FAILURE,
+        }
+    }
+
+    /// Whether the network can cause it ([`SyncFailure::network`]).
+    const fn network(self) -> bool {
+        match self {
+            Self::CloneFailed => true,
+            Self::UsesLfs | Self::OriginMismatch => false,
+        }
+    }
+
+    /// The key a streak or a hold's detail names, if it is one.
+    fn named(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|stop| stop.as_str() == key)
+    }
+}
+
+/// One failure that stops the repo ([`RepoStopKey`]).
+#[derive(Debug)]
+struct RepoStop {
+    key: RepoStopKey,
+    /// `<key>: <why>`, which is how a hold under it is told from one for
+    /// another cause ([`stopped_repos`]).
+    detail: String,
+}
+
+impl RepoStop {
+    fn new(key: RepoStopKey, why: impl std::fmt::Display) -> Self {
+        Self {
+            key,
+            detail: format!("{}: {why}", key.as_str()),
+        }
+    }
+}
+
+impl From<RepoStop> for SyncFailure {
+    fn from(stop: RepoStop) -> Self {
+        Self {
+            key: stop.key.as_str(),
+            detail: stop.detail,
+            network: stop.key.network(),
+        }
+    }
+}
+
+/// The [`RepoStopKey::UsesLfs`] failure of the repo whose default branch
+/// `branch`, at `sha`, assigns `filter=lfs` in `path`: what the operator
+/// reads on the Repos page and in the log.
+fn uses_lfs_stop(branch: &str, sha: &str, path: &str) -> RepoStop {
+    let short = sha.get(..12).unwrap_or(sha);
+    RepoStop::new(
+        RepoStopKey::UsesLfs,
+        format_args!(
+            "this repo uses Git LFS ({path} assigns filter=lfs at origin/{branch} {short}). \
+             hunter does not support Git LFS, so no job runs for this repo. Once it no longer \
+             uses LFS, restart the repo on the Repos page."
+        ),
+    )
+}
+
+/// Whether a job about to get a tree may have it ([`lfs_gate`]).
+enum LfsCheck {
+    /// No LFS there: the job goes on.
+    Clear,
+    /// No job of the repo may: its default branch uses LFS too, or its
+    /// clone is not usable ([`clone_ready`]).
+    Repo(RepoStop),
+    /// Only this commit uses it (a PR head, a pinned resume), or git could
+    /// not say: this job fails, with this reason.
+    Job(String),
+}
+
+/// [`LfsCheck`] for `commit` in `clone`, whose default branch is `branch`
+/// (`origin/<branch>` as last fetched).
+fn lfs_check(clone: &Path, branch: &str, commit: &str) -> LfsCheck {
+    let path = match crate::clones::uses_lfs(clone, commit) {
+        Ok(None) => return LfsCheck::Clear,
+        Ok(Some(path)) => path,
+        Err(e) => return LfsCheck::Job(e),
+    };
+    let tip = crate::workspace::resolve(clone, &format!("origin/{branch}"));
+    if let Some(tip) = tip
+        && let Ok(Some(on_tip)) = crate::clones::uses_lfs(clone, &tip)
+    {
+        return LfsCheck::Repo(uses_lfs_stop(branch, &tip, &on_tip));
+    }
+    let short = commit.get(..12).unwrap_or(commit);
+    LfsCheck::Job(format!(
+        "{short} uses Git LFS ({path} assigns filter=lfs), which hunter does not support"
+    ))
+}
+
+/// How long the work of a repo whose `sync` failed `streak` times in a row
+/// under a [`RepoStopKey`] waits before it is offered again, after the
+/// last failure: 5 minutes, then three times as long after each further
+/// failure (15, 45 minutes, ...), at most 6 hours. A clone failing for a
+/// forge outage of some minutes is held only after about 20 minutes.
+fn stop_pause_ms(streak: i64) -> i64 {
+    const FIRST_MS: i64 = 5 * 60 * 1000;
+    const MOST_MS: i64 = 6 * 60 * 60 * 1000;
+    let exp = u32::try_from(streak.saturating_sub(1).clamp(0, 8)).unwrap_or(8);
+    FIRST_MS.saturating_mul(3_i64.pow(exp)).min(MOST_MS)
+}
+
+/// Whether a repo whose `sync` failed `streak` times in a row, last at
+/// `failed_at`, still waits at `now` ([`stop_pause_ms`]; both epoch ms).
+fn stop_paused(streak: i64, failed_at: i64, now: i64) -> bool {
+    now < failed_at.saturating_add(stop_pause_ms(streak))
+}
+
+/// The repos no job of which starts now ([`select`] passes over every tier
+/// of theirs: findings, PR reviews, resumes, the rotation): their `sync`
+/// is held for a [`RepoStopKey`] (until the operator restarts it), or failed
+/// under one less than its pause ago ([`stop_paused`]; a failure counted
+/// before its time was recorded waits for nothing). Once the pause has
+/// passed, the repo's next job, of whatever kind, tries again: its clone
+/// is made or checked before its fetch or tree ([`clone_ready`]), and its
+/// failure, counted, starts a longer pause. A paused repo's findings are
+/// such jobs too. A `sync` failing or held for any other cause is none
+/// of them.
+async fn stopped_repos(store: &Store, now: i64) -> sqlx::Result<Vec<i64>> {
+    let stop = |key: &str| RepoStopKey::named(key).is_some();
+    let failing = store
+        .repo_streaks()
+        .await?
+        .into_iter()
+        .filter(|s| {
+            s.kind == RepoWorkKind::Sync
+                && stop(&s.last_failure)
+                && s.last_failure_at
+                    .is_some_and(|at| stop_paused(s.streak, at, now))
+        })
+        .map(|s| s.repo_id);
+    let holds = store
+        .active_repo_holds()
+        .await?
+        .into_iter()
+        .filter(|h| {
+            h.kind == RepoWorkKind::Sync
+                && h.detail.split_once(':').is_some_and(|(key, _)| stop(key))
+        })
+        .map(|h| h.repo_id);
+    Ok(failing.chain(holds).collect())
+}
 
 /// How long a job-lane fetch may run, and its housekeeping after it.
 const JOB_FETCH_TIMEOUT_S: u64 = 600;
@@ -2424,83 +2729,41 @@ impl Fetcher {
     }
 }
 
-/// Clone the repo if it is not cloned yet, then fetch, under its clone's
-/// permit (`crate::clones`); each command holds the permit on its blocking
-/// thread, so one outliving its dropped future still holds the clone.
+/// Make or check the repo's clone ([`clone_ready`]), then fetch
+/// ([`fetch_origin`]), under its clone's permit (`crate::clones`); each
+/// command holds the permit on its blocking thread, so one outliving its
+/// dropped future still holds the clone.
 ///
 /// Fetch only — never checkout or pull. The clone is the object store
 /// every chain's worktree is added from, not a working tree anyone runs
 /// in: moving its HEAD would do nothing for the trees, and moving the
 /// trees is exactly what must never happen under a suspended chain.
 /// Logs nothing: the caller says whose work failed.
-///
-/// The URL is the repo row's as read under the permit
-/// ([`Store::origin_url`]), not one the caller read before taking it: a
-/// URL update holds the permit across its write and the clone's repoint,
-/// so under the permit the row's URL and the clone's origin agree.
 async fn sync_repo(
     store: &Store,
     permit: &ClonePermit<'_>,
     fetcher: Fetcher,
 ) -> sqlx::Result<Result<(), SyncFailure>> {
-    let repo_url = &store.origin_url(permit).await?;
-    let rpath = permit.clone_dir();
-    if rpath.exists() {
-        // The directory already exists, so the clone is skipped -- which is
-        // only safe if it is a clone of *this* repo. `repos/repo-<id>` is
-        // derived from the id, so a directory a failed reclamation left
-        // behind would otherwise be hunted under a later repo's identity
-        // and pushed to that repo's URL.
-        // Deletion now removes the directory, so reaching here means
-        // something outside the daemon put it there: refuse rather than
-        // guess.
-        // The configured URL, not `remote get-url`: that one is rewritten
-        // through `url.<base>.insteadOf`, while `git clone -- <url>` stored
-        // `repo_url` as given, so a matching rule in the user's gitconfig
-        // would make the daemon's own clone look like somebody else's.
-        let (rc, out) = permit
-            .blocking(|hold| hold.git(&["config", "--get", "remote.origin.url"], 60))
-            .await
-            .unwrap_or((127, "spawn error".to_owned()));
-        let origin = out.trim();
-        if rc != 0 || origin != repo_url {
-            return Ok(Err(SyncFailure {
-                key: ORIGIN_MISMATCH,
-                detail: format!(
-                    "{} exists but its origin is {} -- expected {repo_url}; \
-                     refusing to work in a clone of a different repository",
-                    rpath.display(),
-                    if rc == 0 { origin } else { "unreadable" }
-                ),
-                network: false,
-            }));
-        }
-    } else {
-        if let Some(parent) = rpath.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _phase = crate::activity::job_phase(JobPhase::Cloning);
-        let url = repo_url.clone();
-        let (rc, out) = permit
-            .blocking(move |hold| hold.clone_from(&url, 600))
-            .await
-            .unwrap_or((127, "spawn error".to_owned()));
-        if rc != 0 {
-            return Ok(Err(SyncFailure {
-                key: CLONE_FAILED,
-                detail: format!("clone failed: {}", crate::util::tail(&out, 300)),
-                network: true,
-            }));
-        }
+    if let Err(stop) = clone_ready(store, permit).await? {
+        return Ok(Err(stop.into()));
     }
+    Ok(fetch_origin(permit, fetcher)
+        .await
+        .map_err(|detail| SyncFailure {
+            key: FETCH_FAILED,
+            detail,
+            network: true,
+        }))
+}
+
+/// The full fetch of a clone that is ready ([`clone_ready`]), unless an
+/// earlier one stands in for it ([`Fetcher::stand_in`]). `Err` says why it
+/// failed: a [`FETCH_FAILED`], which the caller counts.
+async fn fetch_origin(permit: &ClonePermit<'_>, fetcher: Fetcher) -> Result<(), String> {
     match fetcher.stand_in(permit) {
-        Some(FetchOutcome::Succeeded) => return Ok(Ok(())),
+        Some(FetchOutcome::Succeeded) => return Ok(()),
         Some(FetchOutcome::Failed) => {
-            return Ok(Err(SyncFailure {
-                key: FETCH_FAILED,
-                detail: "git fetch origin failed lately; not retried yet".to_owned(),
-                network: true,
-            }));
+            return Err("git fetch origin failed lately; not retried yet".to_owned());
         }
         None => {}
     }
@@ -2517,11 +2780,77 @@ async fn sync_repo(
         },
     });
     if rc != 0 {
-        return Ok(Err(SyncFailure {
-            key: FETCH_FAILED,
-            detail: format!("git fetch origin failed: {}", crate::util::tail(&out, 300)),
-            network: true,
-        }));
+        return Err(format!(
+            "git fetch origin failed: {}",
+            crate::util::tail(&out, 300)
+        ));
+    }
+    Ok(())
+}
+
+/// The repo's clone, made if it is missing and refused if it is another
+/// repository's: what every job passes before it fetches ([`clone_gate`],
+/// [`sync_repo`]) and before its tree ([`lfs_gate`]), so whichever job of
+/// a repo runs first makes its clone (a new repo's, or one whose row named
+/// a checkout elsewhere), and none works in, or pushes from, a clone of
+/// something else. `Err` stops the repo: no other job would fare better.
+/// The admin lane's callers sync only a clone that exists (a clone the
+/// reaper removed is not made again by it).
+///
+/// The URL is the repo row's as read under the permit
+/// ([`Store::origin_url`]), not one the caller read before taking it: a
+/// URL update holds the permit across its write and the clone's repoint,
+/// so under the permit the row's URL and the clone's origin agree.
+async fn clone_ready(
+    store: &Store,
+    permit: &ClonePermit<'_>,
+) -> sqlx::Result<Result<(), RepoStop>> {
+    let rpath = permit.clone_dir();
+    let url = store.origin_url(permit).await?;
+    if rpath.exists() {
+        // The directory already exists, so the clone is skipped -- which is
+        // only safe if it is a clone of *this* repo. `repos/repo-<id>` is
+        // derived from the id, so a directory a failed reclamation left
+        // behind would otherwise be worked in under a later repo's identity
+        // and pushed to that repo's URL.
+        // Deletion now removes the directory, so reaching here means
+        // something outside the daemon put it there: refuse rather than
+        // guess.
+        // The configured URL, not `remote get-url`: that one is rewritten
+        // through `url.<base>.insteadOf`, while `git clone -- <url>` stored
+        // `url` as given, so a matching rule in the user's gitconfig
+        // would make the daemon's own clone look like somebody else's.
+        let (rc, out) = permit
+            .blocking(|hold| hold.git(&["config", "--get", "remote.origin.url"], 60))
+            .await
+            .unwrap_or((127, "spawn error".to_owned()));
+        let origin = out.trim();
+        if rc != 0 || origin != url {
+            return Ok(Err(RepoStop::new(
+                RepoStopKey::OriginMismatch,
+                format_args!(
+                    "{} exists but its origin is {} -- expected {url}; \
+                     refusing to work in a clone of a different repository",
+                    rpath.display(),
+                    if rc == 0 { origin } else { "unreadable" }
+                ),
+            )));
+        }
+        return Ok(Ok(()));
+    }
+    if let Some(parent) = rpath.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _phase = crate::activity::job_phase(JobPhase::Cloning);
+    let (rc, out) = permit
+        .blocking(move |hold| hold.clone_from(&url, 600))
+        .await
+        .unwrap_or((127, "spawn error".to_owned()));
+    if rc != 0 {
+        return Ok(Err(RepoStop::new(
+            RepoStopKey::CloneFailed,
+            crate::util::tail(&out, 300),
+        )));
     }
     Ok(Ok(()))
 }
@@ -2529,7 +2858,8 @@ async fn sync_repo(
 /// [`crate::workspace::fetch`] of `refs` on a blocking thread that holds
 /// `permit` until the fetch, and for the job lane its housekeeping, end,
 /// bounded by `fetcher`'s timeout. The only way the daemon fetches into a
-/// clone.
+/// clone, which its caller has made sure is there and the repo's
+/// ([`clone_ready`]) under the same permit.
 async fn fetch_held(permit: &ClonePermit<'_>, refs: &[&str], fetcher: Fetcher) -> (i32, String) {
     let _phase = crate::activity::job_phase(JobPhase::Fetching);
     let refs: Vec<String> = refs.iter().map(|&r| r.to_owned()).collect();
@@ -2576,7 +2906,7 @@ pub struct FetchAhead {
 /// The same [`sync_repo`] as the job lane's, under the same clone permit,
 /// so a fetch here and one there never overlap, and a clone whose origin
 /// is not the repo's is refused here too. It only fetches: a repo with no
-/// clone yet is left to its first hunt, and the check is made under the
+/// clone yet is left to its first job, and the check is made under the
 /// permit, so a clone the reaper removed is not made again. Failures are
 /// logged and counted nowhere: the job lane's own fetch still runs and
 /// keeps the repo's `sync` streak, which is what the operator sees. A
@@ -2647,7 +2977,9 @@ pub async fn fetch_ahead(
 /// Sync `repo`'s clone ([`sync_repo`], as `fetcher`) and resolve the tip of
 /// its default branch, recording nothing about the outcome: what the admin
 /// lane's dependency scan needs, which keeps no streak of its own and must
-/// not end the job lane's.
+/// not end the job lane's. A tip that uses Git LFS is a failure
+/// ([`RepoStopKey::UsesLfs`]): no tree is made at it, and no job of the
+/// repo runs.
 async fn fetch_to_tip(
     store: &Store,
     permit: &ClonePermit<'_>,
@@ -2657,17 +2989,34 @@ async fn fetch_to_tip(
     if let Err(failure) = sync_repo(store, permit, fetcher).await? {
         return Ok(Err(failure));
     }
-    let rev = format!("origin/{}", repo.default_branch);
-    let tip = permit
-        .blocking(move |hold| crate::workspace::resolve(hold.clone_dir(), &rev))
+    let branch = repo.default_branch.clone();
+    let found = permit
+        .blocking(move |hold| {
+            let tip = crate::workspace::resolve(hold.clone_dir(), &format!("origin/{branch}"))?;
+            let lfs = crate::clones::uses_lfs(hold.clone_dir(), &tip);
+            Some((tip, lfs))
+        })
         .await
         .ok()
         .flatten();
-    Ok(tip.ok_or_else(|| SyncFailure {
-        key: BRANCH_NOT_FOUND,
-        detail: format!("origin/{} does not resolve", repo.default_branch),
-        network: false,
-    }))
+    let failure = |key, detail| {
+        Ok(Err(SyncFailure {
+            key,
+            detail,
+            network: false,
+        }))
+    };
+    match found {
+        None => failure(
+            BRANCH_NOT_FOUND,
+            format!("origin/{} does not resolve", repo.default_branch),
+        ),
+        Some((tip, Ok(None))) => Ok(Ok(tip)),
+        Some((tip, Ok(Some(path)))) => {
+            Ok(Err(uses_lfs_stop(&repo.default_branch, &tip, &path).into()))
+        }
+        Some((_, Err(e))) => failure(LFS_CHECK_FAILED, e),
+    }
 }
 
 /// [`fetch_to_tip`] for the job lane, before any kind of the repo starts:
@@ -2707,7 +3056,7 @@ async fn repo_sync_failed(
         return Ok(offline_denial(store, kind.into(), None, None, host).await);
     }
     record_repo_failure(
-        RepoStreak::Job(store, RepoWorkKind::Sync),
+        RepoStreak::Sync(store),
         (repo.id, &repo.name),
         None,
         failure.key,
@@ -2719,32 +3068,38 @@ async fn repo_sync_failed(
 }
 
 /// Whose count a repo work failure is, and so which work item it is: the
-/// job lane's, of any kind ([`JobStore::record_repo_failure`]), or the
-/// admin lane's Renovate scan, which is always the repo's `dep_update`
-/// ([`AdminStore::record_renovate_failure`]).
+/// job lane's, of a job kind ([`JobStore::record_repo_failure`]) or the
+/// `sync` every kind needs (a hunt's or scan's own failure to sync,
+/// [`repo_sync_failed`], or any job's that stops the repo,
+/// [`stop_repo`]), or the admin lane's Renovate scan, which is always the
+/// repo's `dep_update` ([`AdminStore::record_renovate_failure`]).
 enum RepoStreak<'s> {
-    Job(&'s JobStore, RepoWorkKind),
+    Job(&'s JobStore, RepoJobKind),
+    Sync(&'s JobStore),
     Renovate(&'s AdminStore),
 }
 
 impl RepoStreak<'_> {
     fn store(&self) -> &Store {
         match self {
-            Self::Job(store, _) => store,
+            Self::Job(store, _) | Self::Sync(store) => store,
             Self::Renovate(store) => store,
         }
     }
 
-    const fn kind(&self) -> RepoWorkKind {
+    fn kind(&self) -> RepoWorkKind {
         match self {
-            Self::Job(_, kind) => *kind,
+            Self::Job(_, kind) => (*kind).into(),
+            Self::Sync(_) => RepoWorkKind::Sync,
             Self::Renovate(_) => RepoWorkKind::DepUpdate,
         }
     }
 
     async fn count(&self, repo_id: i64, key: &str) -> sqlx::Result<i64> {
         match self {
-            Self::Job(store, kind) => store.record_repo_failure(repo_id, *kind, key).await,
+            Self::Job(store, _) | Self::Sync(store) => {
+                store.record_repo_failure(repo_id, self.kind(), key).await
+            }
             Self::Renovate(store) => store.record_renovate_failure(repo_id, key).await,
         }
     }
@@ -2758,9 +3113,9 @@ impl RepoStreak<'_> {
         job: Option<i64>,
     ) -> sqlx::Result<bool> {
         match self {
-            Self::Job(store, kind) => {
+            Self::Job(store, _) | Self::Sync(store) => {
                 store
-                    .hold_repo_work(repo_id, *kind, reason, detail, job)
+                    .hold_repo_work(repo_id, self.kind(), reason, detail, job)
                     .await
             }
             Self::Renovate(store) => store.hold_renovate(repo_id, reason, detail).await,
@@ -2802,15 +3157,18 @@ async fn record_repo_failure(
             return false;
         }
     };
-    if streak < MAX_CONSECUTIVE_SAME_FAILURE {
+    let limit = RepoStopKey::named(key).map_or(MAX_CONSECUTIVE_SAME_FAILURE, RepoStopKey::hold_at);
+    if streak < limit {
         log(format!("{kind} {repo}: {detail}, will retry")).await;
         return false;
     }
     match counter.hold(repo_id, at_limit, detail, job).await {
         Ok(true) => {
-            log(format!(
-                "{kind} {repo}: held after {streak} identical failures ({detail})"
-            ))
+            log(if limit == 1 {
+                format!("{kind} {repo}: {detail} (held)")
+            } else {
+                format!("{kind} {repo}: held after {streak} identical failures ({detail})")
+            })
             .await;
             true
         }
@@ -3032,7 +3390,7 @@ async fn budget_gate(
 /// runner to end.
 async fn open_workspace(
     store: &JobStore,
-    cfg: &Config,
+    (cfg, backend): (&Config, &dyn Backend),
     (permit, repo): (ClonePermit<'_>, &Repo),
     created: CreatedJob,
     resume: Option<&ResumePlan>,
@@ -3049,6 +3407,21 @@ async fn open_workspace(
     );
     let _phase = crate::activity::job_phase(JobPhase::PreparingTree);
     let CreatedJob { job, superseded } = created;
+    // Boxed: the gate's clones, fetches and checks would otherwise make
+    // every runner's future that much larger.
+    let job = match Box::pin(lfs_gate(
+        (store, cfg, backend),
+        (&permit, repo),
+        job,
+        resume,
+        &spec,
+        (kind, log_prefix, finding_id),
+    ))
+    .await?
+    {
+        Ok(job) => job,
+        Err(refused) => return Ok(Err(refused)),
+    };
     if let Some(plan) = resume {
         let chain = chain_of(store, plan.workspace.origin_id).await?;
         let ws = OpenWorkspace::lease(&permit, &cfg.work_root, &chain)?;
@@ -3093,6 +3466,258 @@ async fn open_workspace(
             }))
         }
     }
+}
+
+/// [`lfs_check`] at the commit a job's tree is made at (`spec`), or a
+/// resumed one's is pinned to. A commit that does not resolve is clear
+/// here: making the tree fails on it.
+async fn job_lfs(
+    permit: &ClonePermit<'_>,
+    repo: &Repo,
+    resume: Option<&ResumePlan>,
+    spec: &TreeSpec,
+) -> anyhow::Result<LfsCheck> {
+    let pinned = resume.map(|plan| plan.pinned_sha.clone());
+    let (spec, branch) = (spec.clone(), repo.default_branch.clone());
+    let check = permit
+        .blocking(move |hold| {
+            let clone = hold.clone_dir();
+            pinned
+                .or_else(|| crate::workspace::tree_commit(clone, &spec))
+                .map_or(LfsCheck::Clear, |commit| lfs_check(clone, &branch, &commit))
+        })
+        .await?;
+    Ok(check)
+}
+
+/// The clone, and Git LFS, which hunter does not support, before a job
+/// gets a tree. First the clone: made if it is missing (a repo whose clone
+/// was removed, or one that never had hunter's own), refused if it is
+/// another repository's ([`clone_ready`]). A clone that will not do, or
+/// LFS on the default branch, stops the whole repo ([`stop_repo`]: nothing
+/// against this work item, the summary is `skipped`); LFS on the job's own
+/// commit alone (a PR head, a pinned resume) fails this job as an unmade
+/// tree, which its caller counts as any. Either way the job fails
+/// unstarted and no tree is made. The job comes back otherwise.
+///
+/// Also before the tree: a resume whose tree is not a worktree of the
+/// repo's clone (one made from a checkout elsewhere a row once named)
+/// fails as an unmade tree, found by its gitfile without running git there.
+async fn lfs_gate(
+    (store, cfg, backend): (&JobStore, &Config, &dyn Backend),
+    (permit, repo): (&ClonePermit<'_>, &Repo),
+    job: RunningJob,
+    resume: Option<&ResumePlan>,
+    spec: &TreeSpec,
+    (kind, log_prefix, finding_id): (JobKind, &str, Option<i64>),
+) -> anyhow::Result<Result<RunningJob, CycleSummary>> {
+    // A resumed chain whose tree cannot be worked in, given up.
+    let mut unusable = None;
+    let check = if let Err(stop) = clone_ready(store, permit).await? {
+        LfsCheck::Repo(stop)
+    } else if let Some(plan) = resume
+        && let Some(why) = resume_tree_unusable(permit, plan).await?
+    {
+        unusable = Some(plan);
+        LfsCheck::Job(why)
+    } else {
+        // Checked at the default branch as last fetched; before that stops
+        // the repo, once more after a fetch: a job that makes its tree
+        // without fetching (a fix) must not stop a repo whose LFS is gone
+        // upstream (a restart's re-check). A fetch that fails leaves what
+        // was last fetched to go by.
+        match job_lfs(permit, repo, resume, spec).await? {
+            LfsCheck::Repo(_) => {
+                if let Err(why) = fetch_origin(permit, Fetcher::Job).await {
+                    tracing::debug!("{log_prefix}: fetching before the tree: {why}");
+                }
+                job_lfs(permit, repo, resume, spec).await?
+            }
+            check => check,
+        }
+    };
+    let id = job.id();
+    let summary = CycleSummary {
+        kind: Some(kind),
+        repo: Some(repo.name.clone()),
+        finding_id,
+        job_id: Some(id),
+        state: Some(JobState::Failed),
+        ..Default::default()
+    };
+    match check {
+        LfsCheck::Clear => Ok(Ok(job)),
+        LfsCheck::Repo(stop) => {
+            job.fail_unstarted(&stop.detail).await?;
+            Ok(Err(stop_repo(
+                store,
+                (cfg, backend),
+                (repo, kind),
+                stop,
+                summary,
+            )
+            .await))
+        }
+        LfsCheck::Job(why) => {
+            let note = format!("{TREE_NOT_MADE}: {why}");
+            job.fail_unstarted(&note).await?;
+            let _ = store
+                .log_event(
+                    "error",
+                    &format!("{log_prefix}: job {id} {note}"),
+                    Some(id),
+                    finding_id,
+                )
+                .await;
+            if let Some(plan) = unusable {
+                end_unusable_chain(store, plan, &note).await;
+            }
+            Ok(Err(CycleSummary {
+                failure: Some(note),
+                ..summary
+            }))
+        }
+    }
+}
+
+/// Make `repo`'s clone if it is missing and refuse another repository's
+/// ([`clone_ready`]), before a job about to fetch into it has a job row:
+/// what every fetch of a finding's work or a PR review passes first, so a
+/// clone that will not do is the repo's failure whichever of its jobs met
+/// it, never one of its work item's. `Ok(Some(summary))` ends the cycle
+/// there ([`stop_repo`]).
+async fn clone_gate(
+    store: &JobStore,
+    net: (&Config, &dyn Backend),
+    (permit, repo): (&ClonePermit<'_>, &Repo),
+    (kind, finding_id): (JobKind, Option<i64>),
+) -> anyhow::Result<Option<CycleSummary>> {
+    let Err(stop) = clone_ready(store, permit).await? else {
+        return Ok(None);
+    };
+    let summary = CycleSummary {
+        kind: Some(kind),
+        repo: Some(repo.name.clone()),
+        finding_id,
+        ..Default::default()
+    };
+    Ok(Some(
+        stop_repo(store, net, (repo, kind), stop, summary).await,
+    ))
+}
+
+/// Stop `repo` for `stop`, which a `kind` job of it met, and end the job's
+/// cycle with `summary`: counted on the repo's `sync`, as a hunt's sync
+/// failure is ([`repo_sync_failed`]), so every tier of the repo waits out a
+/// pause or the hold ([`stopped_repos`]); or not at all while a host of the
+/// repo is unreachable and the network can be the cause (an offline
+/// denial). `skipped`, so no runner counts it against its work item too.
+/// The only way a finding's work or a PR review counts on the `sync`.
+async fn stop_repo(
+    store: &JobStore,
+    (cfg, backend): (&Config, &dyn Backend),
+    (repo, kind): (&Repo, JobKind),
+    stop: RepoStop,
+    summary: CycleSummary,
+) -> CycleSummary {
+    if stop.key.network()
+        && let Some(host) = unreachable_now(cfg, &repo.url, backend).await
+    {
+        let denied = offline_denial(store, kind, summary.finding_id, summary.job_id, host).await;
+        return CycleSummary {
+            repo: summary.repo,
+            state: summary.state,
+            skipped: Some(stop.detail),
+            ..denied
+        };
+    }
+    record_repo_failure(
+        RepoStreak::Sync(store),
+        (repo.id, &repo.name),
+        None,
+        stop.key.as_str(),
+        &stop.detail,
+        HoldReason::Stuck,
+    )
+    .await;
+    CycleSummary {
+        skipped: Some(stop.detail),
+        ..summary
+    }
+}
+
+/// Give up `plan`'s chain, whose tree cannot be worked in: its checkpoint
+/// is dropped, with its `resume` event, so its work starts fresh on its
+/// next turn rather than resuming into the same tree again.
+async fn end_unusable_chain(store: &JobStore, plan: &ResumePlan, why: &str) {
+    let msg = format!(
+        "resume {} {}: giving up the chain ({why})",
+        plan.kind, plan.repo
+    );
+    let dropped = match (plan.kind, plan.finding_id) {
+        (JobKind::Finding(kind), Some(fid)) => {
+            store
+                .drop_checkpoint(fid, kind, plan.predecessor_id, &msg)
+                .await
+        }
+        (JobKind::Repo(kind), _) => {
+            store
+                .drop_repo_checkpoint(plan.repo_id, kind, plan.predecessor_id, &msg)
+                .await
+        }
+        // A PR review has no checkpoint.
+        (JobKind::Finding(_), None) | (JobKind::Pr(_), _) => return,
+    };
+    if let Err(e) = dropped {
+        tracing::warn!("{msg}: dropping the checkpoint: {e}");
+    }
+}
+
+/// Why a resumed chain's tree cannot be worked in, read from its gitfile
+/// without running git there: a worktree of another clone (a checkout
+/// elsewhere the repo's row once named), or one whose worktree record the
+/// repo's clone does not have, or has as another tree's (the clone was
+/// removed and made again since, and another chain's tree took the record
+/// by its name: [`crate::clones::worktree_record_is`]). `None` for a tree
+/// that is gone or has no gitfile.
+async fn resume_tree_unusable(
+    permit: &ClonePermit<'_>,
+    plan: &ResumePlan,
+) -> anyhow::Result<Option<String>> {
+    let tree = plan.workspace.tree.clone();
+    let clone = permit.clone_dir().to_owned();
+    Ok(permit
+        .blocking(move |hold| {
+            let gitdir = crate::clones::gitfile_gitdir(&tree)?;
+            match crate::clones::gitfile_clone(&tree) {
+                Some(other) if !hold.is_clone(&other) => Some(format!(
+                    "the chain's tree {} is a worktree of {}, not of the repo's clone {}",
+                    tree.display(),
+                    other.display(),
+                    clone.display()
+                )),
+                Some(_)
+                    if gitdir.is_dir() && !crate::clones::worktree_record_is(&gitdir, &tree) =>
+                {
+                    Some(format!(
+                        "the chain's tree {} names {}, which is another tree's \
+                         (the repo's clone {} was made again since the chain began)",
+                        tree.display(),
+                        gitdir.display(),
+                        clone.display()
+                    ))
+                }
+                Some(_) if gitdir.is_dir() => None,
+                _ => Some(format!(
+                    "the chain's tree {} names {}, which the repo's clone {} does not have \
+                     (made again since the chain began)",
+                    tree.display(),
+                    gitdir.display(),
+                    clone.display()
+                )),
+            }
+        })
+        .await?)
 }
 
 /// Chain `origin_id` as the store names it, for leasing or releasing its
@@ -3321,7 +3946,7 @@ async fn count_repo_attempt(
     summary: &mut CycleSummary,
 ) {
     let held = record_repo_failure(
-        RepoStreak::Job(store, kind.into()),
+        RepoStreak::Job(store, kind),
         (repo.id, &repo.name),
         Some(job),
         key,
@@ -3343,6 +3968,10 @@ async fn count_unmade_repo_tree(
     (kind, job): (RepoJobKind, i64),
     mut summary: CycleSummary,
 ) -> CycleSummary {
+    if summary.skipped.is_some() {
+        // Counted on the repo's `sync` (Git LFS), not on this work.
+        return summary;
+    }
     let note = summary.failure.take().unwrap_or_default();
     count_repo_attempt(
         store,
@@ -3394,6 +4023,17 @@ async fn prior_findings(
         );
     }
     Ok((suppressed, known))
+}
+
+/// A scan's workspace for its worker run: its findings file `out_path`
+/// and the reconfirmation file beside it
+/// (`suppression::reconfirmed_path`), the two files outside the
+/// workspace its playbook names, declared as the run's outputs. The
+/// sandbox shows a worker no undeclared file of `<work_root>/out`, so a
+/// file left out here would never reach the daemon.
+fn scan_workspace(ws: &Workspace, out_path: &Path) -> Workspace {
+    ws.writing(out_path.to_owned())
+        .writing(crate::suppression::reconfirmed_path(out_path))
 }
 
 /// Run a hunt job (`scheduler.run_hunt`).
@@ -3677,7 +4317,7 @@ pub async fn run_hunt(
     }
     let (ws, pinned, running) = match open_workspace(
         store,
-        cfg,
+        (cfg, backend),
         (permit, repo),
         created,
         resume,
@@ -3724,7 +4364,7 @@ pub async fn run_hunt(
     let model = cfg.model_for("hunt");
     let rr = match backend
         .run(
-            &ws,
+            &scan_workspace(&ws, &out_path),
             &prompt,
             cap,
             cfg.hunt_max_wall_s,
@@ -4014,13 +4654,23 @@ pub async fn run_recheck(
     };
     let permit = lane.lock_clone(repo.id).await?;
     // Never on a resume: a resumed chain continues in its own tree, and
-    // nothing is fetched for it.
+    // nothing is fetched for it. A clone that cannot be made, or is
+    // another repository's, is the repo's ([`clone_gate`]).
     if resume.is_none()
-        && let Err(failure) = sync_repo(store, &permit, Fetcher::Job).await?
+        && let Some(stopped) = clone_gate(
+            store,
+            (cfg, backend),
+            (&permit, &repo),
+            (FindingJobKind::Recheck.into(), Some(fid)),
+        )
+        .await?
     {
-        if failure.network
-            && let Some(host) = unreachable_now(cfg, &repo.url, backend).await
-        {
+        return Ok(stopped);
+    }
+    if resume.is_none()
+        && let Err(detail) = fetch_origin(&permit, Fetcher::Job).await
+    {
+        if let Some(host) = unreachable_now(cfg, &repo.url, backend).await {
             return Ok(offline_denial(
                 store,
                 FindingJobKind::Recheck.into(),
@@ -4033,7 +4683,7 @@ pub async fn run_recheck(
         let _ = store
             .log_event(
                 "error",
-                &format!("recheck #{fid}: {}", failure.detail),
+                &format!("recheck #{fid}: {detail}"),
                 None,
                 Some(fid),
             )
@@ -4041,20 +4691,19 @@ pub async fn run_recheck(
         // Counted under the sync's fixed key, as a failed recheck: an
         // uncounted one stayed `rechecking`, and the recheck tier, which
         // outranks fixes, resumes and the repo rotation, took it again every
-        // cycle. The repo's own `sync` hold would not stop that tier. No
-        // worker ran, so a one-shot override is not spent.
+        // cycle. No worker ran, so a one-shot override is not spent.
         handle_recheck_failure(
             store,
             &mut CycleSummary::default(),
             fid,
             None,
-            failure.key,
-            &failure.detail,
+            FETCH_FAILED,
+            &detail,
             HoldReason::Stuck,
             None,
         )
         .await;
-        return Err(counted(anyhow::anyhow!("{}", failure.detail)));
+        return Err(counted(anyhow::anyhow!("{detail}")));
     }
 
     let override_mode = finding.budget_override;
@@ -4095,7 +4744,7 @@ pub async fn run_recheck(
     let job = created.job.id();
     let (ws, pinned, running) = match open_workspace(
         store,
-        cfg,
+        (cfg, backend),
         (permit, &repo),
         created,
         resume,
@@ -4109,6 +4758,7 @@ pub async fn run_recheck(
     .await?
     {
         Ok(opened) => opened,
+        Err(failed) if failed.skipped.is_some() => return Ok(failed),
         Err(mut failed) => {
             // A failed recheck under the fixed [`TREE_NOT_MADE`], as a fix's
             // is ([`count_unmade_tree`]). Uncounted, the finding stays
@@ -4155,7 +4805,7 @@ pub async fn run_recheck(
     let model = cfg.model_for("hunt");
     let rr = match backend
         .run(
-            &ws,
+            &ws.writing(out_path.clone()),
             &prompt,
             cap,
             cfg.hunt_max_wall_s,
@@ -4550,17 +5200,10 @@ async fn run_analysis_job<K: AnalysisKind>(
     let store = scope.store();
     let rid = repo.id;
     let rname = &repo.name;
-    let rpath = PathBuf::from(&repo.path);
     let kind = spec.kind;
 
-    if !rpath.exists() {
-        let failure = SyncFailure {
-            key: REPO_NOT_CLONED,
-            detail: format!("{} is not cloned", rpath.display()),
-            network: false,
-        };
-        return repo_sync_failed(store, (cfg, backend), repo, kind, failure).await;
-    }
+    // A clone not made yet is made by the sync (`clone_ready`), or,
+    // on a resume, before the tree (`lfs_gate`).
     let permit = lane.lock_clone(repo.id).await?;
     // Never on a resume: a resumed chain continues in its own tree, and
     // nothing is fetched for it.
@@ -4613,7 +5256,7 @@ async fn run_analysis_job<K: AnalysisKind>(
     let job = created.job.id();
     let (ws, pinned, running) = match open_workspace(
         store,
-        cfg,
+        (cfg, backend),
         (permit, repo),
         created,
         resume,
@@ -4657,7 +5300,7 @@ async fn run_analysis_job<K: AnalysisKind>(
     let model = cfg.model_for("hunt");
     let rr = match backend
         .run(
-            &ws,
+            &scan_workspace(&ws, &out_path),
             &prompt,
             cap,
             cfg.hunt_max_wall_s,
@@ -5425,7 +6068,7 @@ async fn start_fix(
     }
     let opened = open_workspace(
         store,
-        cfg,
+        (cfg, backend),
         (permit, &repo),
         created,
         resume,
@@ -6056,6 +6699,10 @@ async fn count_unmade_engage_tree(
     job: i64,
     mut summary: CycleSummary,
 ) -> CycleSummary {
+    if summary.skipped.is_some() {
+        // Counted on the repo's `sync` ([`stop_repo`]), not on this engage.
+        return summary;
+    }
     let note = summary.failure.clone().unwrap_or_default();
     let held = record_engage_failure(
         store,
@@ -6148,7 +6795,7 @@ async fn runner_failed(
         WorkOf::Finding(kind, fid) => (kind, fid),
         WorkOf::Repo(kind, repo) => {
             record_repo_failure(
-                RepoStreak::Job(store, kind.into()),
+                RepoStreak::Job(store, kind),
                 (repo.id, &repo.name),
                 Some(job),
                 RUNNER_ERROR,
@@ -6230,6 +6877,11 @@ async fn count_unmade_tree(
     mut summary: CycleSummary,
 ) -> CycleSummary {
     let fid = claim.finding_id();
+    if summary.skipped.is_some() {
+        // Counted on the repo's `sync` ([`stop_repo`]), not on this fix.
+        release_claim(claim).await;
+        return summary;
+    }
     let note = summary.failure.take().unwrap_or_default();
     let why = note
         .strip_prefix(TREE_NOT_MADE)
@@ -7489,21 +8141,26 @@ async fn engage_target(
 /// Take the clone's permit, held from here until the tree is made, and
 /// fetch the PR head into the clone for a cold attempt; the tree is added
 /// from it once the job exists. Never on a resume: the chain continues in
-/// its own tree, at the head it was created at.
+/// its own tree, at the head it was created at. A clone that cannot be
+/// made, or is another repository's, is the repo's ([`clone_gate`]):
+/// `Ok(Err(summary))` ends the cycle.
 ///
 /// Taken after every forge read of the engage, never before: the permit
 /// keeps the repo's other changes (a sync, the sweep, a URL update) waiting
 /// while it is held, and a PR view is several network round trips.
 async fn fetch_pr_head<'l>(
-    lane: &'l mut Lane,
+    (lane, store, net): (&'l mut Lane, &JobStore, (&Config, &dyn Backend)),
     repo: &Repo,
     attempt: Attempt<'_, kind::Engage>,
     head_ref: &str,
-) -> anyhow::Result<ClonePermit<'l>> {
-    let store = lane.store().clone();
+) -> anyhow::Result<Result<ClonePermit<'l>, CycleSummary>> {
     let permit = lane.lock_clone(repo.id).await?;
     if let Attempt::Cold(finding) = attempt {
         let fid = finding.id;
+        let kind = (FindingJobKind::Engage.into(), Some(fid));
+        if let Some(stopped) = clone_gate(store, net, (&permit, repo), kind).await? {
+            return Ok(Err(stopped));
+        }
         let (rc, out) = fetch_held(&permit, &[head_ref], Fetcher::Job).await;
         if rc != 0 {
             let tail = crate::util::tail(&out, 300);
@@ -7518,7 +8175,7 @@ async fn fetch_pr_head<'l>(
             anyhow::bail!("fetch failed: {tail}");
         }
     }
-    Ok(permit)
+    Ok(Ok(permit))
 }
 
 /// Refuse an engage whose `pr_state` row `ps` is of another PR than `pr`,
@@ -7811,10 +8468,10 @@ async fn start_engage(
         Ok(pr) => pr,
         Err(denied) => return Ok(Err(denied)),
     };
-    let fetched = fetch_pr_head(lane, &repo, attempt, &head_ref).await;
+    let fetched = fetch_pr_head((lane, store, (cfg, backend)), &repo, attempt, &head_ref).await;
     let permit = match engage_prefetch(store, (cfg, backend), finding, fetched).await? {
-        Ok(permit) => permit,
-        Err(denied) => return Ok(Err(denied)),
+        Ok(Ok(permit)) => permit,
+        Ok(Err(stopped)) | Err(stopped) => return Ok(Err(stopped)),
     };
 
     let created = match scope
@@ -7836,7 +8493,7 @@ async fn start_engage(
     let job = created.job.id();
     let (ws, pinned, running) = match open_workspace(
         store,
-        cfg,
+        (cfg, backend),
         (permit, &repo),
         created,
         resume,
@@ -9624,6 +10281,10 @@ pub async fn run_harvest(
     // recorded (`jobs.base_sha`).
     let base = if fresh {
         let db = repo.default_branch.as_str();
+        let kind = (FindingJobKind::Harvest.into(), Some(fid));
+        if let Some(stopped) = clone_gate(store, (cfg, backend), (&permit, &repo), kind).await? {
+            return Ok(stopped);
+        }
         let (rc, out) = fetch_held(&permit, &[db], Fetcher::Job).await;
         if rc != 0 {
             let tail = crate::util::tail(&out, 300);
@@ -9659,7 +10320,9 @@ pub async fn run_harvest(
                 )
                 .await;
             }
-            anyhow::bail!("origin/{db} does not resolve");
+            // Counted above, or for a handoff on purpose not: again as a
+            // cycle error, it would end its own streak every time.
+            return Err(counted(anyhow::anyhow!("origin/{db} does not resolve")));
         };
         Some(tip)
     } else {
@@ -9688,7 +10351,7 @@ pub async fn run_harvest(
     let job = created.job.id();
     let (ws, pinned, running) = match open_workspace(
         store,
-        cfg,
+        (cfg, backend),
         (permit, &repo),
         created,
         resume,
@@ -9704,6 +10367,7 @@ pub async fn run_harvest(
     .await?
     {
         Ok(opened) => opened,
+        Err(failed) if failed.skipped.is_some() => return Ok(failed),
         Err(mut failed) => {
             // A failed harvest under the fixed [`TREE_NOT_MADE`], as a fix's
             // is ([`count_unmade_tree`]). Uncounted, the PR stays pending
@@ -10469,10 +11133,12 @@ pub async fn run_cycle(
             ),
         )
         .await;
-    ran.unwrap_or_else(|e| CycleSummary {
+    let summary = ran.unwrap_or_else(|e| CycleSummary {
         error: Some(e.to_string()),
         ..Default::default()
-    })
+    });
+    jobs.observe(&summary).await;
+    summary
 }
 
 /// [`run_cycle`] inside its lane: run the picked work, then settle what
@@ -10485,8 +11151,10 @@ async fn run_scoped_cycle(
     force_repo: Option<&str>,
 ) -> CycleSummary {
     let store = Store::clone(scope.store());
+    let mut place = None;
     // Catch-all
-    let mut summary = match run_cycle_inner(&scope, lane, cfg, backend, force_repo).await {
+    let ran = run_cycle_inner(&scope, lane, cfg, backend, force_repo, &mut place).await;
+    let mut summary = match ran {
         Ok(result) => result,
         Err(e) => {
             let _ = store
@@ -10498,6 +11166,7 @@ async fn run_scoped_cycle(
             }
         }
     };
+    summary.place = place;
     if let Err(e) = scope.settle(&cfg.work_root).await {
         let msg = settle_failed(&store, "the cycle's", &e).await;
         summary.error = Some(match summary.error.take() {
@@ -10570,14 +11239,14 @@ async fn dispatch(
     }
 }
 
-/// [`dispatch`] `candidate`, counting an error its runner did not count
-/// as [`CYCLE_ERROR`] on the repo's or the finding's work. A repo kind's
-/// `last_{kind}_at` moves only when its runner succeeds, and a failure
-/// leaves it alone, so the work is retried as soon as the rotation
+/// [`dispatch`] `candidate`, counting an error its runner did not count as
+/// [`CYCLE_ERROR`] on the repo's, the finding's or the PR review's work. A
+/// repo kind's `last_{kind}_at` moves only when its runner succeeds, and a
+/// failure leaves it alone, so the work is retried as soon as the rotation
 /// reaches it and is held after three identical failures (WORK-MODEL.md
 /// §17). Left uncounted, the work would be picked again every cycle,
-/// starving every other repo's, and for a finding every lower tier; for
-/// the free fallback, every other kept attempt.
+/// starving every other repo's, and for a finding every lower tier; for the
+/// free fallback, every other kept attempt.
 async fn dispatch_counted(
     scope: &CycleScope<'_>,
     lane: &mut Lane,
@@ -10595,7 +11264,7 @@ async fn dispatch_counted(
         match candidate.job_kind() {
             JobKind::Repo(kind) => {
                 record_repo_failure(
-                    RepoStreak::Job(store, kind.into()),
+                    RepoStreak::Job(store, kind),
                     (candidate.repo_id(), candidate.label().unwrap_or_default()),
                     None,
                     CYCLE_ERROR,
@@ -10607,9 +11276,11 @@ async fn dispatch_counted(
             JobKind::Finding(kind) => {
                 record_finding_cycle_error(store, kind, candidate.target_id(), &detail).await;
             }
-            // A PR review keeps its failure count and backoff on its own
-            // row (`store::PR_REVIEW_HOLD_AT`), not on a work streak.
-            JobKind::Pr(_) => {}
+            // On the review's own row, which keeps its failure count, hold
+            // and backoff, not on a work streak.
+            JobKind::Pr(_) => {
+                pr_review::count_cycle_error(store, candidate.target_id(), &detail).await;
+            }
         }
     }
     Err(e)
@@ -10754,6 +11425,7 @@ async fn run_cycle_inner(
     cfg: &Config,
     backend: &dyn Backend,
     force_repo: Option<&str>,
+    place: &mut Option<JobPlace>,
 ) -> anyhow::Result<CycleSummary> {
     let store = scope.store();
 
@@ -10814,6 +11486,7 @@ async fn run_cycle_inner(
     let mut down_forges: Vec<String> = Vec::new();
     let mut provider_up: Option<bool> = None;
     let denied = loop {
+        *place = Some(candidate.place());
         let repo = store.get_repo_by_id(candidate.repo_id()).await?;
         let forge = repo
             .as_ref()
@@ -10897,6 +11570,7 @@ async fn run_cycle_inner(
         let mut tried = Vec::new();
         while let Some(free) = pick_free(scope, cfg, force_repo, &tried).await? {
             if network_gate(store, cfg, backend, &free).await?.is_none() {
+                *place = Some(free.place());
                 result = dispatch_counted(scope, lane, cfg, backend, &free).await?;
                 break;
             }
@@ -10952,6 +11626,28 @@ async fn run_cycle_inner(
     let msg = parts.join(", ");
     let _ = store.log_event("cycle", &msg, None, None).await;
     Ok(result)
+}
+
+#[cfg(test)]
+mod stop_pause_tests {
+    use super::stop_paused;
+
+    /// The documented schedule: 5 minutes, then three times as long after
+    /// each further failure, at most 6 hours, each to the millisecond.
+    #[test]
+    fn a_stopped_repo_waits_longer_after_each_failure_up_to_six_hours() {
+        for (streak, minutes) in [(1, 5), (2, 15), (3, 45), (4, 135), (5, 360), (50, 360)] {
+            let (failed_at, pause) = (1_000_000, minutes * 60_000);
+            assert!(
+                stop_paused(streak, failed_at, failed_at + pause - 1),
+                "failure {streak}: {minutes} minutes"
+            );
+            assert!(
+                !stop_paused(streak, failed_at, failed_at + pause),
+                "failure {streak}: no longer than {minutes} minutes"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

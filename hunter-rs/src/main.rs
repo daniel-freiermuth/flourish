@@ -118,7 +118,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 }
 
 async fn run_user(cfg: &Config, command: UserCommand) -> anyhow::Result<()> {
-    let store = hunter::store::Store::connect(&cfg.db_path).await?;
+    let store = hunter::store::Store::connect(&cfg.db_path)
+        .await?
+        .with_work_root(&cfg.work_root);
     match command {
         UserCommand::Add(name) => {
             let password = read_password()?;

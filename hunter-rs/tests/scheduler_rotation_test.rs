@@ -48,7 +48,7 @@ async fn fixture(label: &str) -> (TempDir, PathBuf, Config) {
     // spawns anything, and refuses a directory whose origin is not the
     // repo's URL.
     let repo = GitRepo::with_branch(&dir, "feature");
-    let clone = dir.path().join("repo-1");
+    let clone = dir.subdir("repos").join("repo-1");
     std::fs::rename(&repo.work, &clone).unwrap();
 
     // modernization, standards and simplification are parked in the future so their much
@@ -83,7 +83,7 @@ async fn fixture(label: &str) -> (TempDir, PathBuf, Config) {
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
 
     (dir, path, cfg)
 }
@@ -690,7 +690,7 @@ async fn two_hunts_due(label: &str) -> (TempDir, Store, Config) {
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     let store = Store::connect(&path).await.unwrap();
     (dir, store, cfg)
 }
@@ -917,8 +917,9 @@ async fn a_repo_whose_fetch_fails_is_held_once_for_every_kind() {
     ));
 }
 
-/// A repo whose clone keeps failing is held on `sync`, and the "an uncloned
-/// repo is always a hunt" branch skips it too: nothing of it is picked.
+/// A repo whose clone keeps failing waits out a pause after each failure,
+/// is held on `sync` at the third, and the "an uncloned repo is always a
+/// hunt" branch skips it too: nothing of it is picked.
 #[tokio::test]
 async fn a_repo_whose_clone_keeps_failing_is_left_alone_once_held() {
     let dir = TempDir::new("rotation-clone");
@@ -939,7 +940,7 @@ async fn a_repo_whose_clone_keeps_failing_is_left_alone_once_held() {
     .unwrap();
     pool.close().await;
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     let store = Store::connect(&path).await.unwrap();
 
     for _ in 0..3 {
@@ -951,6 +952,17 @@ async fn a_repo_whose_clone_keeps_failing_is_left_alone_once_held() {
         )
         .await;
         assert!(summary.error.is_some(), "{summary:?}");
+        assert!(
+            pick_next(&support::scope(&store), &cfg, None)
+                .await
+                .unwrap()
+                .is_none(),
+            "within the pause"
+        );
+        store
+            .age_repo_failures(1, support::PAST_ANY_PAUSE_MS)
+            .await
+            .unwrap();
     }
 
     let held = hold_of(&store, 1, RepoWorkKind::Sync).await.unwrap();
@@ -999,7 +1011,7 @@ async fn two_repos_for_selection(label: &str, alpha_cloned: bool) -> (TempDir, S
     .unwrap();
     pool.close().await;
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     let store = Store::connect(&path).await.unwrap();
     (dir, store, cfg)
 }
@@ -1196,4 +1208,580 @@ async fn a_hunt_with_no_new_commits_ends_its_streak() {
         "{summary:?}"
     );
     assert_eq!(streak(&store, 1, RepoWorkKind::Hunt).await, (0, None));
+}
+
+// -- Git LFS --------------------------------------------------------------------
+
+/// Make `alpha`'s default branch (of [`two_hunts_due`] in `dir`) use Git
+/// LFS, or stop using it: `assets/.gitattributes` assigning `filter=lfs`,
+/// committed and pushed to its origin by an author's clone. Fetched into
+/// alpha's clone with `fetched`, as the admin lane's fetch-ahead would.
+fn alpha_lfs(dir: &TempDir, lfs: bool, fetched: bool) {
+    let author = dir.join("author");
+    if !author.exists() {
+        support::git(
+            dir.path(),
+            &[
+                "clone",
+                dir.join("origin.git").to_str().unwrap(),
+                author.to_str().unwrap(),
+            ],
+        );
+    }
+    let attributes = author.join("assets/.gitattributes");
+    if lfs {
+        std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+        std::fs::write(&attributes, "*.psd filter=lfs diff=lfs merge=lfs -text\n").unwrap();
+    } else {
+        std::fs::remove_file(&attributes).unwrap();
+    }
+    support::git(&author, &["add", "-A"]);
+    support::git(&author, &["commit", "-q", "-m", "lfs"]);
+    support::git(&author, &["push", "-q", "origin", "main"]);
+    if fetched {
+        support::git(&dir.join("repos/repo-1"), &["fetch", "-q", "origin"]);
+    }
+}
+
+/// A queued bug of `alpha`'s, waiting for its fix.
+async fn queued_alpha_bug(store: &Store) -> i64 {
+    let (fid, _) = store
+        .upsert_finding(
+            1,
+            &FindingInsert {
+                fingerprint: "alpha:README.md:lfs:1".to_owned(),
+                file: "README.md".to_owned(),
+                summary: "a real bug".to_owned(),
+                ..Default::default()
+            },
+            "bug",
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .set_finding_status(fid, FindingStatus::Queued)
+        .await
+        .unwrap();
+    fid
+}
+
+/// A repo whose default branch uses Git LFS starts no job: its queued fix
+/// fails unstarted, counted on the repo's `sync` and not on the finding,
+/// which holds `sync` at once, with a detail that says why and what to do;
+/// its findings are passed over. The turn passes to `beta`.
+#[tokio::test]
+async fn a_repo_using_git_lfs_starts_no_job_and_is_held_once() {
+    let (dir, store, cfg) = two_hunts_due("rotation-lfs").await;
+    alpha_lfs(&dir, true, true);
+    let fid = queued_alpha_bug(&store).await;
+    let backend = ScriptedBackend::new(|_| panic!("no worker may start on a repo using Git LFS"));
+
+    let held = hold_alpha_then_beta(&store, &cfg, &backend, RepoWorkKind::Sync).await;
+
+    assert!(held.detail.starts_with("uses Git LFS: "), "{held:?}");
+    assert!(
+        held.detail.contains("assets/.gitattributes") && held.detail.contains("restart"),
+        "{held:?}"
+    );
+    assert_eq!(held.actions(), [ReleaseAction::Restart]);
+    assert_eq!(hold_events(&store).await.len(), 1, "held once");
+    let jobs = store.list_jobs(10).await.unwrap();
+    assert_eq!(jobs.len(), 1, "only the fix that found it: {jobs:?}");
+    assert_eq!(jobs[0].job.state, JobState::Failed);
+    assert!(jobs[0].job.session_file.is_none(), "{:?}", jobs[0]);
+    let finding = store.get_finding(fid).await.unwrap().unwrap();
+    assert_eq!(finding.status, FindingStatus::Queued);
+    let fix = store.work_streak(fid, FindingJobKind::Fix).await.unwrap();
+    assert_eq!(
+        (fix.streak, fix.last_failure),
+        (0, None),
+        "the finding is not counted"
+    );
+    assert!(store.active_holds().await.unwrap().is_empty(), "nor held");
+    let events = store.recent_events(100).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind.as_str(), "error" | "hold" | "fix"))
+            .all(|e| e.finding_id.is_none()),
+        "nothing logged per finding: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == "error" && e.message.starts_with("sync alpha: uses Git LFS: ")),
+        "{events:?}"
+    );
+}
+
+/// Restarted by the operator, a repo that still uses Git LFS is found
+/// again before any worker starts, and held again at once; once its
+/// default branch no longer does, a restart offers its findings again: its
+/// fix is picked, fetches past the stale tip it was stopped at, and gets
+/// past the check.
+#[tokio::test]
+async fn a_restarted_lfs_repo_is_found_again_and_works_once_lfs_is_gone() {
+    let (dir, store, cfg) = two_hunts_due("rotation-lfs-restart").await;
+    alpha_lfs(&dir, true, true);
+    let fid = queued_alpha_bug(&store).await;
+    let refuse = ScriptedBackend::new(|_| panic!("no worker may start on a repo using Git LFS"));
+    hold_alpha_then_beta(&store, &cfg, &refuse, RepoWorkKind::Sync).await;
+    let by = support::operator(&store).await;
+    store
+        .release_repo_hold(1, RepoWorkKind::Sync, ReleaseAction::Restart, &by)
+        .await
+        .unwrap();
+
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &refuse, None).await;
+    assert!(
+        summary
+            .skipped
+            .as_deref()
+            .is_some_and(|s| s.starts_with("uses Git LFS: ")),
+        "{summary:?}"
+    );
+    assert!(
+        store
+            .active_repo_holds()
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.repo_id == 1 && h.kind == RepoWorkKind::Sync),
+        "held again at once"
+    );
+
+    alpha_lfs(&dir, false, false);
+    store
+        .release_repo_hold(1, RepoWorkKind::Sync, ReleaseAction::Restart, &by)
+        .await
+        .unwrap();
+    let picked = pick_next(&support::scope(&store), &cfg, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&picked, Some(c) if c.repo_id() == 1 && c.job_kind() == FindingJobKind::Fix.into()),
+        "alpha's fix of #{fid} is picked again: {picked:?}"
+    );
+    let backend = ScriptedBackend::noop();
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    assert_eq!(summary.skipped, None, "{summary:?}");
+    assert!(
+        store.active_repo_holds().await.unwrap().is_empty(),
+        "not held again"
+    );
+    assert_eq!(streak(&store, 1, RepoWorkKind::Sync).await, (0, None));
+}
+
+/// A paused repo (`enabled = 0`) runs no sync of its own, but its findings
+/// are still fixed: the first fix that finds Git LFS holds `sync` at once,
+/// so there is a hold to restart; restarted once LFS is gone, its fix gets
+/// past the check.
+#[tokio::test]
+async fn a_paused_repo_using_git_lfs_is_held_at_once_and_restarts() {
+    let (dir, store, cfg) = two_hunts_due("rotation-lfs-paused").await;
+    alpha_lfs(&dir, true, true);
+    queued_alpha_bug(&store).await;
+    store
+        .update_repo(
+            1,
+            &hunter::store::RepoUpdate {
+                enabled: Some(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let refuse = ScriptedBackend::new(|_| panic!("no worker may start on a repo using Git LFS"));
+    let sync_held = || async {
+        store
+            .active_repo_holds()
+            .await
+            .unwrap()
+            .into_iter()
+            .any(|h| h.repo_id == 1 && h.kind == RepoWorkKind::Sync)
+    };
+
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &refuse, None).await;
+    assert!(
+        summary
+            .skipped
+            .as_deref()
+            .is_some_and(|s| s.starts_with("uses Git LFS: ")),
+        "{summary:?}"
+    );
+    assert!(sync_held().await, "held at the first failure");
+    assert_eq!(
+        (
+            summary.kind.map(|k| k.to_string()),
+            summary.repo.as_deref(),
+            summary.finding_id.is_some(),
+            summary.job_id.is_some(),
+            summary.state,
+        ),
+        (
+            Some("fix".to_owned()),
+            Some("alpha"),
+            true,
+            true,
+            Some(hunter::domain::JobState::Failed)
+        ),
+        "the refused job is reported: {summary:?}"
+    );
+
+    alpha_lfs(&dir, false, false);
+    let by = support::operator(&store).await;
+    store
+        .release_repo_hold(1, RepoWorkKind::Sync, ReleaseAction::Restart, &by)
+        .await
+        .unwrap();
+    let summary = run_cycle(
+        &mut support::jobs(&store),
+        &cfg,
+        &ScriptedBackend::noop(),
+        None,
+    )
+    .await;
+    assert_eq!(summary.skipped, None, "{summary:?}");
+    assert!(!sync_held().await, "not held again");
+}
+
+/// A repo row naming a checkout elsewhere (as an older database may name
+/// the operator's own), with no clone of hunter's yet: hunter clones its
+/// own at `repos/repo-<id>` as for a new repo and its hunt runs there,
+/// under the repo's id; the checkout is byte for byte as it was.
+#[tokio::test]
+async fn a_row_naming_a_checkout_elsewhere_gets_hunters_own_clone() {
+    let (dir, store, cfg) = two_hunts_due("rotation-elsewhere").await;
+    let own = dir.join("repos/repo-1");
+    let elsewhere = support::point_row_elsewhere(&dir.join("rotation-hunt.db"), 1, &own).await;
+    std::fs::remove_dir_all(&own).unwrap();
+    let backend = ScriptedBackend::noop();
+
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+
+    assert_eq!(
+        (summary.repo.as_deref(), summary.kind.map(|k| k.to_string())),
+        (Some("alpha"), Some("hunt".to_owned())),
+        "{summary:?}"
+    );
+    assert_eq!(backend.runs().len(), 1, "alpha's hunt ran");
+    assert!(own.join(".git").is_dir(), "hunter cloned its own");
+    let alpha = store.get_repo_by_id(1).await.unwrap().unwrap();
+    assert_eq!(
+        std::path::Path::new(&alpha.path),
+        own,
+        "the repo reads its own clone"
+    );
+    support::assert_elsewhere_untouched(&elsewhere);
+}
+
+/// A clone moved to another disk, `repos/repo-<id>` a link to it: the
+/// repo's hunt runs there through the link.
+#[tokio::test]
+async fn a_symlinked_clone_runs_a_job() {
+    let (dir, store, cfg) = two_hunts_due("rotation-linked-clone").await;
+    let own = dir.join("repos/repo-1");
+    let moved = dir.subdir("other-disk").join("repo-1");
+    std::fs::rename(&own, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &own).unwrap();
+    let backend = ScriptedBackend::noop();
+
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+
+    assert_eq!(
+        (summary.repo.as_deref(), summary.kind.map(|k| k.to_string())),
+        (Some("alpha"), Some("hunt".to_owned())),
+        "{summary:?}"
+    );
+    assert_eq!(backend.runs().len(), 1, "alpha's hunt ran");
+    assert!(
+        std::fs::symlink_metadata(&own).unwrap().is_symlink(),
+        "the link stays a link"
+    );
+}
+
+/// Only the causes that stop a repo pass its findings over: a sync failing
+/// for anything else, or a hold of another kind, leaves its queued fix
+/// offered.
+#[tokio::test]
+async fn other_failures_and_holds_leave_a_repos_findings_offered() {
+    let (_dir, store, cfg) = two_hunts_due("rotation-stop-only").await;
+    queued_alpha_bug(&store).await;
+    let scope = support::scope(&store);
+    let offered = || async {
+        matches!(
+            pick_next(&support::scope(&store), &cfg, None).await.unwrap(),
+            Some(c) if c.repo_id() == 1 && c.job_kind() == FindingJobKind::Fix.into()
+        )
+    };
+
+    scope
+        .store()
+        .record_repo_failure(1, RepoWorkKind::Sync, "fetch failed")
+        .await
+        .unwrap();
+    assert!(offered().await, "another sync failure");
+    scope
+        .store()
+        .hold_repo_work(
+            1,
+            RepoWorkKind::Hunt,
+            HoldReason::Stuck,
+            "uses Git LFS: no",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(offered().await, "a hold of another kind");
+}
+
+/// A directory where the repo's clone belongs that is no clone of it:
+/// the repo's sync fails with a clear error and the directory is kept as
+/// it is; no worker starts.
+#[tokio::test]
+async fn a_directory_in_the_clones_place_that_is_no_clone_is_refused_and_kept() {
+    let (dir, store, cfg) = two_hunts_due("rotation-not-a-clone").await;
+    let own = dir.join("repos/repo-1");
+    std::fs::remove_dir_all(&own).unwrap();
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("keep"), "mine\n").unwrap();
+    let backend = ScriptedBackend::noop();
+
+    run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+
+    assert!(
+        backend.runs().is_empty(),
+        "no worker starts without a clone"
+    );
+    assert_eq!(
+        streak(&store, 1, RepoWorkKind::Sync).await,
+        (1, Some("origin mismatch".to_owned()))
+    );
+    let events = store.recent_events(100).await.unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == "error"
+            && e.message.contains("origin is unreadable")
+            && e.message
+                .contains("refusing to work in a clone of a different repository")),
+        "{events:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&own).unwrap().count(),
+        1,
+        "nothing is added to the directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(own.join("keep")).unwrap(),
+        "mine\n",
+        "the directory is kept"
+    );
+}
+
+/// A repo whose `sync` is already held for another cause when a fix finds
+/// Git LFS gets no second hold, but its failing `sync` still stops it:
+/// its findings are passed over until the operator restarts it.
+#[tokio::test]
+async fn an_lfs_failure_under_another_sync_hold_still_stops_the_repo() {
+    let (dir, store, cfg) = two_hunts_due("rotation-lfs-under-hold").await;
+    alpha_lfs(&dir, true, true);
+    let fid = queued_alpha_bug(&store).await;
+    hold(&store, 1, RepoWorkKind::Sync).await;
+    let picked = pick_next(&support::scope(&store), &cfg, None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&picked, Some(c) if c.repo_id() == 1 && c.job_kind() == FindingJobKind::Fix.into()),
+        "another cause's hold passes over nothing: {picked:?}"
+    );
+    let refuse = ScriptedBackend::noop();
+
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &refuse, None).await;
+    assert!(
+        summary
+            .skipped
+            .as_deref()
+            .is_some_and(|s| s.starts_with("uses Git LFS: ")),
+        "{summary:?}"
+    );
+    assert_eq!(
+        streak(&store, 1, RepoWorkKind::Sync).await.1.as_deref(),
+        Some("uses Git LFS")
+    );
+
+    let picked = pick_next(&support::scope(&store), &cfg, None)
+        .await
+        .unwrap();
+    assert!(
+        !matches!(&picked, Some(c) if c.repo_id() == 1),
+        "alpha's fix of #{fid} is passed over: {picked:?}"
+    );
+    assert!(refuse.runs().is_empty());
+}
+
+/// With no clone at all, a scan (here the test-gap scan) clones it and
+/// runs. The rotation offers such a repo its hunt first (the hunt test
+/// above); a scan run all the same, as a resumed chain's would, makes the
+/// clone as well.
+#[tokio::test]
+async fn a_scan_with_no_clone_clones_it_and_runs() {
+    let (_dir, path, cfg) = fixture("rotation-scan-no-clone").await;
+    let store = Store::connect(&path).await.unwrap();
+    let bins = support::FakeBins::acquire("rotation-scan-no-clone");
+    let _route = bins.remove_clone(&store, 1).await;
+    let repo = store.get_repo_by_id(1).await.unwrap().unwrap();
+    let backend = test_gap_output(&cfg, serde_json::json!([one_test_gap()]));
+
+    let summary = hunter::scheduler::run_test_gap(
+        &support::scope(&store),
+        store.test_lane(),
+        &cfg,
+        Attempt::Cold(&repo),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.state, Some(JobState::Done), "{summary:?}");
+    assert_eq!(backend.runs().len(), 1);
+    support::assert_cloned(&store, 1);
+}
+
+// -- the job lane's last line against a loop ---------------------------------
+
+/// The guard counts cycles in a row on one place that leave its work as
+/// it was, whatever their state: a worker that ran (`done`) and recorded
+/// nothing trips it at the fourth like a failure counted nowhere. A cycle
+/// that moved the work on (here the finding's status) or another place
+/// starts the count over; a denial in between neither counts nor resets
+/// it, so attempts alternating with denials are caught too. A tripped
+/// place is passed over for ten minutes, then offered again.
+#[tokio::test]
+async fn the_loop_guard_trips_on_cycles_that_move_nothing_on_and_lets_go() {
+    use hunter::scheduler::{CycleSummary, LoopGuard};
+    use hunter::store::JobPlace;
+    let (_dir, store, _cfg) = two_repos_for_selection("loop-guard", true).await;
+    let (fid, _) = store
+        .upsert_finding(
+            1,
+            &FindingInsert {
+                fingerprint: "fp-loop".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                summary: "a bug".to_owned(),
+                ..Default::default()
+            },
+            "bug",
+            None,
+        )
+        .await
+        .unwrap();
+    let place = JobPlace::Finding(fid);
+    let done = CycleSummary {
+        state: Some(JobState::Done),
+        place: Some(place),
+        ..Default::default()
+    };
+    let denied = CycleSummary {
+        denied: Some("budget".to_owned()),
+        ..done.clone()
+    };
+    let breaks = [
+        CycleSummary {
+            place: Some(JobPlace::Finding(fid + 1)),
+            ..done.clone()
+        },
+        CycleSummary::default(),
+    ];
+    let now = 1_000_000;
+    let mut guard = LoopGuard::default();
+    for other in &breaks {
+        for _ in 0..3 {
+            guard.observe(&store, &done, now).await;
+        }
+        guard.observe(&store, other, now).await;
+        assert!(guard.cooling(now).is_empty(), "{other:?}");
+    }
+    for status in [FindingStatus::Queued, FindingStatus::Rechecking] {
+        for _ in 0..3 {
+            guard.observe(&store, &done, now).await;
+        }
+        // The work moves on: the next cycle's mark is another.
+        store.set_finding_status(fid, status).await.unwrap();
+    }
+    for _ in 0..3 {
+        guard.observe(&store, &done, now).await;
+        guard.observe(&store, &denied, now).await;
+    }
+    assert!(guard.cooling(now).is_empty(), "three: a hold's streak");
+
+    guard.observe(&store, &done, now).await;
+
+    assert_eq!(guard.cooling(now), [place]);
+    assert_eq!(guard.cooling(now + 10 * 60_000 - 1), [place]);
+    assert_eq!(guard.cooling(now + 10 * 60_000), []);
+    let errors: Vec<_> = store
+        .recent_events(100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "error")
+        .map(|e| e.message)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].starts_with(&format!(
+            "#{fid}: 4 cycles in a row left its work as it was (the last: done)"
+        )),
+        "{errors:?}"
+    );
+}
+
+/// A place the job lane keeps working on without moving anything on is
+/// passed over by its picks while the guard holds it, and the lane picks
+/// other work meanwhile.
+#[tokio::test]
+async fn a_pick_that_keeps_moving_nothing_on_is_passed_over_for_other_work() {
+    let (_dir, store, cfg) = two_repos_for_selection("loop-guard-pick", true).await;
+    let mut jobs = support::jobs(&store);
+    let first = pick_next(&jobs.scope(), &cfg, None).await.unwrap().unwrap();
+    let looped = hunter::scheduler::CycleSummary {
+        state: Some(JobState::Done),
+        place: Some(first.place()),
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        jobs.observe(&looped).await;
+    }
+    let again = pick_next(&jobs.scope(), &cfg, None).await.unwrap().unwrap();
+    assert_eq!(again.place(), first.place(), "not yet");
+
+    jobs.observe(&looped).await;
+
+    let next = pick_next(&jobs.scope(), &cfg, None).await.unwrap().unwrap();
+    assert_ne!(next.place(), first.place());
+}
+
+/// A hunt whose failures are counted nowhere (the write is refused), its
+/// worker's or its runner's error, is passed over by the job lane after the
+/// fourth, and the other repo's hunt runs
+/// ([`support::assert_loop_passed_over`]).
+#[tokio::test]
+async fn a_hunt_that_counts_nothing_is_passed_over() {
+    for errs in [false, true] {
+        let (dir, store, cfg) = two_hunts_due("rotation-loop").await;
+        let db = dir.join("rotation-hunt.db");
+        // beta runs in this test: from alpha's origin, cloned by its hunt.
+        sqlx::query("UPDATE repos SET url = (SELECT url FROM repos WHERE id = 1)")
+            .execute(&support::open_pool(&db).await)
+            .await
+            .unwrap();
+        support::refuse_counts(&db, 1).await;
+        let stuck = hunter::store::JobPlace::RepoWork {
+            repo_id: 1,
+            kind: RepoJobKind::Hunt.into(),
+        };
+        let backend = support::failing_worker(errs);
+
+        support::assert_loop_passed_over(&store, &cfg, &backend, stuck, 2).await;
+    }
 }

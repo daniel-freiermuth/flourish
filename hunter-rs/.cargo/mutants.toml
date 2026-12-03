@@ -126,4 +126,15 @@ exclude_re = [
     # the check draws. Feedback after the start (`==`) is caught
     # (`a_kept_engage_that_pushed_is_redecided_only_when_its_pr_moved`).
     "replace > with >= in engage_pr_moved",
+    # `sandbox::test_system_dirs` is a test hook, not production logic: in a
+    # `test-support` build it reads the directories a test shows whole as
+    # `/opt` is, and in a production build it is an empty `const fn` that no
+    # test build compiles. Its mutants change only which fixtures a test
+    # sets up, never what the daemon does.
+    "(in|replace) test_system_dirs( ->.*)?$",
+    # `View::store_walked` is false on a host without `/nix/store`, which CI
+    # is and a test cannot change: no mutant of it that says so too, or
+    # looks for a walk that ends in one, differs there. The walks it asks
+    # about are tested where they can be (`sandbox_test`).
+    "(in|replace) View::store_walked( ->.*)?$",
 ]

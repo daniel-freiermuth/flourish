@@ -72,6 +72,9 @@ async fn fixture(label: &str) -> Fixture {
         .await
         .unwrap();
     std::fs::rename(&repo.work, Store::repo_dir(&repos_root, rid)).unwrap();
+    support::record_origin(&Store::repo_dir(&repos_root, rid), REPO_URL);
+    // The row names a checkout elsewhere, which hunter never looks at.
+    support::point_row_elsewhere(&db, rid, &Store::repo_dir(&repos_root, rid)).await;
     // A second clone to author the PR's commits from.
     let origin_work = dir.join("author");
     git(
@@ -94,7 +97,7 @@ async fn fixture(label: &str) -> Fixture {
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     Fixture {
         cfg,
         store,
@@ -433,6 +436,7 @@ async fn a_round_answers_the_requests_it_read_the_pr_after() {
     let answered = row().await;
     assert_eq!(answered.round_requested_at, None, "{answered:?}");
     assert_eq!(answered.due_at(), None, "{answered:?}");
+    support::assert_repo_elsewhere_untouched(&f.store, f.rid);
 }
 
 /// What a request waits for is written by requests alone: a head the PR
@@ -1579,6 +1583,45 @@ async fn three_failed_rounds_hold_the_review_until_retried() {
     );
 }
 
+/// A PR whose head alone uses Git LFS (its default branch does not): its
+/// round fails before a reviewer starts, counted against the review as
+/// any failure is, and the repo is left alone: its `sync` counts nothing,
+/// so the rest of its work goes on.
+#[tokio::test]
+async fn a_pr_head_using_git_lfs_fails_its_round_and_leaves_the_repo_alone() {
+    let bins = FakeBins::acquire("prr-lfs");
+    let f = fixture("prr-lfs").await;
+    gh(&bins, &f, true);
+    std::fs::write(
+        f.origin_work.join(".gitattributes"),
+        "*.psd filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    let head = push_to_pr(&f, "LFS.md");
+    set_view(&f, "OPEN", &head, "outsider");
+    let id = request(&f, &head, true).await;
+    let backend = ScriptedBackend::new(|_| panic!("no reviewer may start on a head using LFS"));
+
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
+    assert!(
+        summary
+            .failure
+            .as_deref()
+            .is_some_and(|why| why.contains("uses Git LFS (.gitattributes")),
+        "{summary:?}"
+    );
+    let review = f.store.get_pr_review(id).await.unwrap().unwrap();
+    assert_eq!(review.failures, 1, "{review:?}");
+    let sync = f
+        .store
+        .repo_work_streak(f.rid, hunter::domain::RepoWorkKind::Sync)
+        .await
+        .unwrap();
+    assert_eq!((sync.streak, sync.last_failure), (0, None));
+}
+
 /// A failed round leaves its request waiting, but the review is due again
 /// only once its backoff passed: [`PR_REVIEW_RETRY_MS`] after the failure,
 /// twice that after a second in a row; the job lane sleeps toward it. A
@@ -1875,6 +1918,9 @@ async fn a_round_due_by_the_clock_wakes_and_bounds_the_job_lane() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pr_sync_pass_does_not_wait_for_the_reviews() {
     let bins = FakeBins::acquire("prr-apart");
+    // The lane's dependency scan of the repo ends at once, and never runs
+    // the host's Renovate.
+    bins.fail("renovate", 1, "no answer");
     let f = fixture("prr-apart").await;
     request(&f, "aaa", true).await;
     let (reading, release) = (f.dir.join("gh-reading"), f.dir.join("gh-release"));
@@ -1950,6 +1996,9 @@ async fn a_pr_sync_pass_does_not_wait_for_the_reviews() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_woken_pr_review_duty_refreshes_an_open_review_at_once() {
     let bins = FakeBins::acquire("prr-wake");
+    // The lane's dependency scan of the repo ends at once, and never runs
+    // the host's Renovate.
+    bins.fail("renovate", 1, "no answer");
     let f = fixture("prr-wake").await;
     gh(&bins, &f, true);
     let id = request(&f, "aaa", true).await;
@@ -5165,7 +5214,7 @@ async fn gitlab_posts_a_moved_on_round_on_the_version_it_read() {
         glab_posting(&bins, &f, "newer");
         let id = gitlab_review(&f, "newer").await;
         let repo_id = f.store.get_pr_review(id).await.unwrap().unwrap().repo_id;
-        let gl_clone = Store::repo_dir(&f.dir.path().join("gl-repos"), repo_id);
+        let gl_clone = f.store.clone_dir(repo_id);
         git(
             f.dir.path(),
             &[
@@ -9775,4 +9824,202 @@ async fn the_sync_records_a_deleted_thread_gone() {
         f.store.posted_pr_review_issues(id).await.unwrap(),
         [(a, "C1".to_owned())]
     );
+}
+
+/// A PR whose head uses Git LFS on a repo whose default branch uses it
+/// too stops the repo, not the round: no reviewer, the repo's `sync` held,
+/// and no failure counted against the review.
+#[tokio::test]
+async fn a_pr_review_of_a_repo_using_git_lfs_holds_the_repo_and_counts_nothing() {
+    let bins = FakeBins::acquire("prr-lfs-repo");
+    let f = fixture("prr-lfs-repo").await;
+    gh(&bins, &f, true);
+    std::fs::write(
+        f.origin_work.join(".gitattributes"),
+        "*.psd filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    git(&f.origin_work, &["add", "-A"]);
+    git(&f.origin_work, &["commit", "-q", "-m", "use LFS"]);
+    git(
+        &f.origin_work,
+        &["push", "-q", "-f", "origin", "HEAD:refs/heads/main"],
+    );
+    let head = push_to_pr(&f, "LFS.md");
+    set_view(&f, "OPEN", &head, "outsider");
+    let id = request(&f, &head, true).await;
+    let backend = ScriptedBackend::new(|_| panic!("no reviewer may start on a repo using LFS"));
+
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+
+    assert!(
+        summary
+            .skipped
+            .as_deref()
+            .is_some_and(|s| s.starts_with("uses Git LFS: ")),
+        "{summary:?}"
+    );
+    let review = f.store.get_pr_review(id).await.unwrap().unwrap();
+    assert_eq!(review.failures, 0, "{review:?}");
+    assert!(
+        f.store
+            .active_repo_holds()
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.repo_id == f.rid && h.kind == hunter::domain::RepoWorkKind::Sync),
+        "the repo's sync is held"
+    );
+}
+
+/// With no clone at all, a PR review round clones it before fetching the
+/// PR's head, and reviews.
+#[tokio::test]
+async fn a_pr_review_with_no_clone_clones_it_and_reviews() {
+    let bins = FakeBins::acquire("prr-no-clone");
+    let f = fixture("prr-no-clone").await;
+    gh(&bins, &f, true);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    request(&f, &head, true).await;
+    let _route = bins.remove_clone(&f.store, f.rid).await;
+
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
+    support::assert_cloned(&f.store, f.rid);
+    support::assert_repo_elsewhere_untouched(&f.store, f.rid);
+}
+
+/// N cycles make progress past a PR review whose repo's clone cannot be
+/// made ([`support::assert_progress`]).
+#[tokio::test]
+async fn a_pr_review_whose_clone_keeps_failing_does_not_starve_another_repo() {
+    let bins = FakeBins::acquire("prr-stuck");
+    let f = fixture("prr-stuck").await;
+    gh(&bins, &f, true);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    request(&f, &head, true).await;
+    let broken = bins.break_clone(&f.store, f.rid).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(&f.store, &f.cfg, &reporting(), &bins, broken, good).await;
+}
+
+/// N cycles make progress past a PR review whose repo's clone is another
+/// repository's ([`support::assert_progress`]).
+#[tokio::test]
+async fn a_pr_review_whose_clone_is_another_repositorys_does_not_starve_another_repo() {
+    let bins = FakeBins::acquire("prr-foreign");
+    let f = fixture("prr-foreign").await;
+    gh(&bins, &f, true);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    request(&f, &head, true).await;
+    let broken = support::misplace_clone(&f.store, f.rid);
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(&f.store, &f.cfg, &reporting(), &bins, broken, good).await;
+}
+
+/// The place of repo `rid`'s PR reviews on the job lane.
+fn review_place(rid: i64) -> hunter::store::JobPlace {
+    hunter::store::JobPlace::RepoWork {
+        repo_id: rid,
+        kind: hunter::domain::PrJobKind::Review.into(),
+    }
+}
+
+/// A PR review whose failed rounds are recorded nowhere (the write is
+/// refused), its reviewer's failure or its runner's error, is passed over by
+/// the job lane after the fourth, and another repo's work runs
+/// ([`support::assert_loop_passed_over`]).
+#[tokio::test]
+async fn a_pr_review_that_counts_nothing_is_passed_over() {
+    let bins = FakeBins::acquire("prr-loop");
+    for errs in [false, true] {
+        let f = fixture("prr-loop").await;
+        gh(&bins, &f, true);
+        let head = rev(&f.origin_work, "HEAD");
+        set_view(&f, "OPEN", &head, "outsider");
+        request(&f, &head, true).await;
+        let other = support::add_good_repo(&f.store, &f.cfg).await;
+        support::refuse_counts(&f.db, f.rid).await;
+        let backend = support::failing_worker(errs);
+
+        support::assert_loop_passed_over(&f.store, &f.cfg, &backend, review_place(f.rid), other)
+            .await;
+    }
+}
+
+/// An error a PR review's round returns without counting it (its job row is
+/// refused) counts as one failed round of the review, which then waits out
+/// its backoff while another repo's work runs, and holds it at the third. An
+/// error the round counted itself (its reviewer cannot be run) counts once,
+/// not again as the cycle's.
+#[tokio::test]
+async fn a_pr_reviews_error_counts_as_one_failed_round() {
+    let bins = FakeBins::acquire("prr-error");
+    for refused in [false, true] {
+        let f = fixture("prr-error").await;
+        gh(&bins, &f, true);
+        let head = rev(&f.origin_work, "HEAD");
+        set_view(&f, "OPEN", &head, "outsider");
+        let id = request(&f, &head, true).await;
+        let other = support::add_good_repo(&f.store, &f.cfg).await;
+        let pool = f.pool().await;
+        if refused {
+            sqlx::query(
+                "CREATE TRIGGER refuse_job BEFORE INSERT ON jobs WHEN NEW.kind = 'pr_review' \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let backend = ScriptedBackend::failing();
+        let mut jobs = support::jobs(&f.store);
+
+        for failures in 1..=3 {
+            let ran = support::run_cycles(&mut jobs, &f.cfg, &backend).await;
+            let ctx = || format!("refused: {refused}: {}", support::brief(&ran));
+            let on_review = ran.iter().filter(|s| s.place == Some(review_place(f.rid)));
+            assert_eq!(on_review.count(), 1, "{}", ctx());
+            let review = f.store.get_pr_review(id).await.unwrap().unwrap();
+            assert_eq!(review.failures, failures, "{}", ctx());
+            assert_eq!(review.held, failures == 3, "{}", ctx());
+            let why = review.last_failure.unwrap_or_default();
+            assert_eq!(why.starts_with("cycle error: "), refused, "{why}");
+            sqlx::query("UPDATE pr_reviews SET failed_at = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert!(support::jobs_of(&f.store, other).await > 0);
+    }
+}
+
+/// Six rounds of one PR in a row, the author pushing before each, are no
+/// loop: each reviews another head, and the job lane goes on picking them.
+#[tokio::test]
+async fn a_pr_reviewed_at_one_head_after_another_is_no_loop() {
+    let bins = FakeBins::acquire("prr-no-loop");
+    let f = fixture("prr-no-loop").await;
+    gh(&bins, &f, true);
+    let mut jobs = support::jobs(&f.store);
+
+    for n in 1..=6 {
+        let head = push_to_pr(&f, &format!("more-{n}"));
+        set_view(&f, "OPEN", &head, "outsider");
+        request(&f, &head, true).await;
+        let summary = run_cycle(&mut jobs, &f.cfg, &reporting(), None).await;
+        assert_eq!(
+            summary.outcome.as_deref(),
+            Some("reviewed"),
+            "round {n}: {summary:?}"
+        );
+    }
+
+    assert_eq!(support::guard_events(&f.store).await, [""; 0]);
 }

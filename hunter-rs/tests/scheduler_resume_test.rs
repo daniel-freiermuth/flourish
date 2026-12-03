@@ -62,7 +62,8 @@ async fn rw_store(path: &Path) -> Store {
 /// offered when the directory the suspended worker was using is still
 /// there.
 async fn seed_repo(pool: &SqlitePool, dir: &TempDir) -> PathBuf {
-    let clone = dir.path().join("repo-1");
+    // Hunter's own clone directory for repo 1, beside the database.
+    let clone = dir.subdir("repos").join("repo-1");
     std::fs::create_dir_all(&clone).unwrap();
     sqlx::query(
         "INSERT INTO repos (id, name, url, path, forge, default_branch, enabled, added_at) \
@@ -1382,15 +1383,26 @@ impl Backend for RecordingBackend {
     }
 }
 
+/// Move `repo`'s clone to hunter's own clone directory for repo 1, beside
+/// the database (`<dir>/repos/repo-1`), leaving a link at its old path for
+/// the test's own git calls; the clone's path to register.
+fn adopt(dir: &TempDir, repo: &GitRepo) -> PathBuf {
+    let clone = dir.subdir("repos").join("repo-1");
+    std::fs::rename(&repo.work, &clone).unwrap();
+    std::os::unix::fs::symlink(&clone, &repo.work).unwrap();
+    clone
+}
+
 /// A real clone with a bare origin, registered as repo 1.
 async fn cloned_repo(dir: &TempDir, pool: &SqlitePool) -> GitRepo {
     let repo = GitRepo::with_branch(dir, "feature");
+    let clone = adopt(dir, &repo);
     sqlx::query(
         "INSERT INTO repos (id, name, url, path, forge, default_branch, enabled, added_at) \
          VALUES (1, 'alpha', ?1, ?2, 'github', 'main', 1, 1000)",
     )
     .bind(repo.origin.to_string_lossy().to_string())
-    .bind(repo.work.to_string_lossy().to_string())
+    .bind(clone.to_string_lossy().to_string())
     .execute(pool)
     .await
     .unwrap();
@@ -1517,12 +1529,12 @@ async fn a_resumed_hunt_continues_the_session_and_ingests_the_origin_output_path
 /// reads as the hunt watermark on Done, so a resume that pulled first
 /// would mark commits reviewed that no worker ever looked at.
 ///
-/// Proven by removing the remote the sync needs: a cold hunt cannot get
-/// past it, and the resume does not care.
+/// Proven by leading the remote the sync needs nowhere: a cold hunt cannot
+/// get past it, and the resume does not care.
 #[tokio::test]
 async fn a_resumed_hunt_does_not_sync_the_clone() {
     let (dir, path, pool) = fresh_db().await;
-    let (repo, _session) = executable_repo(&dir, &pool, 10).await;
+    executable_repo(&dir, &pool, 10).await;
     let store = rw_store(&path).await;
     let cfg = support::test_config(dir.path());
     let plan = match pick_next(&support::scope(&store), &cfg, None)
@@ -1532,7 +1544,15 @@ async fn a_resumed_hunt_does_not_sync_the_clone() {
         Some(Candidate::Resume { plan, .. }) => *plan,
         other => panic!("expected a resume candidate, got {other:?}"),
     };
-    git(&repo.work, &["remote", "remove", "origin"]);
+    let clone = store.clone_dir(1);
+    git(
+        &clone,
+        &[
+            "config",
+            "url./nonexistent/origin.git.insteadOf",
+            &support::local_origin(&clone),
+        ],
+    );
     let row = store.get_repo_by_id(1).await.unwrap().unwrap();
 
     let cold = RecordingBackend::new(cfg.work_root.join("out").join("cold.json"), String::new());
@@ -1544,7 +1564,7 @@ async fn a_resumed_hunt_does_not_sync_the_clone() {
         &cold,
     )
     .await
-    .expect_err("a cold hunt has to sync, and cannot without a remote");
+    .expect_err("a cold hunt has to sync, and cannot fetch");
 
     let warm = RecordingBackend::new(
         cfg.work_root.join("out").join("job10.findings.json"),
@@ -1839,12 +1859,13 @@ async fn repo_with_finding(
     status: FindingStatus,
 ) -> i64 {
     let repo = GitRepo::with_branch(dir, "feature");
+    let clone = adopt(dir, &repo);
     sqlx::query(
         "INSERT INTO repos (id, name, url, path, forge, default_branch, enabled, added_at) \
          VALUES (1, 'alpha', ?1, ?2, 'github', 'main', 1, 1000)",
     )
     .bind(repo.origin.to_string_lossy().to_string())
-    .bind(repo.work.to_string_lossy().to_string())
+    .bind(clone.to_string_lossy().to_string())
     .execute(pool)
     .await
     .unwrap();
@@ -2250,10 +2271,13 @@ async fn repeated_suspensions_of_a_harvest_are_not_a_stuck_streak() {
     let fid = repo_with_finding(&dir, &pool, &store, FindingStatus::Merged).await;
     // `gh` is handed the repo URL, so it has to be one the forge parses;
     // the clone still fetches from its own origin.
-    sqlx::query("UPDATE repos SET url = 'https://github.com/acme/widget' WHERE id = 1")
+    let url = "https://github.com/acme/widget";
+    sqlx::query("UPDATE repos SET url = ?1 WHERE id = 1")
+        .bind(url)
         .execute(&pool)
         .await
         .unwrap();
+    support::record_origin(&store.clone_dir(1), url);
     sqlx::query(
         "INSERT INTO pr_state (finding_id, pr_number, state, synced_at) \
          VALUES (?1, 7, 'MERGED', 1)",
@@ -3121,4 +3145,241 @@ async fn a_flagless_pr_never_starts_a_fresh_engage() {
         );
     }
     assert_eq!(checkpoint_of(&store, 5, FindingJobKind::Engage).await, None);
+}
+
+/// A suspended chain whose tree is a worktree of another checkout (made
+/// while its repo row named one) does not resume there: the attempt fails
+/// before a worker starts, and no git runs in that checkout.
+#[tokio::test]
+async fn a_resume_whose_tree_belongs_to_another_checkout_fails_without_touching_it() {
+    let (dir, path, pool) = fresh_db().await;
+    let (_repo, _session) = executable_repo(&dir, &pool, 10).await;
+    let store = rw_store(&path).await;
+    let cfg = support::test_config(dir.path());
+    let plan = match pick_next(&support::scope(&store), &cfg, None)
+        .await
+        .unwrap()
+    {
+        Some(Candidate::Resume { plan, .. }) => *plan,
+        other => panic!("expected a resume candidate, got {other:?}"),
+    };
+    let other = dir.subdir("elsewhere");
+    git(&other, &["init", "-q"]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+    let tree = plan.workspace().tree.clone();
+    std::fs::remove_dir_all(&tree).unwrap();
+    git(
+        &other,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let state = || {
+        (
+            git(&other, &["for-each-ref"]),
+            std::fs::read(other.join(".git/config")).unwrap(),
+            std::fs::read(other.join(".git/HEAD")).unwrap(),
+            std::fs::read_dir(other.join(".git/worktrees"))
+                .unwrap()
+                .count(),
+        )
+    };
+    let before = state();
+    let backend = ScriptedBackend::noop();
+
+    let summary = run_hunt(
+        &support::scope(&store),
+        store.test_lane(),
+        &cfg,
+        Attempt::Resume(&Resumed::load(&store, &plan).await.unwrap()),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.state, Some(JobState::Failed), "{summary:?}");
+    assert!(
+        summary
+            .failure
+            .as_deref()
+            .is_some_and(|why| why.contains("is a worktree of")),
+        "{summary:?}"
+    );
+    assert!(
+        backend.runs().is_empty(),
+        "no worker starts in another checkout's tree"
+    );
+    assert_eq!(state(), before, "the other checkout is as it was");
+}
+
+/// A suspended chain whose repo's clone was removed (to let hunter clone
+/// afresh) and is made again by the resume: its tree names a worktree the
+/// new clone does not have, so the resume fails before a worker starts,
+/// at no cost, and the chain is not offered again: the work starts fresh.
+#[tokio::test]
+async fn a_resume_after_the_clone_was_made_again_fails_unstarted() {
+    let (dir, path, pool) = fresh_db().await;
+    let (_repo, _session) = executable_repo(&dir, &pool, 10).await;
+    let store = rw_store(&path).await;
+    let cfg = support::test_config(dir.path());
+    let plan = match pick_next(&support::scope(&store), &cfg, None)
+        .await
+        .unwrap()
+    {
+        Some(Candidate::Resume { plan, .. }) => *plan,
+        other => panic!("expected a resume candidate, got {other:?}"),
+    };
+    let tree = plan.workspace().tree.clone();
+    std::fs::remove_dir_all(&tree).unwrap();
+    git(
+        &store.clone_dir(1),
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let bins = FakeBins::acquire("resume-reclone");
+    let _route = bins.remove_clone(&store, 1).await;
+    let backend = ScriptedBackend::noop();
+
+    let summary = run_hunt(
+        &support::scope(&store),
+        store.test_lane(),
+        &cfg,
+        Attempt::Resume(&Resumed::load(&store, &plan).await.unwrap()),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert!(backend.runs().is_empty(), "no worker in the broken tree");
+    assert_eq!(summary.state, Some(JobState::Failed), "{summary:?}");
+    assert!(
+        summary
+            .failure
+            .as_deref()
+            .is_some_and(|why| why.contains("does not have")),
+        "{summary:?}"
+    );
+    assert_eq!(summary.tokens_new.unwrap_or(0), 0, "{summary:?}");
+    support::assert_cloned(&store, 1);
+    let next = pick_next(&support::scope(&store), &cfg, None)
+        .await
+        .unwrap();
+    assert!(!matches!(next, Some(Candidate::Resume { .. })), "{next:?}");
+}
+
+/// N cycles make progress past a suspended hunt whose repo's clone cannot
+/// be made ([`support::assert_progress`]): the chain cannot continue
+/// without its clone, and the repo's fresh work fails making it, counted
+/// on the repo, so neither is picked again every cycle.
+#[tokio::test]
+async fn a_resume_whose_clone_keeps_failing_does_not_starve_another_repo() {
+    let (dir, path, pool) = fresh_db().await;
+    let repo = GitRepo::with_branch(&dir, "feature");
+    let clone = dir.subdir("repos").join("repo-1");
+    std::fs::rename(&repo.work, &clone).unwrap();
+    sqlx::query(
+        "INSERT INTO repos (id, name, url, path, forge, default_branch, enabled, added_at) \
+         VALUES (1, 'alpha', ?1, ?2, 'github', 'main', 1, 1000)",
+    )
+    .bind(repo.origin.to_string_lossy().to_string())
+    .bind(clone.to_string_lossy().to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let session = seed_session(&dir);
+    seed_suspension(&pool, 10, &session, Z).await;
+    let store = rw_store(&path).await;
+    let cfg = support::test_config(dir.path());
+    let bins = FakeBins::acquire("resume-stuck");
+    let broken = bins.break_clone(&store, 1).await;
+    let good = support::add_good_repo(&store, &cfg).await;
+
+    support::assert_progress(&store, &cfg, &ScriptedBackend::noop(), &bins, broken, good).await;
+}
+
+/// N cycles make progress past a suspended hunt whose repo's clone is
+/// another repository's ([`support::assert_progress`]): the chain does not
+/// continue beside it.
+#[tokio::test]
+async fn a_resume_whose_clone_is_another_repositorys_does_not_starve_another_repo() {
+    let (dir, path, pool) = fresh_db().await;
+    let repo = GitRepo::with_branch(&dir, "feature");
+    let clone = dir.subdir("repos").join("repo-1");
+    std::fs::rename(&repo.work, &clone).unwrap();
+    sqlx::query(
+        "INSERT INTO repos (id, name, url, path, forge, default_branch, enabled, added_at) \
+         VALUES (1, 'alpha', ?1, ?2, 'github', 'main', 1, 1000)",
+    )
+    .bind(repo.origin.to_string_lossy().to_string())
+    .bind(clone.to_string_lossy().to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let session = seed_session(&dir);
+    seed_suspension(&pool, 10, &session, Z).await;
+    let store = rw_store(&path).await;
+    let cfg = support::test_config(dir.path());
+    let bins = FakeBins::acquire("resume-foreign");
+    let broken = support::misplace_clone(&store, 1);
+    let good = support::add_good_repo(&store, &cfg).await;
+
+    support::assert_progress(&store, &cfg, &ScriptedBackend::noop(), &bins, broken, good).await;
+}
+
+/// A suspended chain whose repo's clone was made again, after which
+/// another chain's tree took the worktree record the old tree names (git
+/// names a record after the tree's last path component, `tree`): the
+/// record is there but is not this tree's, so the resume fails before a
+/// worker starts, as when the record is missing.
+#[tokio::test]
+async fn a_resume_whose_worktree_record_another_tree_took_fails_unstarted() {
+    let (dir, path, pool) = fresh_db().await;
+    let (_repo, _session) = executable_repo(&dir, &pool, 10).await;
+    let store = rw_store(&path).await;
+    let cfg = support::test_config(dir.path());
+    let plan = match pick_next(&support::scope(&store), &cfg, None)
+        .await
+        .unwrap()
+    {
+        Some(Candidate::Resume { plan, .. }) => *plan,
+        other => panic!("expected a resume candidate, got {other:?}"),
+    };
+    let tree = plan.workspace().tree.clone();
+    std::fs::remove_dir_all(&tree).unwrap();
+    let clone = store.clone_dir(1);
+    git(
+        &clone,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    let bins = FakeBins::acquire("resume-record-taken");
+    let _route = bins.remove_clone(&store, 1).await;
+    let url = store.get_repo_by_id(1).await.unwrap().unwrap().url;
+    git(dir.path(), &["clone", "-q", &url, clone.to_str().unwrap()]);
+    let other = dir.subdir("jobs-elsewhere/99").join("tree");
+    git(
+        &clone,
+        &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+    );
+    assert!(
+        clone.join(".git/worktrees/tree").is_dir(),
+        "fixture: the other tree holds the record named `tree`"
+    );
+    let backend = ScriptedBackend::noop();
+
+    let summary = run_hunt(
+        &support::scope(&store),
+        store.test_lane(),
+        &cfg,
+        Attempt::Resume(&Resumed::load(&store, &plan).await.unwrap()),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert!(backend.runs().is_empty(), "no worker in the broken tree");
+    assert_eq!(summary.state, Some(JobState::Failed), "{summary:?}");
+    assert!(
+        summary
+            .failure
+            .as_deref()
+            .is_some_and(|why| why.contains("which is another tree's")),
+        "{summary:?}"
+    );
 }

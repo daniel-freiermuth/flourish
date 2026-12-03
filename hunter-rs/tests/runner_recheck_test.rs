@@ -83,16 +83,20 @@ impl Fixture {
 async fn fixture(label: &str, status: FindingStatus) -> Fixture {
     let dir = TempDir::new(label);
     let repo = GitRepo::with_branch(&dir, "feature");
+    let clone = dir.subdir("repos").join("repo-1");
+    std::fs::rename(&repo.work, &clone).unwrap();
     let (db, pool) = support::fresh_pool(&dir, "recheck").await;
     sqlx::query(
         "INSERT INTO repos (id, name, url, path, forge, default_branch, enabled, added_at) \
          VALUES (1, 'alpha', ?1, ?2, 'github', 'main', 1, 1000)",
     )
     .bind(repo.origin.to_string_lossy().to_string())
-    .bind(repo.work.to_string_lossy().to_string())
+    .bind(clone.to_string_lossy().to_string())
     .execute(&pool)
     .await
     .unwrap();
+    // The row names a checkout elsewhere, which hunter never looks at.
+    support::point_row_elsewhere(&db, 1, &clone).await;
     let store = Store::connect(&db).await.unwrap();
     let (fid, _) = store
         .upsert_finding(
@@ -120,7 +124,7 @@ async fn fixture(label: &str, status: FindingStatus) -> Fixture {
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     Fixture {
         cfg,
         store,
@@ -440,6 +444,7 @@ async fn a_confirmation_rewrites_the_analysis_and_clears_the_streak() {
     assert_eq!(after.severity, hunter::domain::Severity::Medium);
     assert_eq!(f.streak().await.streak, 0);
     assert_eq!(f.streak().await.last_failure, None);
+    support::assert_repo_elsewhere_untouched(&f.store, 1);
 }
 
 /// A confirmation that names no updates keeps the analysis the finding had.
@@ -866,4 +871,108 @@ async fn a_continued_recheck_hold_resumes_with_its_reason() {
     let prompt = &resumed.runs()[0].prompt;
     assert!(prompt.contains("Re-evaluate the prerequisite"), "{prompt}");
     assert!(prompt.contains("needs the staging database"), "{prompt}");
+}
+
+/// A recheck of a repo whose default branch uses Git LFS stops the repo,
+/// not the recheck: no worker, the repo's `sync` held, and nothing counted
+/// against the recheck.
+#[tokio::test]
+async fn a_recheck_of_a_repo_using_git_lfs_counts_nothing_against_it() {
+    let f = fixture("recheck-lfs", FindingStatus::Rechecking).await;
+    support::push_lfs_to_origin(&support::clone_of_finding(&f.store, f.fid).await, "main");
+    let backend = ScriptedBackend::new(|_| panic!("no worker may start on a repo using Git LFS"));
+
+    let summary = f.recheck(&backend).await;
+
+    assert!(
+        summary
+            .skipped
+            .as_deref()
+            .is_some_and(|s| s.starts_with("uses Git LFS: ")),
+        "{summary:?}"
+    );
+    assert_eq!(f.streak().await.streak, 0, "not counted");
+}
+
+/// With no clone at all, a recheck clones it and runs.
+#[tokio::test]
+async fn a_recheck_with_no_clone_clones_it_and_runs() {
+    let f = fixture("recheck-no-clone", FindingStatus::Rechecking).await;
+    let bins = support::FakeBins::acquire("recheck-no-clone");
+    let _route = bins.remove_clone(&f.store, 1).await;
+    let backend = replying(
+        f.out(),
+        &serde_json::json!({ "verdict": "confirmed", "reason": "still reachable" }),
+    );
+
+    let summary = f.recheck(&backend).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("confirmed"), "{summary:?}");
+    support::assert_cloned(&f.store, 1);
+    support::assert_repo_elsewhere_untouched(&f.store, 1);
+}
+
+/// N cycles make progress past a recheck whose repo's clone cannot be
+/// made ([`support::assert_progress`]).
+#[tokio::test]
+async fn a_recheck_whose_clone_keeps_failing_does_not_starve_another_repo() {
+    let f = fixture("recheck-stuck", FindingStatus::Rechecking).await;
+    let bins = support::FakeBins::acquire("recheck-stuck");
+    let broken = bins.break_clone(&f.store, 1).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
+/// N cycles make progress past a recheck whose repo's clone is another
+/// repository's ([`support::assert_progress`]).
+#[tokio::test]
+async fn a_recheck_whose_clone_is_another_repositorys_does_not_starve_another_repo() {
+    let f = fixture("recheck-foreign", FindingStatus::Rechecking).await;
+    let bins = support::FakeBins::acquire("recheck-foreign");
+    let broken = support::misplace_clone(&f.store, 1);
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
+/// A recheck whose failures are counted nowhere (the write is refused), its
+/// worker's or its runner's error, is passed over by the job lane after the
+/// fourth, and another repo's work runs
+/// ([`support::assert_loop_passed_over`]).
+#[tokio::test]
+async fn a_recheck_that_counts_nothing_is_passed_over() {
+    let bins = support::FakeBins::acquire("recheck-loop");
+    for errs in [false, true] {
+        let f = fixture("recheck-loop", FindingStatus::Rechecking).await;
+        // Only its recheck: none of the repo's scans.
+        sqlx::query("UPDATE repos SET enabled = 0")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+        let other = support::add_good_repo(&f.store, &f.cfg).await;
+        support::refuse_counts(&f.cfg.work_root.join("recheck.db"), rid).await;
+        let stuck = hunter::store::JobPlace::Finding(f.fid);
+        let backend = support::failing_worker(errs);
+
+        support::assert_loop_passed_over(&f.store, &f.cfg, &backend, stuck, other).await;
+    }
+    drop(bins);
 }
