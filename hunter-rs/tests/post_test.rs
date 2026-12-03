@@ -2433,6 +2433,7 @@ async fn held_fix_state() -> (TestState, i64, String) {
         .complete(&JobOutcome {
             state: FinishedState::Done,
             tokens_new: 900,
+            tokens_worked: 900,
             calls: 4,
             exit_code: Some(0),
             killed_reason: None,

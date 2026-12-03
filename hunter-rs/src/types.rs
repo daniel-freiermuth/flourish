@@ -878,7 +878,16 @@ pub struct RunResult {
     /// a fix job's "shutdown" for a stop between two of its runs ("cap"
     /// for a grant spent there); what each maps to is `scheduler::job_state`.
     pub killed_reason: Option<String>,
+    /// Everything the run spent: the conversation's turns and omp's side
+    /// calls (the effort judgment of `auto` thinking, titles, ...). What
+    /// budgets, caps and the job's recorded spend count.
     pub tokens_new: i64,
+    /// Of `tokens_new`, what the conversation's own turns spent (assistant
+    /// messages, subagents' included): whether the run did any work. A
+    /// side call before the first turn is spent but is no work, so a run
+    /// refused before it answered has `tokens_new > 0` and
+    /// `tokens_worked == 0` (`scheduler::job_state`).
+    pub tokens_worked: i64,
     pub calls: i64,
     pub session_file: Option<String>,
     pub duration_s: f64,

@@ -1108,10 +1108,14 @@ fn a_resumed_run_meters_only_what_this_attempt_added() {
          billed to its own job row"
     );
     assert_eq!(second.calls, 2, "two new calls, not the transcript's three");
+    assert_eq!(
+        second.tokens_worked, 2860,
+        "the work is this attempt's turns too, not the predecessor's"
+    );
     // The inherited history is still on disk — the subtraction is an
     // attribution rule, not a truncation of the transcript.
-    let (total_tokens, total_calls) = harness::ledger_usage(&ledger).unwrap();
-    assert_eq!((total_tokens, total_calls), (4110, 3));
+    let total = harness::ledger_usage(&ledger).unwrap();
+    assert_eq!((total.tokens, total.calls), (4110, 3));
 }
 
 /// A resume source that is gone is refused, not quietly restarted.

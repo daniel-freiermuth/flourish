@@ -353,6 +353,7 @@ async fn create_job_refuses_a_second_running_job_on_one_place() {
     fix.complete(&JobOutcome {
         state: FinishedState::Failed,
         tokens_new: 0,
+        tokens_worked: 0,
         calls: 0,
         exit_code: Some(1),
         killed_reason: None,
@@ -432,6 +433,7 @@ fn ended(state: FinishedState) -> JobOutcome<'static> {
     JobOutcome {
         state,
         tokens_new: 10,
+        tokens_worked: 10,
         calls: 1,
         exit_code: None,
         killed_reason: None,
@@ -486,7 +488,7 @@ async fn a_resume_runs_on_its_checkpoints_place_while_it_is_the_checkpoint() {
         job_place(&pool, resumed.id()).await,
         ("fix".to_owned(), 1, Some(2), Some(paused))
     );
-    resumed.fail_unstarted("no backend").await.unwrap();
+    resumed.fail_unstarted("no backend", None).await.unwrap();
 
     // Fresh work supersedes the checkpoint: no resume continues it now.
     ended_job(&scope, FindingJobKind::Fix, 2, FinishedState::Failed).await;
@@ -593,7 +595,7 @@ async fn an_engage_hands_over_to_its_findings_harvest_once() {
         job_place(&pool, harvest.id()).await,
         ("harvest".to_owned(), 1, Some(3), Some(engage))
     );
-    harvest.fail_unstarted("no backend").await.unwrap();
+    harvest.fail_unstarted("no backend", None).await.unwrap();
 
     for start in [
         JobStart::Handoff { engage },
@@ -2668,7 +2670,7 @@ async fn a_resume_that_never_ran_keeps_the_repo_checkpoint() {
 
     resumed
         .job
-        .fail_unstarted("runner error: no backend")
+        .fail_unstarted("runner error: no backend", None)
         .await
         .unwrap();
 

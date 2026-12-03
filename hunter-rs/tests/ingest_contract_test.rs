@@ -325,6 +325,7 @@ async fn a_rediscovery_does_not_steal_attribution() {
         .complete(&JobOutcome {
             state: FinishedState::Done,
             tokens_new: 1,
+            tokens_worked: 1,
             calls: 1,
             exit_code: Some(0),
             killed_reason: None,

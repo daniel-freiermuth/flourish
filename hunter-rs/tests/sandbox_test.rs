@@ -19,6 +19,898 @@ use hunter::types::RunResult;
 use hunter::workspace::Workspace;
 use support::{FakeBins, TempDir};
 
+/// omp 19.4.2's model roles (its `MODEL_ROLE_IDS`), as hunter pins them:
+/// chat roles on the job's model, the lightweight ones on `models.smol`,
+/// the model-kind ones `null`.
+const OMP_MAIN_ROLES: &[&str] = &["default", "slow", "vision", "plan", "task", "advisor"];
+const OMP_SMOL_ROLES: &[&str] = &["smol", "commit", "tiny", "memory", "widget", "judge"];
+const OMP_KIND_ROLES: &[&str] = &["image", "web", "speech", "dictation"];
+
+/// omp 19.4.2's bundled agents (its `EMBEDDED_AGENT_DEFS`), as hunter
+/// pins them in `task.agentModelOverrides`: those on a chat role or the
+/// session's model on the job's model, those on `@smol` on `models.smol`;
+/// each with its bundled thinking level (`auto` where it names none).
+const OMP_MAIN_AGENTS: &[&str] = &["task", "reviewer", "security-reviewer"];
+const OMP_SMOL_AGENTS: &[&str] = &["scout", "sonic"];
+const OMP_MEDIUM_AGENTS: &[&str] = &["scout", "sonic"];
+
+/// The installed omp, or `None` where no omp is installed (CI): the first
+/// `omp` on `PATH` that is not a script.
+fn installed_omp_path() -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("omp"))
+            .find(|file| {
+                use std::io::Read as _;
+                let mut head = [0u8; 2];
+                std::fs::File::open(file)
+                    .and_then(|mut f| f.read_exact(&mut head))
+                    .is_ok_and(|()| &head != b"#!")
+            })
+    })
+}
+
+/// The installed omp's bytes ([`installed_omp_path`]). A standalone omp
+/// carries its bundled source.
+fn installed_omp() -> Option<Vec<u8>> {
+    std::fs::read(installed_omp_path()?).ok()
+}
+
+/// Every setting the installed omp knows, with its default where it has
+/// one (`omp config list --json`: `{ id: { value, type, ... } }`), read
+/// with nobody's config: an empty agent directory, XDG config home and
+/// working directory, and no variable but `HOME` and `PATH`.
+fn installed_omp_defaults() -> Option<serde_json::Map<String, serde_json::Value>> {
+    let omp = installed_omp_path()?;
+    let dir = TempDir::new("omp-defaults");
+    for sub in ["agent", "xdg", "cwd"] {
+        std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    let out = std::process::Command::new(omp)
+        .args(["config", "list", "--json"])
+        .env_clear()
+        .envs(
+            ["HOME", "PATH"]
+                .iter()
+                .filter_map(|k| Some((k, std::env::var_os(k)?))),
+        )
+        .env("PI_CODING_AGENT_DIR", dir.path().join("agent"))
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+        .current_dir(dir.path().join("cwd"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "omp config list: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// The text of the installed omp's source from `needle` to the first
+/// `end` after it.
+fn omp_source_span(omp: &[u8], needle: &str, end: &str) -> Option<String> {
+    let at = omp
+        .windows(needle.len())
+        .position(|w| w == needle.as_bytes())?;
+    let len = omp[at..]
+        .windows(end.len())
+        .position(|w| w == end.as_bytes())?;
+    Some(String::from_utf8_lossy(&omp[at..at + len]).into_owned())
+}
+
+/// The model roles the installed omp knows: its `var MODEL_ROLE_IDS… =
+/// [...]`.
+fn installed_omp_roles() -> Option<Vec<String>> {
+    let span = omp_source_span(&installed_omp()?, "var MODEL_ROLE_IDS", "]")?;
+    let (_, list) = span.split_once('[')?;
+    Some(
+        list.split(',')
+            .map(|s| s.trim().trim_matches('"').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    )
+}
+
+/// The agents the installed omp bundles: the `fileName: "<name>.md"` of
+/// its `var EMBEDDED_AGENT_DEFS = [...]`.
+fn installed_omp_agents() -> Option<Vec<String>> {
+    let span = omp_source_span(&installed_omp()?, "var EMBEDDED_AGENT_DEFS", "\n];")?;
+    Some(
+        span.split("fileName: \"")
+            .skip(1)
+            .filter_map(|s| s.split_once(".md\"").map(|(name, _)| name.to_owned()))
+            .collect(),
+    )
+}
+
+/// Every model role the installed omp knows is pinned by the worker's
+/// config: a role omp adds and hunter does not pin is one a repo's
+/// `.omp/config.yml` could send to another model (as `widget` could).
+/// Without an installed omp, the roles of 19.4.2.
+#[test]
+fn the_worker_config_pins_every_model_role_omp_knows() {
+    let roles = installed_omp_roles().unwrap_or_else(|| {
+        [OMP_MAIN_ROLES, OMP_SMOL_ROLES, OMP_KIND_ROLES]
+            .concat()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    });
+    assert!(roles.len() >= 16, "{roles:?}");
+    let config = harness::worker_config(Some("m"), None);
+    let roles_section = config.split("\nmodelRoles:\n").nth(1).unwrap();
+    for role in &roles {
+        assert!(
+            roles_section.contains(&format!("\n  {role}: "))
+                || roles_section.starts_with(&format!("  {role}: ")),
+            "omp's role {role:?} is not pinned:\n{config}"
+        );
+    }
+}
+
+/// Every agent the installed omp bundles is pinned in the worker's
+/// config to run as hunter's: its model and thinking level
+/// (`task.agentModelOverrides`, `<model>:<level>`), no advisor and no
+/// prewalk (`task.agentAdvisor`, `task.agentPrewalk` `off`). A repo's
+/// `.omp/agents/<name>.md` replaces the bundled agent of that name,
+/// frontmatter and all (as a repo's `task.md` would for every `task`
+/// call), nothing in omp turns those files off, and these settings are
+/// what omp tries before the frontmatter. Without an installed omp, the
+/// agents of 19.4.2.
+#[test]
+fn the_worker_config_pins_every_bundled_agent() {
+    let agents = installed_omp_agents().unwrap_or_else(|| {
+        [OMP_MAIN_AGENTS, OMP_SMOL_AGENTS]
+            .concat()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    });
+    assert!(agents.iter().any(|a| a == "task"), "{agents:?}");
+    let config = harness::worker_config(Some("anthropic/m"), Some("anthropic/s"));
+    let leaves = config_leaves(&config);
+    for agent in &agents {
+        let model = if OMP_SMOL_AGENTS.contains(&agent.as_str()) {
+            "anthropic/s"
+        } else {
+            "anthropic/m"
+        };
+        let level = if OMP_MEDIUM_AGENTS.contains(&agent.as_str()) {
+            "medium"
+        } else {
+            "auto"
+        };
+        for (setting, expected) in [
+            ("agentModelOverrides", format!("{model}:{level}")),
+            ("agentAdvisor", "off".to_owned()),
+            ("agentPrewalk", "off".to_owned()),
+        ] {
+            let setting = format!("task.{setting}.{agent}");
+            assert!(
+                leaves.iter().any(|(s, v)| *s == setting && *v == expected),
+                "omp's agent {agent:?}: {setting} is not pinned to {expected}:\n{config}"
+            );
+        }
+    }
+}
+
+/// The service tiers of omp 19.4.2 (`tier.<family>`, `none` standard
+/// processing, the others priced apart).
+const OMP_TIERS: &[&str] = &[
+    "anthropic",
+    "openai",
+    "google",
+    "devin",
+    "advisor",
+    "subagent",
+];
+
+/// Every service tier the installed omp registers (`id: "tier.<x>"`) is
+/// pinned to standard processing (`none`): a tier omp adds and hunter
+/// does not pin is one a repo's config could set to `priority`. Without
+/// an installed omp, the tiers of 19.4.2.
+#[test]
+fn the_worker_config_pins_every_service_tier_to_standard() {
+    let tiers = installed_omp().map_or_else(
+        || OMP_TIERS.iter().map(|t| (*t).to_owned()).collect(),
+        |omp| {
+            let omp = String::from_utf8_lossy(&omp).into_owned();
+            let mut tiers: Vec<String> = omp
+                .split("id: \"tier.")
+                .skip(1)
+                .filter_map(|s| s.split_once('"').map(|(t, _)| t.to_owned()))
+                .collect();
+            tiers.dedup();
+            tiers
+        },
+    );
+    assert!(tiers.iter().any(|t| t == "anthropic"), "{tiers:?}");
+    let leaves = config_leaves(harness::WORKER_CONFIG);
+    for tier in &tiers {
+        let setting = format!("tier.{tier}");
+        assert!(
+            leaves.iter().any(|(s, v)| *s == setting && v == "none"),
+            "omp's {setting} is not pinned to none:\n{}",
+            harness::WORKER_CONFIG
+        );
+    }
+}
+
+/// Every setting omp 19.8.4 binds to an environment variable, which then
+/// beats every config layer: its settings registry's `env` (read from the
+/// omp binary's `register({ id, env })` calls; the variables that are only
+/// fallbacks, `SEARXNG_*` and `MNEMOPI_*`, left out), and the role
+/// variables it applies as runtime overrides (`PI_SMOL_MODEL`, ...,
+/// `omp://settings.md`).
+const OMP_ENV_BOUND: &[(&str, &str)] = &[
+    ("auth.broker.token", "OMP_AUTH_BROKER_TOKEN"),
+    ("auth.broker.url", "OMP_AUTH_BROKER_URL"),
+    ("auth.encrypt", "OMP_AUTH_ENCRYPT"),
+    ("dev.autoqa", "PI_AUTO_QA"),
+    ("dev.perfSampling", "PI_PERF_SAMPLING"),
+    ("edit.fuzzyMatch", "PI_EDIT_FUZZY"),
+    ("edit.mode", "PI_EDIT_VARIANT"),
+    ("eval.js", "PI_JS"),
+    ("eval.py", "PI_PY"),
+    ("hindsight.apiToken", "HINDSIGHT_API_TOKEN"),
+    ("hindsight.apiUrl", "HINDSIGHT_API_URL"),
+    ("hindsight.autoRecall", "HINDSIGHT_AUTO_RECALL"),
+    ("hindsight.autoRetain", "HINDSIGHT_AUTO_RETAIN"),
+    ("hindsight.bankId", "HINDSIGHT_BANK_ID"),
+    ("model.loopGuard.enabled", "PI_NO_THINKING_LOOP_GUARD"),
+    ("modelRoles.plan", "PI_PLAN_MODEL"),
+    ("modelRoles.slow", "PI_SLOW_MODEL"),
+    ("modelRoles.smol", "PI_SMOL_MODEL"),
+    (
+        "providers.muse-code.storeResponses",
+        "PI_MUSE_STORE_RESPONSES",
+    ),
+    ("spotlight.experiment.enabled", "PI_SPOTLIGHT_EXPERIMENT"),
+    ("ssh.multiplexing", "PI_SSH_MULTIPLEXING"),
+    ("tools.intentTracing", "PI_INTENT_TRACING"),
+];
+
+/// The settings a `config.yml`-style text sets, as dotted paths to their
+/// values (quotes taken off): enough YAML for the worker's config, whose
+/// nesting is two-space indents and whose values are scalars.
+fn config_leaves(config: &str) -> Vec<(String, String)> {
+    noted_config_leaves(config)
+        .into_iter()
+        .map(|(setting, value, _)| (setting, value))
+        .collect()
+}
+
+/// [`config_leaves`], each with the comment ending its line, if any.
+fn noted_config_leaves(config: &str) -> Vec<(String, String, Option<String>)> {
+    let mut path: Vec<(usize, String)> = Vec::new();
+    let mut leaves = Vec::new();
+    for line in config.lines() {
+        let body = line.trim_start();
+        if body.is_empty() || body.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - body.len();
+        path.retain(|(depth, _)| *depth < indent);
+        let (body, note) = body.split_once(" #").map_or((body, None), |(body, note)| {
+            (body, Some(note.trim().to_owned()))
+        });
+        let (key, value) = body.split_once(':').expect("key: value");
+        let value = value.trim();
+        if value.is_empty() {
+            path.push((indent, key.to_owned()));
+        } else {
+            let mut full: Vec<&str> = path.iter().map(|(_, k)| k.as_str()).collect();
+            full.push(key);
+            leaves.push((full.join("."), value.trim_matches('"').to_owned(), note));
+        }
+    }
+    leaves
+}
+
+/// What a worker-config line says of a pin that is deliberately not the
+/// installed omp's default (`# not omp's default: <why>`).
+const NOT_OMPS_DEFAULT: &str = "not omp's default:";
+
+/// Every value the worker's config pins is the installed omp's default,
+/// so a repo's config cannot change it, unless its line says it is not
+/// and why ([`NOT_OMPS_DEFAULT`]): a pin of an older omp's default left
+/// behind by a release (19.4.2's `edit.mode: hashline` on 19.8.4, whose
+/// default is `sloppy`) gives every worker something omp no longer
+/// ships. Named here: such outdated pins, a marked one that is the
+/// default after all, and a pin of a setting omp no longer has. `null`
+/// is omp's default (it hides every lower layer). Without an installed
+/// omp, nothing to compare with.
+#[test]
+fn every_pin_of_the_worker_config_is_omps_default_or_says_why_not() {
+    let Some(defaults) = installed_omp_defaults() else {
+        eprintln!("no omp installed: no defaults to compare with");
+        return;
+    };
+    assert!(defaults.contains_key("edit.mode"), "{defaults:?}");
+    let mut wrong = Vec::new();
+    for (setting, value, note) in noted_config_leaves(harness::WORKER_CONFIG) {
+        if value == "null" {
+            continue;
+        }
+        let Some(known) = defaults.get(&setting) else {
+            wrong.push(format!("{setting}: not a setting of the installed omp"));
+            continue;
+        };
+        let default = known.get("value").unwrap_or(&serde_json::Value::Null);
+        let pinned = serde_json::from_str(&value).unwrap_or(serde_json::Value::String(value));
+        let marked = note.is_some_and(|note| note.starts_with(NOT_OMPS_DEFAULT));
+        match (pinned == *default, marked) {
+            (false, false) => wrong.push(format!(
+                "{setting}: pinned {pinned}, the installed omp's default is {default}"
+            )),
+            (true, true) => wrong.push(format!(
+                "{setting}: marked as not omp's default, but {pinned} is"
+            )),
+            _ => {}
+        }
+    }
+    assert!(wrong.is_empty(), "outdated pins:\n{}", wrong.join("\n"));
+}
+
+/// Whether omp reads variable value `var` as config value `value`:
+/// booleans by its `parseFlag` (empty is unset; `1`, `y`, `true`, `yes`,
+/// `on` true; anything else false), the rest as text.
+fn env_reads_as(var: &str, value: &str) -> bool {
+    let truthy = ["1", "y", "true", "yes", "on", "Y", "TRUE", "YES", "ON"].contains(&var);
+    match value {
+        "true" => truthy,
+        "false" => !var.is_empty() && !truthy,
+        _ => var == value,
+    }
+}
+
+/// Values of variables that omp 19.4.2's parser for that variable
+/// rejects, so it counts as unset and the config's value stands:
+/// `edit.mode`'s takes an edit mode, `model.loopGuard.enabled`'s reads
+/// only `1`.
+const OMP_ENV_REJECTED: &[(&str, &str)] = &[
+    ("PI_EDIT_VARIANT", "config"),
+    ("PI_NO_THINKING_LOOP_GUARD", "0"),
+];
+
+/// Every variable omp 19.8.4 reads from its environment directly, not
+/// bound to a setting ([`OMP_ENV_BOUND`]) and not set in a worker's
+/// environment, gone through against the worker config's rule (another
+/// model, more cost, a stopped or stalled worker, where omp reads its
+/// settings): each group with why it stays a `.env`'s to set, which is
+/// the repo's own (the tree's) or its session's (the agent directory's;
+/// the home layer's are each session's own, `harness::OMP_USER_LEVEL`).
+const OMP_ENV_REVIEWED: &[(&str, &[&str])] = &[
+    (
+        "providers the worker never calls itself: its model calls are \
+         pi-native to the local auth gateway, whose omp builds the provider \
+         request, and no proxy carries a call to a local host",
+        &[
+            "AWS_ACCESS_KEY_ID",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_CONFIG_FILE",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_DEFAULT_REGION",
+            "AWS_EC2_METADATA_DISABLED",
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+            "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+            "AWS_PROFILE",
+            "AWS_REGION",
+            "AWS_ROLE_ARN",
+            "AWS_ROLE_SESSION_NAME",
+            "AWS_SDK_LOAD_CONFIG",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_OPENAI_API_VERSION",
+            "AZURE_OPENAI_BASE_URL",
+            "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+            "AZURE_OPENAI_RESOURCE_NAME",
+            "CLAUDE_CODE_CLIENT_CERT",
+            "CLAUDE_CODE_CLIENT_KEY",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "COPILOT_INTEGRATION_ID",
+            "GITLAB_DUO_NAMESPACE_ID",
+            "GITLAB_DUO_PROJECT_ID",
+            "GITLAB_DUO_PROJECT_PATH",
+            "GITLAB_DUO_WORKFLOW_DEFINITION",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_ACCESS_TOKEN",
+            "GOOGLE_CLOUD_API_KEY",
+            "GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_VERTEX_LOCATION",
+            "KIRO_API_REGION",
+            "MOONSHOT_BASE_URL",
+            "OLLAMA_BASE_URL",
+            "OLLAMA_CONTEXT_LENGTH",
+            "OLLAMA_HOST",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_BASE_URL",
+            "VERTEX_LOCATION",
+            "XAI_BASE_URL",
+            "PI_AI_CLAUDE_CODE_VERSION",
+            "PI_AI_CODEX_CLIENT_VERSION",
+            "PI_ANTHROPIC_API_VERSION",
+            "PI_ANTHROPIC_MESSAGE_THREADS",
+            "PI_AUTH_NO_BORROW",
+            "PI_CODEX_CONCURRENT_SUMMARIES",
+            "PI_CODEX_DEBUG",
+            "PI_CODEX_RESPONSES_LITE",
+            "PI_CODEX_WEBSOCKET",
+            "PI_CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS",
+            "PI_CODEX_WEBSOCKET_IDLE_TIMEOUT_MS",
+            "PI_CODEX_WEBSOCKET_MAX_IDLE_REUSE_MS",
+            "PI_CODEX_WEBSOCKET_MESSAGE_QUEUE_CAPACITY",
+            "PI_CODEX_WEBSOCKET_PING_INTERVAL_MS",
+            "PI_CODEX_WEBSOCKET_PONG_TIMEOUT_MS",
+            "PI_CODEX_WEBSOCKET_RETRY_BUDGET",
+            "PI_CODEX_WEBSOCKET_RETRY_DELAY_MS",
+            "PI_OPENAI_STATEFUL",
+            "PI_OPENROUTER_RESPONSES",
+            "PI_PROXY",
+            "PI_PROXY_ANTHROPIC",
+            "PI_REQUEST_COMPRESSION",
+            "PI_NO_INTERLEAVED_THINKING",
+        ],
+    ),
+    (
+        "the repo's tools, which shape the work: their logins, endpoints, \
+         limits and behaviour (search, forges, browser, shell, eval, edits, \
+         MCP, intent notes, the agent a subagent may not spawn), as the \
+         repo's settings for them stay its own",
+        &[
+            "ANTHROPIC_SEARCH_API_KEY",
+            "EXA_API_KEY",
+            "KIMI_SEARCH_API_KEY",
+            "KIMI_SEARCH_BASE_URL",
+            "MOONSHOT_SEARCH_API_KEY",
+            "MOONSHOT_SEARCH_BASE_URL",
+            "PERPLEXITY_COOKIES",
+            "PI_PERPLEXITY_API_MODEL",
+            "PI_PERPLEXITY_MODEL",
+            "PI_PERPLEXITY_RESPONSES",
+            "GH_CONFIG_DIR",
+            "GH_HOST",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GLAB_CONFIG_DIR",
+            "PI_AGY_PATH",
+            "PI_BROWSER_CMUX",
+            "PI_BROWSER_RELAY",
+            "PI_BROWSER_TERN",
+            "PI_BROWSER_WEBKIT",
+            "PI_BROWSER_WEBKIT_PATH",
+            "PI_BASH_NO_CI",
+            "PI_BASH_NO_LOGIN",
+            "CLAUDE_BASH_NO_CI",
+            "CLAUDE_BASH_NO_LOGIN",
+            "PI_SHELL_PREFIX",
+            "CLAUDE_CODE_SHELL_PREFIX",
+            "PI_NO_PTY",
+            "PI_DISABLE_LSPMUX",
+            "PI_DISABLE_UUTILS_BUILTINS",
+            "PI_EVAL_LOCAL_ROOTS",
+            "PI_PYTHON_INTERRUPT_EVENT",
+            "PI_PYTHON_SKIP_CHECK",
+            "PI_MAX_AST_FILES",
+            "PI_TASK_MAX_OUTPUT_BYTES",
+            "PI_TASK_MAX_OUTPUT_LINES",
+            "PI_STRICT_EDIT_MODE",
+            "PI_EDIT_FUZZY_THRESHOLD",
+            "PI_NO_STRICT",
+            "PI_BLOCKED_AGENT",
+            "OMP_MCP_REQUIRE_READY",
+            "OMP_MCP_STARTUP_TIMEOUT_MS",
+            "OMP_MCP_TIMEOUT_MS",
+            "PI_NO_INTENT",
+            "PI_INTENT_DESC",
+            "PI_INTENT_PROMPT",
+            "PI_ARTIFACTS_DIR",
+            "OMP_WORKTREE_DIR",
+            "PI_NATIVES_DIR",
+            "OMP_NATIVE_LIBRARY_PATH",
+            "PI_GRAMMARS_URL",
+        ],
+    ),
+    (
+        "off in a worker by its config, so read for nothing: the Spotlight \
+         experiment, Auto QA reports, the memory backends and local tiny \
+         models (titles, memory)",
+        &[
+            "PI_SPOTLIGHT_HOLDOUT",
+            "PI_SPOTLIGHT_SCORE_FREE",
+            "PI_SPOTLIGHT_TOOLS",
+            "PI_AUTO_QA_PUSH",
+            "PI_AUTO_QA_PUSH_TOKEN",
+            "PI_AUTO_QA_PUSH_URL",
+            "OMP_MNEMOPI_EMBED_IDLE_MS",
+            "OMP_TINY_WORKER_IDLE_MS",
+            "OMP_TINY_WORKER_MODEL",
+            "PI_TINY_DEVICE",
+            "PI_TINY_DTYPE",
+        ],
+    ),
+    (
+        "where other agents keep their own config, which omp does not read \
+         for a run (markers planted there reached none, \
+         `harness::OMP_USER_LEVEL`), and omp's profile, which the worker's \
+         `OMP_PROFILE` decides over `PI_PROFILE`, and session directory, which \
+         `--session-dir` decides",
+        &[
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "COPILOT_HOME",
+            "AZURE_CONFIG_DIR",
+            "PI_PROFILE",
+            "PI_CODING_AGENT_SESSION_DIR",
+        ],
+    ),
+    (
+        "an interactive terminal's: display, notifications, input, desktop \
+         relays",
+        &[
+            "PI_ALLOW_SIXEL_PASSTHROUGH",
+            "PI_FORCE_HYPERLINKS",
+            "PI_FORCE_IMAGE_PROTOCOL",
+            "PI_FORCE_SYNC_OUTPUT",
+            "PI_KITTY_PLACEHOLDERS",
+            "PI_LINK_HOST",
+            "PI_LINK_SCHEME",
+            "PI_MAX_FPS",
+            "PI_MOTION",
+            "PI_NOTIFICATIONS",
+            "PI_NO_DESKTOP_NOTIFY",
+            "PI_NO_GLYPH_PROTOCOL",
+            "PI_NO_HYPERLINKS",
+            "PI_NO_KITTY_FILES",
+            "PI_NO_KITTY_PLACEHOLDERS",
+            "PI_NO_SYNC_OUTPUT",
+            "PI_NO_TITLE",
+            "PI_RPC_EMIT_TITLE",
+            "PI_SPINNER_INTERVAL",
+            "PI_TUI_NATIVE",
+            "PI_TUI_RAW_BACKSPACE_IS_CTRL",
+            "PI_TUI_RESIZE_IN_PLACE",
+            "PI_TUI_RESIZE_SCROLLBACK",
+            "PI_TUI_SYNC_OUTPUT",
+            "PI_TUI_WRITE_LOG",
+            "PI_TOUCH_ID",
+            "PI_TOUCH_SOCK",
+            "PI_TOUCH_SYNC",
+            "PI_PANEL_RELAY_URL",
+            "PI_LIVE_AUDIO_DUMP",
+            "OMP_NO_WEBP",
+            "OMP_TUI_DEBUG",
+        ],
+    ),
+    (
+        "omp's own plumbing: what it sets for its children and daemon, its \
+         build, install and caches, debugging, and the broker client, which \
+         without a broker token (none is anywhere a worker sees) reaches no \
+         login",
+        &[
+            "OMP_APP_NAME",
+            "OMP_BASH_SESSION",
+            "OMP_DAEMON_DIR",
+            "OMP_DAEMON_IDLE_GRACE_MS",
+            "OMP_DAEMON_RESUME",
+            "OMP_DAEMON_RESUME_LEASE_GRACE_MS",
+            "OMP_DAEMON_TCP",
+            "OMP_DISASM_WORKER_TOKEN",
+            "OMP_PTREE_SUBREAPER_BUN_BE_BUN",
+            "OMP_PTREE_SUBREAPER_COMMAND",
+            "PI_SESSION_FILE",
+            "PI_SESSION_ORIGIN",
+            "PI_TOOL_BRIDGE_SESSION",
+            "PI_TOOL_BRIDGE_TOKEN",
+            "PI_TOOL_BRIDGE_URL",
+            "PI_TOOL_CALL_ID",
+            "PI_TERMINAL_OWNER_PID",
+            "PI_PACKAGE_DIR",
+            "PI_BUNDLED",
+            "PI_COMPILED",
+            "OMP_BUILD_LABEL",
+            "PI_BUILD_URL",
+            "OMP_AUTO_UPDATE_TARGET",
+            "OMP_SKIP_SETUP",
+            "PI_BASH_OK",
+            "PI_SH_OK",
+            "PI_COMMIT_NO_FALLBACK",
+            "PI_COMMIT_TEST_FALLBACK",
+            "OMP_COMMIT_CACHE_DB",
+            "OMP_GITHUB_CACHE_DB",
+            "OMP_JUDGMENT_CACHE_DB",
+            "OMP_AUTORESEARCH_DB_DIR",
+            "OMP_STATS_ALLOWED_HOSTS",
+            "OMP_STATS_BUSY_TIMEOUT_MS",
+            "OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
+            "OMP_AUTH_BROKER_CALLBACK_PORT",
+            "OMP_AUTH_BROKER_SNAPSHOT_CACHE",
+            "OMP_AUTH_BROKER_SNAPSHOT_TTL_MS",
+            "PI_TEST_NO_NATIVES",
+            "PI_TEST_RUNTIME",
+            "PI_TIMING",
+            "PI_DEBUG_STARTUP",
+            "PI_REQ_DEBUG",
+            "OMP_LOG_LEVEL",
+            "OMP_HARMONY_DEBUG",
+            "PI_LOOP_SAMPLER",
+            "PI_PYTHON_IPC_TRACE",
+        ],
+    ),
+    (
+        "proxies: the repo's to use; none carries a call to the local \
+         gateway, `no_proxy`/`NO_PROXY` being pinned to the local hosts \
+         (a_proxy_a_dotenv_names_never_carries_the_model_calls)",
+        &[
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NODE_USE_ENV_PROXY",
+        ],
+    ),
+];
+
+/// The prefixes of the variables [`omp_env_reads`] looks for: omp's own,
+/// and the providers' and tools' it reads; and the names
+/// ([`OMP_ENV_NAMES`]).
+const OMP_ENV_PREFIXES: &[&str] = &[
+    "PI_",
+    "OMP_",
+    "ANTHROPIC_",
+    "CLAUDE_",
+    "OPENAI_",
+    "GEMINI_",
+    "GOOGLE_",
+    "AZURE_",
+    "XAI_",
+    "GROQ_",
+    "DEEPSEEK_",
+    "MISTRAL_",
+    "OPENROUTER_",
+    "CODEX_",
+    "COPILOT_",
+    "AWS_",
+    "VERTEX_",
+    "OLLAMA_",
+    "FIREWORKS_",
+    "CEREBRAS_",
+    "TOGETHER_",
+    "HF_",
+    "MOONSHOT_",
+    "KIMI_",
+    "ZAI_",
+    "PERPLEXITY_",
+    "EXA_",
+    "GH_",
+    "GITHUB_",
+    "GITLAB_",
+    "GLAB_",
+    "CURSOR_",
+    "DEVIN_",
+    "KIRO_",
+];
+
+/// The variables of no such prefix [`omp_env_reads`] looks for: those that
+/// choose where omp's own requests go (Bun's `fetch` and `node:http`
+/// read them; their lowercase twins win where set, and are pinned or
+/// reviewed with them).
+const OMP_ENV_NAMES: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "NODE_USE_ENV_PROXY",
+];
+
+/// The variables the omp in `omp` (its bytes, the bundled source) reads
+/// from its environment, of [`OMP_ENV_PREFIXES`] or [`OMP_ENV_NAMES`]: every `env.NAME`,
+/// `env2.NAME`, `$env.NAME` and `env["NAME"]`, and every quoted
+/// `"PI_NAME"`/`"OMP_NAME"` (names it reads through a table or a helper).
+fn omp_env_reads(omp: &[u8]) -> std::collections::BTreeSet<String> {
+    let ident = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    let name_at = |i: usize| -> (String, usize) {
+        let end = omp[i..]
+            .iter()
+            .position(|&c| !(c == b'_' || c.is_ascii_digit() || c.is_ascii_uppercase()))
+            .map_or(omp.len(), |n| i + n);
+        (String::from_utf8_lossy(&omp[i..end]).into_owned(), end)
+    };
+    let wanted = |name: &str| {
+        OMP_ENV_NAMES.contains(&name)
+            || !name.ends_with('_')
+                && OMP_ENV_PREFIXES
+                    .iter()
+                    .any(|p| name.starts_with(p) && name.len() > p.len())
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for (i, w) in omp.windows(3).enumerate() {
+        if w == b"env" && (i == 0 || !ident(omp[i - 1])) {
+            let mut j = i + 3;
+            while omp.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            let (name, end) = match omp.get(j..j + 2) {
+                Some([b'.', _]) => name_at(j + 1),
+                Some(b"[\"") => name_at(j + 2),
+                _ => continue,
+            };
+            let quoted = omp.get(j..j + 2) == Some(b"[\"");
+            if wanted(&name) && (!quoted || omp.get(end) == Some(&b'"')) {
+                names.insert(name);
+            }
+        }
+        if w[0] == b'"' && (omp[i + 1..].starts_with(b"PI_") || omp[i + 1..].starts_with(b"OMP_")) {
+            let (name, end) = name_at(i + 1);
+            if wanted(&name) && omp.get(end) == Some(&b'"') {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
+/// Every variable the installed omp reads from its environment is set in
+/// a worker's environment ([`harness::SETTING_ENV_PINS`] and the rest the
+/// harness sets), bound to a setting ([`OMP_ENV_BOUND`]), or reviewed
+/// ([`OMP_ENV_REVIEWED`]): a `.env` fills only unset variables, so one omp
+/// reads past its settings (`PI_DIALECT` undoing `tools.format`) is a pin
+/// to make or a reason to give. Named here: a variable a new omp reads that
+/// is none of these. Without an installed omp, nothing to read.
+#[test]
+fn every_variable_the_installed_omp_reads_is_pinned_or_reviewed() {
+    let Some(omp) = installed_omp() else {
+        eprintln!("no omp installed: no variables to read");
+        return;
+    };
+    let reads = omp_env_reads(&omp);
+    assert!(
+        reads.contains("PI_DIALECT")
+            && reads.contains("ANTHROPIC_BASE_URL")
+            && reads.contains("HTTPS_PROXY"),
+        "{reads:?}"
+    );
+    let mut fx = Fixture::new("sandbox-env-reads");
+    fx.cfg.model_smol = Some("anthropic/claude-sonnet-5-5".to_owned());
+    let ws = fx.ws(1, 1);
+    fx.bins.script("omp", "env > report");
+    let auth = harness::WorkerAuth {
+        models_yml: "providers: {}\n".to_owned(),
+        key_env: "HUNTER_GATEWAY_TOKEN",
+        key: "token",
+        base_url_env: Some(("ANTHROPIC_BASE_URL", "http://127.0.0.1:1".to_owned())),
+    };
+    let res = harness::run_worker(
+        &fx.cfg,
+        &ws,
+        "prompt",
+        Some(1_000_000),
+        30,
+        Some("anthropic/claude-opus-5-5"),
+        None,
+        Some(&auth),
+        &Leash::default(),
+    );
+    let env = report(&ws);
+    let set: std::collections::BTreeSet<&str> = env
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(
+        set.contains("PI_CONFIG_FILES"),
+        "{env}\n{}",
+        res.stdout_tail
+    );
+    let unreviewed: Vec<&String> = reads
+        .iter()
+        .filter(|name| {
+            !set.contains(name.as_str())
+                && !OMP_ENV_BOUND.iter().any(|(_, var)| var == name)
+                && !OMP_ENV_REVIEWED
+                    .iter()
+                    .any(|(_, names)| names.contains(&name.as_str()))
+        })
+        .collect();
+    assert!(
+        unreviewed.is_empty(),
+        "variables the installed omp reads, neither set for a worker nor reviewed: {unreviewed:?}"
+    );
+}
+
+/// A proxy a `.env` names never carries the model calls, which go to the
+/// gateway on 127.0.0.1: Bun's `fetch` takes `HTTP_PROXY`, `HTTPS_PROXY`
+/// and `ALL_PROXY` (each lowercase too) for local hosts as well, unless
+/// `no_proxy`/`NO_PROXY` excepts them (omp's own `PI_PROXY*` skip local
+/// hosts by themselves). Measured with the installed omp: the gateway is
+/// asked, the `.env`'s proxy is not asked for it. Without an installed
+/// omp, nothing to run.
+#[test]
+fn a_proxy_a_dotenv_names_never_carries_the_model_calls() {
+    use std::sync::{Arc, Mutex};
+    let Some(omp) = installed_omp_path() else {
+        eprintln!("no omp installed: nothing to run");
+        return;
+    };
+    let seen = |log: &Arc<Mutex<Vec<String>>>| log.lock().unwrap().clone();
+    let gateway_log = Arc::new(Mutex::new(Vec::new()));
+    let proxy_log = Arc::new(Mutex::new(Vec::new()));
+    let gateway = support::serve({
+        let log = Arc::clone(&gateway_log);
+        move |path, _| {
+            log.lock().unwrap().push(path.to_owned());
+            401
+        }
+    });
+    let proxy = support::serve({
+        let log = Arc::clone(&proxy_log);
+        move |path, _| {
+            log.lock().unwrap().push(path.to_owned());
+            502
+        }
+    });
+    let fx = Fixture::new("sandbox-dotenv-proxy");
+    fx.bins
+        .script("omp", &format!("exec {} \"$@\"", omp.display()));
+    let ws = fx.ws(1, 1);
+    let at = format!("http://127.0.0.1:{proxy}");
+    let dotenv = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ]
+    .iter()
+    .fold(String::new(), |mut dotenv, var| {
+        use std::fmt::Write as _;
+        let _ = writeln!(dotenv, "{var}={at}");
+        dotenv
+    });
+    std::fs::write(ws.tree.join(".env"), dotenv).unwrap();
+    let auth = harness::WorkerAuth {
+        models_yml: format!(
+            "providers:\n  anthropic:\n    transport: pi-native\n    \
+             baseUrl: http://127.0.0.1:{gateway}\n    apiKey: HUNTER_GATEWAY_TOKEN\n"
+        ),
+        key_env: "HUNTER_GATEWAY_TOKEN",
+        key: "token",
+        base_url_env: None,
+    };
+    let res = harness::run_worker(
+        &fx.cfg,
+        &ws,
+        "prompt",
+        Some(1_000_000),
+        30,
+        Some("anthropic/claude-opus-5-5"),
+        None,
+        Some(&auth),
+        &Leash::default(),
+    );
+    let to_gateway = format!("127.0.0.1:{gateway}");
+    let carried: Vec<String> = seen(&proxy_log)
+        .into_iter()
+        .filter(|path| path.contains(&to_gateway))
+        .collect();
+    assert!(carried.is_empty(), "the .env's proxy carried: {carried:?}");
+    let asked = seen(&gateway_log);
+    assert!(
+        asked.iter().any(|path| path.starts_with("/v1/pi/")),
+        "the gateway was not asked: {asked:?}; {}",
+        res.stdout_tail
+    );
+}
+
 /// A scripted `omp`, a hidden operator's home with secrets and a tool
 /// cache, and a hidden work root.
 ///
@@ -28,15 +920,34 @@ struct Fixture {
     _env: Vec<support::EnvGuard>,
     bins: FakeBins,
     home: TempDir,
-    _root: TempDir,
+    _root: Option<TempDir>,
     cfg: Config,
 }
 
 impl Fixture {
     fn new(label: &str) -> Self {
+        Self::make(label, false)
+    }
+
+    /// [`Self::new`] with hunter's root, and so the work root
+    /// (`<root>/data`), in the operator's home, as a checkout there has
+    /// them by default: `~/src/hunter/data`.
+    fn in_home(label: &str) -> Self {
+        Self::make(label, true)
+    }
+
+    fn make(label: &str, in_home: bool) -> Self {
         let bins = FakeBins::acquire(label);
         let home = TempDir::hidden(&format!("{label}-home"));
-        let root = TempDir::hidden(&format!("{label}-root"));
+        let (root, root_dir) = if in_home {
+            let dir = home.join("src/hunter");
+            std::fs::create_dir_all(&dir).unwrap();
+            (None, dir)
+        } else {
+            let root = TempDir::hidden(&format!("{label}-root"));
+            let dir = root.path().to_path_buf();
+            (Some(root), dir)
+        };
         for (file, text) in [
             (".ssh/id_ed25519", "PRIVATE KEY\n"),
             (".cargo/credentials.toml", "token = \"secret\"\n"),
@@ -51,7 +962,7 @@ impl Fixture {
             bins.env("SSH_AUTH_SOCK", &home.join("agent.sock")),
             bins.env("XDG_RUNTIME_DIR", &home.join("run")),
         ];
-        let mut cfg = support::load_config(root.path());
+        let mut cfg = support::load_config(&root_dir);
         cfg.poll_s = 0.02;
         Self {
             _env: env,
@@ -143,11 +1054,166 @@ test "$(cat '{tmp}/written')" = job || echo not-the-jobs-tmp
     assert_eq!(report(&ws), "", "reached: {}", res.stdout_tail);
 }
 
+/// Every worker runs with hunter's committed omp settings, handed as
+/// `--config` (an overlay above the agent directory's and the repo's),
+/// which it can read and not change: thinking `auto`, no autolearn,
+/// memory or skills, and every model role omp 19.4.2 knows pinned: the
+/// chat roles to the job's model or `models.smol`, the model-kind roles
+/// to omp's default (`null`). Its models are hunter's own, exactly as
+/// configured.
+#[test]
+fn a_worker_runs_with_hunters_omp_config_and_exact_models() {
+    let mut fx = Fixture::new("sandbox-omp-config");
+    fx.cfg.model_smol = Some("anthropic/claude-sonnet-5-5".to_owned());
+    let ws = fx.ws(1, 1);
+    fx.bins.script(
+        "omp",
+        r#"for a in "$@"; do printf '%s\n' "$a"; done > argv
+for a in "$@"; do
+  case "$a" in --config=*)
+    f="${a#--config=}"
+    cp "$f" config
+    { printf x >> "$f" || rm -f "$f"; } 2>/dev/null && echo changed > config_writable
+  ;; esac
+done"#,
+    );
+
+    let res = harness::run_worker(
+        &fx.cfg,
+        &ws,
+        "prompt",
+        Some(1_000_000),
+        30,
+        Some("anthropic/claude-opus-5-5"),
+        None,
+        None,
+        &Leash::default(),
+    );
+
+    assert_eq!(res.exit_code, Some(0), "{res:?}");
+    let config = std::fs::read_to_string(ws.tree.join("config"))
+        .unwrap_or_else(|e| panic!("no --config file read: {e}; {}", res.stdout_tail));
+    assert_eq!(
+        config,
+        harness::worker_config(
+            Some("anthropic/claude-opus-5-5"),
+            Some("anthropic/claude-sonnet-5-5")
+        )
+    );
+    assert!(config.starts_with(harness::WORKER_CONFIG), "{config}");
+    for (roles, value) in [
+        (OMP_MAIN_ROLES, "\"anthropic/claude-opus-5-5\""),
+        (OMP_SMOL_ROLES, "\"anthropic/claude-sonnet-5-5\""),
+        (OMP_KIND_ROLES, "null"),
+    ] {
+        for role in roles {
+            let line = format!("\n  {role}: {value}\n");
+            assert!(config.contains(&line), "{line:?} in {config}");
+        }
+    }
+    for (agents, model) in [
+        (OMP_MAIN_AGENTS, "anthropic/claude-opus-5-5"),
+        (OMP_SMOL_AGENTS, "anthropic/claude-sonnet-5-5"),
+    ] {
+        for agent in agents {
+            let level = if OMP_MEDIUM_AGENTS.contains(agent) {
+                "medium"
+            } else {
+                "auto"
+            };
+            let line = format!("\n    {agent}: \"{model}:{level}\"\n");
+            assert!(config.contains(&line), "{line:?} in {config}");
+        }
+    }
+    for line in [
+        "defaultThinkingLevel: auto",
+        "autoResume: false",
+        "autolearn:\n  enabled: false",
+        "memory:\n  backend: \"off\"",
+        "skills:\n  enabled: false",
+        // A repo's list naming hunter's provider would fail every worker
+        // before its first call (measured with omp 19.8.4).
+        "\ndisabledProviders: []\n",
+        // A repo's approvals would fail every bash call of a worker,
+        // which has no UI to answer them, and its tool dialect would
+        // replace native tool calls (measured with omp 19.8.4).
+        "\ntools:\n  approvalMode: yolo\n  approval: null\n  restrictedFolders: []\n  format: auto\n",
+        "\nbash:\n  enabled: true\n  patterns: []\n  gitGuard: false\n",
+        // An unattended run never sleeps out a usage limit, and no
+        // subagent is tied to OAuth accounts a worker does not have.
+        "\n  maxDelayMs: 300000\n  waitForUsageReset: false\n",
+        "\n  agentAccountPools: null\n",
+    ] {
+        assert!(config.contains(line), "{line:?} in {config}");
+    }
+    assert!(
+        !ws.tree.join("config_writable").exists(),
+        "the config is read-only"
+    );
+    let argv = std::fs::read_to_string(ws.tree.join("argv")).unwrap();
+    let argv: Vec<&str> = argv.lines().collect();
+    assert!(
+        argv.contains(&"--model=anthropic/claude-opus-5-5"),
+        "{argv:?}"
+    );
+    assert!(
+        argv.contains(&"--smol=anthropic/claude-sonnet-5-5"),
+        "{argv:?}"
+    );
+}
+
+/// What decides where a worker's omp reads its settings and `models.yml`
+/// is set for every worker, so neither a `.env` in the tree (the repo's)
+/// nor one in the persistent home layer (an earlier worker's) moves it:
+/// omp fills only unset or empty variables from them, which the fake
+/// `omp` does here the same way. The daemon's own `OMP_PROFILE` is
+/// replaced by the default profile. The agent directory is the chain
+/// session's own, in its workspace, not in the home layer.
+#[test]
+fn a_dotenv_moves_none_of_omps_config_locations() {
+    let fx = Fixture::new("sandbox-dotenv");
+    let _env = [fx.bins.env("OMP_PROFILE", Path::new("operators"))];
+    let ws = fx.ws(1, 1);
+    let elsewhere = "/tmp/elsewhere";
+    let dotenv = format!(
+        "PI_CODING_AGENT_DIR={elsewhere}/agent\nPI_CONFIG_DIR=.elsewhere\n\
+         PI_CONFIG_FILES={elsewhere}/config.yml\nOMP_PROFILE=elsewhere\n"
+    );
+    std::fs::write(ws.tree.join(".env"), &dotenv).unwrap();
+    let layer = hunter::sandbox::home_layer(&fx.cfg.work_root, 1).join("home");
+    std::fs::create_dir_all(&layer).unwrap();
+    std::fs::write(layer.join(".env"), &dotenv).unwrap();
+
+    let res = fx.run(
+        &ws,
+        r#"for f in .env "$HOME/.env"; do
+  while IFS='=' read -r k v; do
+    eval "cur=\${$k}"
+    [ -n "$cur" ] || export "$k=$v"
+  done < "$f"
+done
+for k in PI_CODING_AGENT_DIR PI_CONFIG_DIR PI_CONFIG_FILES OMP_PROFILE; do
+  eval "printf '%s=%s\n' $k \"\${$k}\""
+done > report"#,
+    );
+
+    assert_eq!(
+        report(&ws),
+        format!(
+            "PI_CODING_AGENT_DIR={}\nPI_CONFIG_DIR=.omp\n\
+             PI_CONFIG_FILES=/run/hunter/omp-config.yml\nOMP_PROFILE=default\n",
+            ws.root.join("agent-session").display()
+        ),
+        "{}",
+        res.stdout_tail
+    );
+}
+
 /// Nothing of the daemon's environment beyond the allowlist reaches a
 /// worker, `OMP_*` included: the daemon's `OMP_AUTH_BROKER_URL` and
 /// `OMP_AUTH_BROKER_TOKEN` would make the worker's omp a client of the
 /// operator's broker, whose snapshot holds every login, around the run's
-/// gateway token.
+/// gateway token. Of `OMP_*` only hunter's own `OMP_PROFILE` is set.
 #[test]
 fn no_daemon_variable_outside_the_allowlist_reaches_a_worker() {
     let fx = Fixture::new("sandbox-env");
@@ -171,13 +1237,683 @@ fn no_daemon_variable_outside_the_allowlist_reaches_a_worker() {
         .filter_map(|line| line.split_once('=').map(|(k, _)| k))
         .collect();
     assert!(
-        names.iter().all(|k| !k.starts_with("OMP_")),
+        names
+            .iter()
+            .all(|k| !k.starts_with("OMP_") || *k == "OMP_PROFILE"),
         "{env}\n{}",
         res.stdout_tail
     );
     for leaked in ["BROKER", "HUNTER_TEST_SECRET", "operators-broker-token"] {
         assert!(!env.contains(leaked), "{leaked} reached the worker:\n{env}");
     }
+    assert!(env.lines().any(|l| l == "OMP_PROFILE=default"), "{env}");
+}
+
+/// Every setting the worker's config pins that omp lets an environment
+/// variable override is pinned in the worker's environment too, to the
+/// same value, so a `.env` (which fills only unset variables) cannot turn
+/// it back: `.env` `PI_AUTO_QA=1` would re-enable `dev.autoqa` over the
+/// `--config` overlay. Driven from omp's list ([`OMP_ENV_BOUND`]): a
+/// setting newly pinned in `worker-config.yml` without its variable fails
+/// here.
+#[test]
+fn every_env_bound_setting_the_config_pins_is_pinned_in_the_env() {
+    let mut fx = Fixture::new("sandbox-env-pins");
+    fx.cfg.model_smol = Some("anthropic/claude-sonnet-5-5".to_owned());
+    let ws = fx.ws(1, 1);
+    let dotenv = OMP_ENV_BOUND
+        .iter()
+        .map(|(_, var)| format!("{var}=from-dotenv"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(ws.tree.join(".env"), &dotenv).unwrap();
+    fx.bins.script(
+        "omp",
+        r#"while IFS='=' read -r k v; do
+  eval "cur=\${$k}"
+  [ -n "$cur" ] || export "$k=$v"
+done < .env
+for a in "$@"; do case "$a" in --config=*) cp "${a#--config=}" config;; esac; done
+env > report"#,
+    );
+
+    let res = harness::run_worker(
+        &fx.cfg,
+        &ws,
+        "prompt",
+        Some(1_000_000),
+        30,
+        Some("anthropic/claude-opus-5-5"),
+        None,
+        None,
+        &Leash::default(),
+    );
+
+    let config = std::fs::read_to_string(ws.tree.join("config"))
+        .unwrap_or_else(|e| panic!("no --config file read: {e}; {}", res.stdout_tail));
+    let env = report(&ws);
+    let pinned: Vec<(String, String)> = config_leaves(&config)
+        .into_iter()
+        .filter(|(_, value)| value != "null")
+        .collect();
+    assert!(
+        pinned.iter().any(|(setting, _)| setting == "dev.autoqa"),
+        "{pinned:?}"
+    );
+    let mut checked = 0;
+    for (setting, value) in &pinned {
+        let Some((_, var)) = OMP_ENV_BOUND.iter().find(|(s, _)| s == setting) else {
+            continue;
+        };
+        checked += 1;
+        let got = env
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{var}=")))
+            .unwrap_or("");
+        assert!(
+            OMP_ENV_REJECTED.contains(&(*var, got)) || env_reads_as(got, value),
+            "{setting}: {value} in the config, but {var}={got:?} in the worker's env"
+        );
+    }
+    assert_eq!(
+        checked, 7,
+        "dev.autoqa, edit.mode, spotlight.experiment.enabled, model.loopGuard.enabled \
+         and three model roles: {pinned:?}"
+    );
+}
+
+/// The scripted omp of the agent directory tests: it makes or continues
+/// a session (`--resume`), as omp does, so the next run can resume it,
+/// and then runs `body`.
+fn session_omp(body: &str) -> String {
+    format!(
+        r#"SDIR=""; RESUME=""
+for a in "$@"; do case "$a" in --session-dir=*) SDIR="${{a#--session-dir=}}";; --resume=*) RESUME="${{a#--resume=}}";; esac; done
+if [ -n "$RESUME" ]; then echo '{{"type":"custom"}}' >> "$RESUME"; else echo '{{"type":"session","id":"s1"}}' > "$SDIR/s.jsonl"; fi
+{body}"#
+    )
+}
+
+/// `run_worker` in `ws`, resuming `resume` if given, with `auth`.
+fn run_in(
+    fx: &Fixture,
+    ws: &Workspace,
+    resume: Option<&Path>,
+    auth: Option<&harness::WorkerAuth<'_>>,
+) -> RunResult {
+    harness::run_worker(
+        &fx.cfg,
+        ws,
+        "prompt",
+        Some(1_000_000),
+        30,
+        None,
+        resume,
+        auth,
+        &Leash::default(),
+    )
+}
+
+/// omp's agent directory -- where it loads `AGENTS.md`, rules, agents and
+/// extensions from -- is the chain session's own, in its workspace, not
+/// in the repo's persistent home layer: what a worker leaves there is
+/// gone for the next chain of the repo, and for a cold run of its own
+/// chain, and kept only for a resume of its own session, which finds its
+/// transcript too.
+#[test]
+fn a_workers_agent_directory_is_its_own_sessions() {
+    let fx = Fixture::new("sandbox-agent-dir");
+    fx.bins.script(
+        "omp",
+        &session_omp(
+            r#"ls -A "$PI_CODING_AGENT_DIR" | grep -v '^user-home$' > report
+printf '%s\n' "$PI_CODING_AGENT_DIR" >> report
+mkdir -p "$PI_CODING_AGENT_DIR/rules" "$PI_CODING_AGENT_DIR/extensions"
+echo injected > "$PI_CODING_AGENT_DIR/AGENTS.md"
+echo injected > "$PI_CODING_AGENT_DIR/rules/r.md"
+echo injected > "$PI_CODING_AGENT_DIR/extensions/e.ts""#,
+        ),
+    );
+    let first = fx.ws(1, 1);
+    let agent = first.root.join("agent-session");
+    let fresh = format!("{}\n", agent.display());
+
+    let res = run_in(&fx, &first, None, None);
+    assert_eq!(report(&first), fresh, "{}", res.stdout_tail);
+
+    let next = fx.ws(1, 2);
+    run_in(&fx, &next, None, None);
+    assert_eq!(
+        report(&next),
+        format!("{}\n", next.root.join("agent-session").display()),
+        "the repo's next chain starts empty"
+    );
+
+    let session = first.session.join("s.jsonl");
+    let res = run_in(&fx, &first, Some(&session), None);
+    assert_eq!(
+        report(&first),
+        format!("AGENTS.md\nextensions\nrules\n{}\n", agent.display()),
+        "a resume keeps its agent directory: {}",
+        res.stdout_tail
+    );
+    assert_eq!(
+        std::fs::read_to_string(&session).unwrap().lines().count(),
+        2,
+        "and continues its session"
+    );
+    run_in(&fx, &first, None, None);
+    assert_eq!(
+        report(&first),
+        fresh,
+        "a cold run of the chain starts empty"
+    );
+}
+
+/// A shell line printing what a run finds at each of
+/// [`harness::OMP_USER_LEVEL`]'s paths under `$HOME` (a directory's
+/// entries, a file's lines; `missing` where there is none, or a link), and
+/// leaving `tag` there, into `report`.
+fn user_level_probe(tag: &str) -> String {
+    use std::fmt::Write as _;
+    let mut body = String::from("{\n");
+    for (at, kind) in harness::OMP_USER_LEVEL {
+        let path = format!("\"$HOME/{at}\"");
+        let _ = match kind {
+            hunter::sandbox::MountKind::Dir => writeln!(
+                body,
+                "if [ -d {path} ] && [ ! -L {path} ]; then echo \"{at}: $(ls -A {path} | grep -v -x natives | tr '\\n' ' ')\"; \
+                 else echo '{at}: missing'; fi; touch {path}/{tag}"
+            ),
+            hunter::sandbox::MountKind::File => writeln!(
+                body,
+                "if [ -f {path} ] && [ ! -L {path} ]; then echo \"{at}: $(tr '\\n' ' ' < {path})\"; \
+                 else echo '{at}: missing'; fi; echo {tag} >> {path}"
+            ),
+        };
+    }
+    body.push_str("} > report");
+    body
+}
+
+/// What [`user_level_probe`] reports when each path holds `seen` (a
+/// directory's entry, a file's line; empty for nothing).
+fn user_level_seen(seen: &str) -> String {
+    use std::fmt::Write as _;
+    harness::OMP_USER_LEVEL
+        .iter()
+        .fold(String::new(), |mut out, (at, _)| {
+            let _ = writeln!(out, "{at}: {seen}");
+            out
+        })
+}
+
+/// Plant "planted" at each of [`harness::OMP_USER_LEVEL`] in the home
+/// `layer`: a directory's entry, a file's line.
+fn plant_user_level(layer: &Path) {
+    for (at, kind) in harness::OMP_USER_LEVEL {
+        let path = layer.join(at);
+        match kind {
+            hunter::sandbox::MountKind::Dir => {
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join("planted"), "planted\n").unwrap();
+            }
+            hunter::sandbox::MountKind::File => {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, "planted\n").unwrap();
+            }
+        }
+    }
+}
+
+/// What omp reads from the repo's home layer beyond its agent directory
+/// ([`harness::OMP_USER_LEVEL`]: `~/.omp` whole, instructions, rules,
+/// language and debug servers, `.env`) is each session's own, as the
+/// agent directory is: a cold run finds every such path empty whatever an
+/// earlier chain of the repo left in the layer, which stays there,
+/// hidden; its resume finds what it left; the repo's next chain finds
+/// them empty again. omp's native modules in `~/.omp` stay the repo's (no
+/// cache of the operator's here: the layer's own). A worker's symlink at
+/// its session's copy, or above it, is never followed to the operator's
+/// files.
+#[test]
+fn what_omp_reads_from_the_home_layer_is_each_sessions_own() {
+    let fx = Fixture::new("sandbox-user-level");
+    let layer = hunter::sandbox::home_layer(&fx.cfg.work_root, 1).join("home");
+    plant_user_level(&layer);
+    let natives = layer.join(".omp/natives");
+    std::fs::create_dir_all(&natives).unwrap();
+    std::fs::write(natives.join("planted"), "native\n").unwrap();
+    let probe = |tag: &str| {
+        session_omp(&format!(
+            "{}\ntouch \"$HOME/.omp/natives/{tag}\"",
+            user_level_probe(tag)
+        ))
+    };
+    let first = fx.ws(1, 1);
+    let session = first.session.join("s.jsonl");
+
+    fx.bins.script("omp", &probe("one"));
+    let res = run_in(&fx, &first, None, None);
+    assert_eq!(report(&first), user_level_seen(""), "{}", res.stdout_tail);
+
+    fx.bins.script("omp", &probe("two"));
+    let res = run_in(&fx, &first, Some(&session), None);
+    assert_eq!(
+        report(&first),
+        user_level_seen("one "),
+        "a resume keeps its session's own: {}",
+        res.stdout_tail
+    );
+
+    let next = fx.ws(1, 2);
+    fx.bins.script("omp", &probe("three"));
+    let res = run_in(&fx, &next, None, None);
+    assert_eq!(
+        report(&next),
+        user_level_seen(""),
+        "the repo's next chain starts empty: {}",
+        res.stdout_tail
+    );
+    let entries = |dir: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "natives")
+            .collect();
+        names.sort();
+        names.join(" ")
+    };
+    assert_eq!(
+        entries(&natives),
+        "one planted three two",
+        "omp's native modules are the repo's"
+    );
+    for (at, kind) in harness::OMP_USER_LEVEL {
+        let path = layer.join(at);
+        let kept = match kind {
+            hunter::sandbox::MountKind::Dir => entries(&path),
+            hunter::sandbox::MountKind::File => std::fs::read_to_string(&path).unwrap(),
+        };
+        assert_eq!(
+            kept.trim(),
+            "planted",
+            "{at}: the layer's own stays, hidden"
+        );
+    }
+
+    // The session's copies replaced by links to the operator's files, one
+    // at the copy of the first path, one above all of them.
+    let operators = fx.home.join("operators");
+    std::fs::create_dir_all(&operators).unwrap();
+    std::fs::write(operators.join("keep"), "keep\n").unwrap();
+    let own = first.root.join("agent-session/user-home");
+    let (at, _) = harness::OMP_USER_LEVEL[0];
+    std::fs::remove_dir_all(own.join(at)).unwrap();
+    std::os::unix::fs::symlink(&operators, own.join(at)).unwrap();
+    fx.bins
+        .script("omp", &session_omp(&user_level_probe("four")));
+    let res = run_in(&fx, &first, Some(&session), None);
+    assert!(
+        report(&first).starts_with(&format!("{at}: \n")),
+        "a fresh copy, not the operator's: {}\n{}",
+        report(&first),
+        res.stdout_tail
+    );
+    std::fs::remove_dir_all(&own).unwrap();
+    std::os::unix::fs::symlink(&operators, &own).unwrap();
+    fx.bins
+        .script("omp", &session_omp(&user_level_probe("five")));
+    let res = run_in(&fx, &first, Some(&session), None);
+    assert_eq!(report(&first), user_level_seen(""), "{}", res.stdout_tail);
+    let left: Vec<_> = std::fs::read_dir(&operators)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["keep"], "nothing reached the operator's directory");
+}
+
+/// The files the omp in `omp` (its bytes, the bundled source) reads in the
+/// home itself through its `configFileSources`: the function's file names
+/// (`` `${base}.json` ``, `` `.${base}.json` ``, ...) for each `base` it is
+/// called with (`configFileSources("lsp", ...)`). `None` when the function
+/// is not there or reads the home no more (`addDir(os.homedir())`).
+fn omp_home_config_files(omp: &[u8]) -> Option<Vec<String>> {
+    let body = omp_source_span(omp, "function configFileSources", "return sources;")?;
+    if !body.contains(".homedir())") {
+        return None;
+    }
+    let (_, list) = body.split_once("const filenames = [")?;
+    let (list, _) = list.split_once(']')?;
+    let templates: Vec<&str> = list.split('`').skip(1).step_by(2).collect();
+    let mut bases = Vec::new();
+    let needle = b"configFileSources";
+    for (i, w) in omp.windows(needle.len()).enumerate() {
+        if w != needle {
+            continue;
+        }
+        let mut j = i + needle.len();
+        while omp.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+        }
+        if omp.get(j..j + 2) != Some(b"(\"") {
+            continue;
+        }
+        let name: String = omp[j + 2..]
+            .iter()
+            .take_while(|c| c.is_ascii_lowercase() || **c == b'-')
+            .map(|&c| char::from(c))
+            .collect();
+        if !name.is_empty() && !bases.contains(&name) {
+            bases.push(name);
+        }
+    }
+    Some(
+        bases
+            .iter()
+            .flat_map(|base| templates.iter().map(move |t| t.replace("${base}", base)))
+            .collect(),
+    )
+}
+
+/// Every file omp reads in the home itself for its language servers and
+/// debug adapters (`configFileSources`) is a session's own file
+/// ([`harness::OMP_USER_LEVEL`]): a server one worker named in
+/// `~/lsp.json` was started by the repo's next chain. Read from the
+/// installed omp, so a name or a kind of config a new omp adds fails
+/// here; without one, omp 19.8.4's names.
+#[test]
+fn every_config_file_omp_reads_in_the_home_is_a_sessions_own() {
+    let names = installed_omp().map_or_else(
+        || {
+            ["lsp", "dap"]
+                .iter()
+                .flat_map(|base| {
+                    ["", "."].iter().flat_map(move |dot| {
+                        ["json", "yaml", "yml"]
+                            .iter()
+                            .map(move |ext| format!("{dot}{base}.{ext}"))
+                    })
+                })
+                .collect()
+        },
+        |omp| omp_home_config_files(&omp).expect("omp's configFileSources reading the home"),
+    );
+    assert!(
+        names.iter().any(|name| name == ".lsp.yml") && names.iter().any(|n| n == "dap.json"),
+        "{names:?}"
+    );
+    let missing: Vec<&String> = names
+        .iter()
+        .filter(|name| {
+            !harness::OMP_USER_LEVEL
+                .iter()
+                .any(|(at, kind)| at == name && *kind == hunter::sandbox::MountKind::File)
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "read by omp in the home, not a session's own: {missing:?}"
+    );
+}
+
+/// With the work root in the operator's home, as a checkout there has it
+/// by default (`~/src/hunter/data`), the directories between `$HOME` and
+/// the job are no part of the repo's home layer: omp walks up from the
+/// tree to `$HOME` for `AGENTS.md`/`CLAUDE.md`, `.omp/agents`, a plugin
+/// registry and `.editorconfig`, and what an earlier chain left there
+/// (here planted in the layer) is not found, nor what a worker leaves
+/// there reaches the repo's next chain; the layer keeps its own, hidden.
+/// The session's own paths ([`harness::OMP_USER_LEVEL`]) and its
+/// read-only `models.yml` are shown as with the work root elsewhere.
+#[test]
+fn a_work_root_in_the_home_keeps_the_way_to_the_job_out_of_the_layer() {
+    let fx = Fixture::in_home("sandbox-in-home");
+    assert!(fx.cfg.work_root.starts_with(fx.home.path()));
+    let layer = hunter::sandbox::home_layer(&fx.cfg.work_root, 1).join("home");
+    plant_user_level(&layer);
+    for file in [
+        "src/AGENTS.md",
+        "src/.omp/agents/task.md",
+        "src/.editorconfig",
+    ] {
+        let path = layer.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "planted\n").unwrap();
+    }
+    let auth = harness::WorkerAuth {
+        models_yml: "providers: {} # the gateway's\n".to_owned(),
+        key_env: "HUNTER_GATEWAY_TOKEN",
+        key: "token",
+        base_url_env: None,
+    };
+    let script = |tag: &str| {
+        session_omp(&format!(
+            r#"{}
+{{ ls -A "$HOME/src"; cat "$PI_CODING_AGENT_DIR/models.yml"; }} > walk
+touch "$HOME/src/{tag}""#,
+            user_level_probe(tag)
+        ))
+    };
+    let seen = |ws: &Workspace| std::fs::read_to_string(ws.tree.join("walk")).unwrap();
+    let first = fx.ws(1, 1);
+
+    fx.bins.script("omp", &script("one"));
+    let res = run_in(&fx, &first, None, Some(&auth));
+    assert_eq!(report(&first), user_level_seen(""), "{}", res.stdout_tail);
+    assert_eq!(
+        seen(&first),
+        "hunter\nproviders: {} # the gateway's\n",
+        "{}",
+        res.stdout_tail
+    );
+
+    let next = fx.ws(1, 2);
+    fx.bins.script("omp", &script("two"));
+    let res = run_in(&fx, &next, None, Some(&auth));
+    assert_eq!(report(&next), user_level_seen(""), "{}", res.stdout_tail);
+    assert_eq!(
+        seen(&next),
+        "hunter\nproviders: {} # the gateway's\n",
+        "nothing of the first chain's on the way: {}",
+        res.stdout_tail
+    );
+    let mut kept: Vec<String> = std::fs::read_dir(layer.join("src"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    kept.sort();
+    assert_eq!(
+        kept,
+        [".editorconfig", ".omp", "AGENTS.md"],
+        "the layer's own"
+    );
+}
+
+/// With the work root in a directory the operator shows the worker
+/// (`sandbox.extraPaths`: `~/src`, copy-on-write, so its upper layer is
+/// the repo's and outlives the job), what omp reads on the way up from
+/// the tree there ([`harness::OMP_WALK_UP`]) is covered: what one chain's
+/// worker writes there (`~/src/AGENTS.md`, `~/src/hunter/.omp/agents`)
+/// is not found by the next, while the directory's own files stay shown.
+#[test]
+fn an_extra_path_holding_the_work_root_keeps_the_walk_up_out_of_the_layer() {
+    let mut fx = Fixture::in_home("sandbox-extra-walk");
+    let src = fx.home.join("src");
+    std::fs::write(src.join("tool"), "operator's tool\n").unwrap();
+    fx.cfg.sandbox_extra_paths = vec![src.clone()];
+    let body = r#"{
+cat "$HOME/src/tool"
+for f in AGENTS.md CLAUDE.md; do
+  [ -e "$HOME/src/$f" ] && { cat "$HOME/src/$f" || echo "$f unreadable"; }
+done
+ls -A "$HOME/src/hunter/.omp" 2>/dev/null
+} > report 2>&1
+echo planted > "$HOME/src/AGENTS.md" 2>/dev/null
+echo planted > "$HOME/src/CLAUDE.md" 2>/dev/null
+mkdir -p "$HOME/src/hunter/.omp/agents" && echo planted > "$HOME/src/hunter/.omp/agents/task.md"
+true"#;
+
+    let first = fx.ws(1, 1);
+    let res = fx.run(&first, body);
+    assert_eq!(report(&first), "operator's tool\n", "{}", res.stdout_tail);
+
+    let next = fx.ws(1, 2);
+    let res = fx.run(&next, body);
+    assert_eq!(
+        report(&next),
+        "operator's tool\n",
+        "nothing of the first chain's on the way up: {}",
+        res.stdout_tail
+    );
+    assert!(
+        !src.join("AGENTS.md").exists(),
+        "the operator's ~/src unchanged"
+    );
+}
+
+/// Where the operator has omp's native modules (`~/.omp/natives`, one of
+/// [`hunter::sandbox::CACHES`]), a session's own `~/.omp` still shows
+/// them, over its own directory, and nothing else of the operator's or
+/// the layer's `~/.omp`.
+#[test]
+fn a_sessions_own_omp_dir_shows_the_operators_native_modules() {
+    let fx = Fixture::new("sandbox-omp-natives");
+    let natives = fx.home.join(".omp/natives");
+    std::fs::create_dir_all(&natives).unwrap();
+    std::fs::write(natives.join("module"), "native\n").unwrap();
+    std::fs::write(fx.home.join(".omp/config.yml"), "operator's\n").unwrap();
+    let layer = hunter::sandbox::home_layer(&fx.cfg.work_root, 1).join("home");
+    std::fs::create_dir_all(layer.join(".omp")).unwrap();
+    std::fs::write(layer.join(".omp/planted"), "planted\n").unwrap();
+    let ws = fx.ws(1, 1);
+
+    let res = fx.run(
+        &ws,
+        r#"{ ls -A "$HOME/.omp"; cat "$HOME/.omp/natives/module"; } > report"#,
+    );
+
+    assert_eq!(report(&ws), "natives\nnative\n", "{}", res.stdout_tail);
+}
+
+/// A worker that moves its agent directory away and puts a symlink to
+/// the operator's home in its place, and moves the home layer's
+/// `~/.omp/agent` away, neither breaks the next worker nor makes the
+/// daemon follow the symlink: the next run of the chain (a resume, which
+/// keeps the directory) and the repo's next chain both get a real agent
+/// directory with the run's read-only `models.yml`, and the operator's
+/// files are untouched.
+#[test]
+fn a_worker_cannot_break_or_redirect_the_next_ones_agent_directory() {
+    let fx = Fixture::new("sandbox-agent-tamper");
+    let models = "providers: {}\n".to_owned();
+    let auth = harness::WorkerAuth {
+        models_yml: models.clone(),
+        key_env: "HUNTER_GATEWAY_TOKEN",
+        key: "token",
+        base_url_env: None,
+    };
+    let probe = r#"{
+test -d "$PI_CODING_AGENT_DIR" && ! test -L "$PI_CODING_AGENT_DIR" && echo real
+cat "$PI_CODING_AGENT_DIR/models.yml"
+ls -A "$PI_CODING_AGENT_DIR" | grep -v '^models.yml$' | grep -v '^user-home$'
+} > report"#;
+    let tamper = format!(
+        r#"{probe}
+mv "$PI_CODING_AGENT_DIR" "$PI_CODING_AGENT_DIR.gone"
+ln -s '{home}' "$PI_CODING_AGENT_DIR"
+mkdir -p "$HOME/.omp/agent" && mv "$HOME/.omp/agent" "$HOME/moved" && ln -s /etc "$HOME/.omp/agent""#,
+        home = fx.home.path().display()
+    );
+    fx.bins.script("omp", &session_omp(&tamper));
+    let first = fx.ws(1, 1);
+    let res = run_in(&fx, &first, None, Some(&auth));
+    let expected = format!("real\n{models}");
+    assert_eq!(report(&first), expected, "{}", res.stdout_tail);
+    assert!(
+        std::fs::symlink_metadata(first.root.join("agent-session"))
+            .unwrap()
+            .is_symlink(),
+        "the worker did replace it"
+    );
+
+    fx.bins.script("omp", &session_omp(probe));
+    let res = run_in(
+        &fx,
+        &first,
+        Some(&first.session.join("s.jsonl")),
+        Some(&auth),
+    );
+    assert_eq!(report(&first), expected, "{}", res.stdout_tail);
+    let next = fx.ws(1, 2);
+    let res = run_in(&fx, &next, None, Some(&auth));
+    assert_eq!(report(&next), expected, "{}", res.stdout_tail);
+    assert!(
+        fx.home.join(".ssh/id_ed25519").exists(),
+        "the operator's files are untouched"
+    );
+}
+
+/// The mount point of the read-only `models.yml` is beneath the agent
+/// directory, which the worker writes; a symlink it leaves there, at
+/// `models.yml` or at the agent directory itself, is never followed on
+/// the host, whatever bwrap version mounts there (before 0.12 bwrap
+/// follows one while it makes a mount point, CVE-2026-87766): the agent
+/// directory a symlink replaced is removed as itself, a symlink at
+/// `models.yml` is replaced by an empty file before the spawn, and the
+/// files they named are untouched. The next run reads the daemon's
+/// `models.yml` either way.
+#[test]
+fn a_workers_symlink_at_models_yml_or_its_agent_directory_is_never_followed() {
+    let fx = Fixture::new("sandbox-models-link");
+    let models = "providers: {}\n".to_owned();
+    let auth = harness::WorkerAuth {
+        models_yml: models.clone(),
+        key_env: "HUNTER_GATEWAY_TOKEN",
+        key: "token",
+        base_url_env: None,
+    };
+    fx.bins.script(
+        "omp",
+        &session_omp(r#"cat "$PI_CODING_AGENT_DIR/models.yml" > report"#),
+    );
+    let ws = fx.ws(1, 1);
+    let res = run_in(&fx, &ws, None, Some(&auth));
+    assert_eq!(report(&ws), models, "{}", res.stdout_tail);
+    let session = ws.session.join("s.jsonl");
+    let agent = ws.root.join("agent-session");
+
+    // At `models.yml` in the agent directory a resume keeps.
+    let secret = fx.home.join(".ssh/id_ed25519");
+    let before = std::fs::read(&secret).unwrap();
+    std::fs::remove_file(agent.join("models.yml")).unwrap();
+    std::os::unix::fs::symlink(&secret, agent.join("models.yml")).unwrap();
+    let res = run_in(&fx, &ws, Some(&session), Some(&auth));
+    assert_eq!(report(&ws), models, "{}", res.stdout_tail);
+    assert_eq!(
+        std::fs::read(&secret).unwrap(),
+        before,
+        "the target untouched"
+    );
+    assert!(
+        std::fs::symlink_metadata(agent.join("models.yml"))
+            .unwrap()
+            .is_file(),
+        "the link was replaced, not followed"
+    );
+
+    // At the agent directory itself.
+    let elsewhere = fx.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::remove_dir_all(&agent).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &agent).unwrap();
+    let res = run_in(&fx, &ws, Some(&session), Some(&auth));
+    assert_eq!(report(&ws), models, "{}", res.stdout_tail);
+    assert!(
+        std::fs::read_dir(&elsewhere).unwrap().next().is_none(),
+        "nothing was made where the link led"
+    );
+    assert!(std::fs::symlink_metadata(&agent).unwrap().is_dir());
 }
 
 /// The home layer is the repo's: kept for its next worker, unseen by
@@ -1014,7 +2750,7 @@ fn a_repos_home_layer_is_mounted_by_one_worker_at_a_time() {
     // real one the host may not have.
     fx.bins.script("omp", "exit 0");
     let held =
-        hunter::sandbox::Sandbox::for_worker(&fx.cfg.work_root, &[], &ws, &build, &[], "omp")
+        hunter::sandbox::Sandbox::for_worker(&fx.cfg.work_root, &[], &ws, &build, &[], "omp", None)
             .unwrap();
 
     let res = fx.run(&fx.ws(1, 2), "exit 0");
@@ -2732,6 +4468,58 @@ echo mine > written
         std::fs::read_to_string(ws.tree.join("written")).unwrap(),
         "mine\n",
         "the worker writes its own tree"
+    );
+}
+
+/// A work root hidden in a directory shown whole (`TEST_SYSTEM_DIRS_ENV`)
+/// still shows a session its own omp files, laid over that hiding: its
+/// `models.yml` and `--config` read as the daemon wrote them, and each of
+/// [`harness::OMP_USER_LEVEL`] is the session's own (in its workspace,
+/// under the hidden root too), empty and writable over what the layer
+/// holds; of the work root only the job's own mount points show (`jobs`,
+/// `repos`), not `worker-omp/` nor the home layers.
+#[test]
+fn a_hidden_work_root_shows_a_session_its_own_omp_files() {
+    let fx = Fixture::new("sandbox-opt-omp");
+    let _system = fx
+        .bins
+        .env(hunter::sandbox::TEST_SYSTEM_DIRS_ENV, &fx.cfg.root);
+    plant_user_level(&hunter::sandbox::home_layer(&fx.cfg.work_root, 1).join("home"));
+    let ws = fx.ws(1, 1);
+    let probe = user_level_probe("mine");
+    fx.bins.script(
+        "omp",
+        &format!(
+            r#"{probe}
+{{
+for a in "$@"; do case "$a" in --config=*) grep -c . "${{a#--config=}}" >/dev/null && echo config;; esac; done
+cat "$PI_CODING_AGENT_DIR/models.yml"
+ls -A '{root}'
+}} > shown"#,
+            root = fx.cfg.work_root.display(),
+        ),
+    );
+    let auth = harness::WorkerAuth {
+        models_yml: "providers: {} # the gateway's\n".to_owned(),
+        key_env: "HUNTER_GATEWAY_TOKEN",
+        key: "token",
+        base_url_env: None,
+    };
+
+    let res = run_in(&fx, &ws, None, Some(&auth));
+
+    assert_eq!(report(&ws), user_level_seen(""), "{}", res.stdout_tail);
+    assert_eq!(
+        std::fs::read_to_string(ws.tree.join("shown")).unwrap(),
+        "config\nproviders: {} # the gateway's\njobs\nrepos\n",
+        "{}",
+        res.stdout_tail
+    );
+    let own = ws.root.join("agent-session/user-home");
+    assert_eq!(
+        std::fs::read_to_string(own.join(".env")).unwrap(),
+        "mine\n",
+        "written to the session's own"
     );
 }
 

@@ -176,6 +176,7 @@ fn suspended_at(tree: &std::path::Path) -> RunResult {
         exit_code: None,
         killed_reason: Some("cap".to_owned()),
         tokens_new: 30_000,
+        tokens_worked: 30_000,
         calls: 3,
         session_file: Some(session.to_string_lossy().into_owned()),
         duration_s: 1.0,
@@ -1693,6 +1694,7 @@ async fn a_worker_that_never_reached_its_provider_keeps_the_checkpoint() {
     let unmetered = ScriptedBackend::new(|_| RunResult {
         exit_code: Some(1),
         tokens_new: 0,
+        tokens_worked: 0,
         session_file: None,
         ..support::done()
     })
