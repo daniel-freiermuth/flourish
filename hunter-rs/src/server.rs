@@ -1807,12 +1807,19 @@ async fn reap_in(
     // for the id, not whatever path the row names: a row an operator
     // pointed elsewhere (migration 007 kept such paths) names their own
     // checkout, which deleting the repo must not destroy. The permit is
-    // keyed by the id either way, so it covers this directory too.
+    // keyed by the id either way, so it covers this directory too. The
+    // repo's sandbox home layer (`crate::sandbox`) goes with it.
     let dir = Store::repo_dir(repos_dir, rid);
+    let layer = repos_dir
+        .parent()
+        .map(|work_root| crate::sandbox::home_layer(work_root, rid));
     let removed = permit
-        .blocking(move |_| match std::fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
+        .blocking(move |_| {
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+            layer.map_or(Ok(()), |layer| crate::sandbox::remove_layer(&layer))
         })
         .await
         .map_err(std::io::Error::other)?;

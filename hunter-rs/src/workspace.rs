@@ -69,6 +69,16 @@ pub struct Workspace {
     pub session: PathBuf,
     /// The repo clone `tree` is a worktree of.
     pub clone: PathBuf,
+    /// Files outside `root` this run's worker writes, all in one
+    /// directory (`<work_root>/out`): its sandbox shows it these and no
+    /// other file there (`crate::sandbox`). Empty unless the job names
+    /// some ([`Self::writing`]).
+    pub outputs: Vec<PathBuf>,
+    /// The repo whose clone it is, when the workspace was named from its
+    /// clone's permit ([`Self::in_clone`], [`Self::of_repo`]): what keys
+    /// the sandbox home layer a worker here gets (`crate::sandbox`), so
+    /// only a workspace that knows it can run a worker.
+    pub repo_id: Option<i64>,
 }
 
 impl Workspace {
@@ -80,7 +90,25 @@ impl Workspace {
             session: root.join("session"),
             root,
             clone: clone.to_owned(),
+            outputs: Vec::new(),
+            repo_id: None,
         }
+    }
+
+    /// This workspace, of repo `repo_id`'s clone ([`Self::repo_id`]).
+    #[must_use]
+    pub const fn of_repo(mut self, repo_id: i64) -> Self {
+        self.repo_id = Some(repo_id);
+        self
+    }
+
+    /// This workspace, for a run whose worker also writes `output`, a
+    /// file outside it ([`Self::outputs`]).
+    #[must_use]
+    pub fn writing(&self, output: PathBuf) -> Self {
+        let mut ws = self.clone();
+        ws.outputs.push(output);
+        ws
     }
 
     /// Chain `origin_id`'s workspace in `clone`: how every function that
@@ -88,7 +116,7 @@ impl Workspace {
     /// under, so the tree they change and the clone they hold are one by
     /// construction.
     pub fn in_clone(work_root: &Path, clone: &CloneRef, origin_id: i64) -> Self {
-        Self::for_chain(work_root, clone.dir(), origin_id)
+        Self::for_chain(work_root, clone.dir(), origin_id).of_repo(clone.repo_id())
     }
 
     /// The per-repo cargo build cache a worker compiles into.
@@ -473,6 +501,16 @@ fn stray_tree_branches(hold: &CloneHold, work_root: &Path) -> Vec<i64> {
 /// either way. `clone` is `None` for a chain whose repo is gone: there is
 /// no registration left to remove, only the directory.
 fn release_tree(clone: Option<&CloneHold>, tree: &Path) {
+    // The chain's `/tmp` goes with its tree: each run clears it, and a run
+    // cut short by a dead daemon leaves it to this.
+    if let Some(root) = tree.parent()
+        && let Err(e) = crate::sandbox::clear_scratch(root)
+    {
+        tracing::warn!(
+            "clearing {}: {e}",
+            crate::sandbox::scratch_dir(root).display()
+        );
+    }
     // Git only when the clone is really there: `git -C <missing>` fails,
     // and nothing would be left to prune.
     let clone = clone.filter(|p| p.clone_dir().is_dir());
@@ -765,11 +803,15 @@ pub struct SweepReport {
 ///     sweep before it stops, and each clone may take minutes. Everything
 ///     in a clone that git does not track is cache: cargo's `target/`
 ///     (every worker compiles into it, see [`Workspace::build_cache`]),
-///     Gradle's `.gradle/` and `build/`, whatever the next tool leaves.
-///     When it takes more than the cap on disk, `git clean -ffdx` removes
-///     all of it (tracked files are untouched, and so is a legacy
-///     `NOTES.md` the notes migration left behind), and the next build starts
-///     cold. Only the daemon's own clones (`<work_root>/repos/repo-<id>`),
+///     Gradle's `.gradle/` and `build/`, whatever the next tool leaves;
+///     and so is the repo's sandbox home layer
+///     (`<work_root>/homes/repo-<id>`, `crate::sandbox`), what its
+///     workers left in their home and the caches overlaid on it. When
+///     the two take more than the cap on disk together, `git clean
+///     -ffdx` removes all of the clone's (tracked files are untouched,
+///     and so is a legacy `NOTES.md` the notes migration left behind),
+///     the layer goes, and the next build starts cold. Only the daemon's
+///     own clones (`<work_root>/repos/repo-<id>`),
 ///     never a repo row's path naming the operator's checkout; and never
 ///     while a chain of the repo holds a [`TreeLease`], since its worker
 ///     may be building into the clone. The lease is taken under the same
@@ -1032,11 +1074,13 @@ async fn prune_clones_and_scans(
         // Under the permit, as every chain lease is taken.
         let cap = caches
             .filter(|caches| {
-                !*caches.shutdown.borrow()
-                    && own_clone(&repos_dir, repo_id, permit.clone_dir())
-                    && store.clones().repo_chain_leases(repo_id) == 0
+                !*caches.shutdown.borrow() && store.clones().repo_chain_leases(repo_id) == 0
             })
             .map(|caches| caches.bytes);
+        // A repo row naming the operator's own checkout has its untracked
+        // files left alone, but its home layer is hunter's and capped.
+        let own = own_clone(&repos_dir, repo_id, permit.clone_dir());
+        let layer = crate::sandbox::home_layer(work_root, repo_id);
         let root = work_root.to_owned();
         let (cleared, strays) = permit
             .blocking(move |hold| {
@@ -1048,7 +1092,10 @@ async fn prune_clones_and_scans(
                 }
                 prune_worktrees(hold);
                 let strays = stray_tree_branches(hold, &root);
-                (cap.and_then(|cap| clear_build_caches(hold, cap)), strays)
+                (
+                    cap.and_then(|cap| clear_build_caches(hold, cap, own, &layer)),
+                    strays,
+                )
             })
             .await?;
         if let Some(bytes) = cleared {
@@ -1093,9 +1140,10 @@ async fn prune_clones_and_scans(
 }
 
 /// Step (f) of [`sweep`] in the held clone: when what git does not track
-/// there takes more than `cap_bytes` on disk, `git clean -ffdx` it all.
-/// The bytes cleared, or `None` when the clone was within the cap or the
-/// step failed (logged).
+/// there (only in the daemon's `own` clone) and the repo's home `layer`
+/// take more than `cap_bytes` on disk together, `git clean -ffdx` the
+/// clone (only an own one) and remove the layer. The bytes cleared, or
+/// `None` when within the cap or the step failed (logged).
 ///
 /// `ls-files --others` without `--exclude-standard` lists ignored files
 /// too, and `--directory` names a wholly untracked directory once instead
@@ -1107,46 +1155,65 @@ async fn prune_clones_and_scans(
 /// `server::migrate_repo_notes` leaves in place whenever it cannot move it
 /// safely. It is neither counted nor cleared: the same anchored pattern
 /// goes to `ls-files --exclude` and to `clean -e`, which `-x` still obeys.
-fn clear_build_caches(hold: &CloneHold, cap_bytes: u64) -> Option<u64> {
+fn clear_build_caches(hold: &CloneHold, cap_bytes: u64, own: bool, layer: &Path) -> Option<u64> {
     let clone = hold.clone_dir();
     let keep = format!("/{}", Store::LEGACY_NOTES);
-    let (rc, out) = hold.git(
-        &[
-            "ls-files",
-            "-z",
-            "--others",
-            "--directory",
-            &format!("--exclude={keep}"),
-        ],
-        GIT_TIMEOUT_S,
-    );
-    if rc != 0 {
-        tracing::warn!(
-            "sweep: {}: listing untracked files: {}",
-            clone.display(),
-            crate::util::tail(&out, 300)
+    let out = if own {
+        let (rc, out) = hold.git(
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--directory",
+                &format!("--exclude={keep}"),
+            ],
+            GIT_TIMEOUT_S,
         );
-        return None;
-    }
+        if rc != 0 {
+            tracing::warn!(
+                "sweep: {}: listing untracked files: {}",
+                clone.display(),
+                crate::util::tail(&out, 300)
+            );
+            return None;
+        }
+        out
+    } else {
+        String::new()
+    };
     // Every entry ends in a NUL; what follows the last one is stderr,
     // which the output carries after stdout.
     let mut entries: Vec<&str> = out.split('\0').collect();
     entries.pop();
-    let size = allocated_bytes(entries.iter().map(|e| clone.join(e)));
+    let size = allocated_bytes(
+        entries
+            .iter()
+            .map(|e| clone.join(e))
+            .chain(std::iter::once(layer.to_owned())),
+    );
     if size <= cap_bytes {
         return None;
     }
-    let (rc, out) = hold.git(&["clean", "-ffdxq", "-e", &keep], CLEAN_TIMEOUT_S);
-    if rc != 0 {
-        tracing::warn!(
-            "sweep: {}: clearing {size} bytes of build caches: {}",
-            clone.display(),
-            crate::util::tail(&out, 300)
-        );
+    if own {
+        let (rc, out) = hold.git(&["clean", "-ffdxq", "-e", &keep], CLEAN_TIMEOUT_S);
+        if rc != 0 {
+            tracing::warn!(
+                "sweep: {}: clearing {size} bytes of build caches: {}",
+                clone.display(),
+                crate::util::tail(&out, 300)
+            );
+            return None;
+        }
+    }
+    // No worker has it mounted: none runs without a chain lease, and the
+    // step runs only while the repo has none.
+    if let Err(e) = crate::sandbox::remove_layer(layer) {
+        tracing::warn!("sweep: removing the home layer {}: {e}", layer.display());
         return None;
     }
     tracing::info!(
-        "sweep: repo {}: cleared {size} bytes of untracked build caches (cap {cap_bytes} bytes)",
+        "sweep: repo {}: cleared {size} bytes of untracked build caches and its home layer \
+         (cap {cap_bytes} bytes)",
         hold.repo_id()
     );
     Some(size)

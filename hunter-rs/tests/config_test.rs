@@ -529,3 +529,19 @@ fn provider_hosts_that_are_not_host_names_are_rejected() {
         assert!(msg.contains("backend.providerHosts"), "{bad}: {msg}");
     }
 }
+
+/// The startup hint names the configured models a sandboxed omp may
+/// resolve differently (a short name, no version in the id) and none
+/// with a version.
+#[test]
+fn short_model_names_are_the_ones_without_a_version() {
+    let dir = TempDir::new("cfg-short-models");
+    let cfg = load(
+        &dir,
+        r#"{"models": {"default": "anthropic/opus", "smol": "anthropic/claude-haiku-4-5",
+            "hunt": "anthropic/claude-opus-5-5", "fix": "sonnet"}}"#,
+    )
+    .unwrap();
+
+    assert_eq!(cfg.short_model_names(), ["anthropic/opus", "sonnet"]);
+}

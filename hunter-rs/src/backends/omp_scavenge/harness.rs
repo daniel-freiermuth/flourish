@@ -372,8 +372,11 @@ pub struct WorkerAuth<'a> {
 /// no token bound — the ramp found no ceiling to impose — and `max_wall_s`
 /// is then the only thing that stops a worker that will not stop itself.
 ///
-/// `ws` is the chain's workspace: the worker runs in `ws.tree` and omp
-/// writes its transcript into `ws.session`, which the harness meters.
+/// `ws` is the chain's workspace: the worker runs in `ws.tree`, in its
+/// sandbox (`crate::sandbox`), which shows it the workspace and
+/// `ws.outputs`, and omp writes its transcript into `ws.session`, which
+/// the harness meters. A sandbox that cannot be prepared fails the run
+/// as a spawn error does (exit 127, nothing started).
 ///
 /// `resume_from` is the session file of an earlier attempt to continue,
 /// inside `ws.session`. `None` starts cold in that (empty) directory.
@@ -503,14 +506,58 @@ pub fn run_worker(
         };
     }
 
-    // Build command: [omp_bin, "-p", prompt] + optional flags
-    let mut cmd = crate::child::command(&cfg.omp_bin);
-    // A daemon killed outright stops the spender at least: omp gets
-    // SIGTERM. This thread spawns it and returns only after waiting for
-    // it (every way out of the loop below ends with `kill_tree` or the
-    // wait after it; an unwind drops the running `Child`, which kills
-    // it), so the signal never comes mid-run. What omp started stays in
-    // its cgroup for the operator (or systemd) to end.
+    // Every chain builds in a fresh tree, so a tree-local `target/` would
+    // start every chain with a full cold compile inside its wall-clock
+    // limit, and cost up to a gigabyte of disk per live chain. Point cargo
+    // at the clone's own warm `target/` instead (`Workspace::build_cache`).
+    // It grows with every build of every chain; the sweep clears it, with
+    // the clone's other untracked files, once they pass `repoCacheCapGiB`
+    // (`workspace::sweep` step f).
+    // Set for every repo: an unused variable costs a non-Rust worker
+    // nothing, and detecting the language would be a second guess at what
+    // the worker will build. An operator who exported their own (absolute)
+    // for the daemon keeps it — it is not in the allowlist below, so it is
+    // passed through here rather than inherited — and the sandbox shows
+    // it read-write.
+    let build_cache = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .filter(|own| own.is_absolute())
+        .unwrap_or_else(|| ws.build_cache());
+    // The worker runs in its sandbox (`crate::sandbox`), which this keeps
+    // prepared -- its home layer claimed, its outputs staged -- until the
+    // run is over: declared before the worker, so dropped after it.
+    let sandbox = match crate::sandbox::Sandbox::for_worker(
+        &cfg.work_root,
+        ws,
+        &build_cache,
+        &cfg.sandbox_extra_paths,
+        &cfg.omp_bin,
+    )
+    .and_then(|sandbox| sandbox.command().map(|cmd| (sandbox, cmd)))
+    {
+        Ok(made) => made,
+        Err(e) => {
+            return RunResult {
+                exit_code: Some(127),
+                killed_reason: None,
+                tokens_new: 0,
+                calls: 0,
+                session_file: None,
+                // No worker ran, as for the other failures before the spawn.
+                duration_s: 0.0,
+                stdout_tail: format!("spawn error: {e}"),
+                usage_delta: None,
+            };
+        }
+    };
+    let (_sandbox, mut cmd) = sandbox;
+    // A daemon killed outright stops the spender at least: bwrap, and
+    // with it omp, gets SIGKILL. This thread spawns it and returns only
+    // after waiting for it (every way out of the loop below ends with
+    // `kill_tree` or the wait after it; an unwind drops the running
+    // `Child`, which kills it), so the signal never comes mid-run. What
+    // omp started stays in its cgroup for the operator (or systemd) to
+    // end.
     cmd.die_with_spawner();
     cmd.arg("-p").arg(prompt);
     cmd.arg(format!("--session-dir={}", run_dir.display()));
@@ -555,20 +602,10 @@ pub fn run_worker(
     // Build a minimal env so the worker doesn't inherit the full daemon env
     // (especially ANTHROPIC_ API keys/tokens). The gateway's endpoint is
     // the one provider variable a worker gets, and only through `auth`.
-    let allowlist: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "LANG",
-        "LC_ALL",
-        "TERM",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "SSH_AUTH_SOCK",
-    ];
-    let allowed_prefixes: &[&str] = &["OMP_", "XDG_"];
+    // `HOME` and the temporary directory are the sandbox's, set inside
+    // it; there is no ssh agent and no runtime directory to name.
+    let allowlist: &[&str] = &["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM"];
+    let allowed_prefixes: &[&str] = &["OMP_"];
     cmd.env_clear();
     for (k, v) in std::env::vars() {
         if allowlist.contains(&k.as_str()) || allowed_prefixes.iter().any(|p| k.starts_with(p)) {
@@ -578,22 +615,7 @@ pub fn run_worker(
     if let Some(auth) = auth {
         cmd.env(auth.base_url_env, &auth.base_url);
     }
-    // Every chain builds in a fresh tree, so a tree-local `target/` would
-    // start every chain with a full cold compile inside its wall-clock
-    // limit, and cost up to a gigabyte of disk per live chain. Point cargo
-    // at the clone's own warm `target/` instead (`Workspace::build_cache`).
-    // It grows with every build of every chain; the sweep clears it, with
-    // the clone's other untracked files, once they pass `repoCacheCapGiB`
-    // (`workspace::sweep` step f).
-    // Set for every repo: an unused variable costs a non-Rust worker
-    // nothing, and detecting the language would be a second guess at what
-    // the worker will build. An operator who exported their own for the
-    // daemon keeps it — it is not in the allowlist above, so it is passed
-    // through here rather than inherited.
-    match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(own) => cmd.env("CARGO_TARGET_DIR", own),
-        None => cmd.env("CARGO_TARGET_DIR", ws.build_cache()),
-    };
+    cmd.env("CARGO_TARGET_DIR", &build_cache);
     // Explicitly null, never inherited: omp reads a piped stdin as extra
     // prompt text and blocks on EOF before it initialises the session --
     // "Reading prompt from piped stdin (waiting for EOF)". A worker that

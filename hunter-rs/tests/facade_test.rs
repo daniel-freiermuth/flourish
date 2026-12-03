@@ -2160,7 +2160,8 @@ async fn run_reports_how_far_the_long_window_moved_during_the_job() {
     let mut config = cfg_with(1800.0, omp.to_str().unwrap());
     config.work_root = dir.subdir("work-root");
     config.poll_s = 0.02;
-    let ws = hunter::workspace::Workspace::for_chain(&config.work_root, &dir.subdir("clone"), 1);
+    let ws = hunter::workspace::Workspace::for_chain(&config.work_root, &dir.subdir("clone"), 1)
+        .of_repo(1);
     std::fs::create_dir_all(&ws.tree).unwrap();
     let b = OmpScavengeBackend {
         cfg: config,
@@ -2204,7 +2205,8 @@ async fn dropping_a_run_kills_its_worker() {
     let mut config = cfg_with(1800.0, omp.to_str().unwrap());
     config.work_root = dir.subdir("work-root");
     config.poll_s = 0.02;
-    let ws = hunter::workspace::Workspace::for_chain(&config.work_root, &dir.subdir("clone"), 1);
+    let ws = hunter::workspace::Workspace::for_chain(&config.work_root, &dir.subdir("clone"), 1)
+        .of_repo(1);
     std::fs::create_dir_all(&ws.tree).unwrap();
     let b = make_backend_with(FakeLedger::new(0, 0), config, FakeProber::new(0));
     let started = async {
