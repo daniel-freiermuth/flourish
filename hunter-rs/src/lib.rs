@@ -25,4 +25,5 @@ pub mod transition;
 pub mod trees;
 pub mod types;
 pub mod util;
+pub mod worker_files;
 pub mod workspace;

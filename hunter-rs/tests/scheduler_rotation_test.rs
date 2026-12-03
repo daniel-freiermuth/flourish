@@ -1536,9 +1536,10 @@ async fn other_failures_and_holds_leave_a_repos_findings_offered() {
     assert!(offered().await, "a hold of another kind");
 }
 
-/// A directory where the repo's clone belongs that is no clone of it:
-/// the repo's sync fails with a clear error and the directory is kept as
-/// it is; no worker starts.
+/// A directory where the repo's clone belongs that is no clone of it (no
+/// `.git` of its own): the repo's sync fails as a clone not reset, with a
+/// clear error, no git runs there, and the directory is kept as it is; no
+/// worker starts.
 #[tokio::test]
 async fn a_directory_in_the_clones_place_that_is_no_clone_is_refused_and_kept() {
     let (dir, store, cfg) = two_hunts_due("rotation-not-a-clone").await;
@@ -1556,14 +1557,14 @@ async fn a_directory_in_the_clones_place_that_is_no_clone_is_refused_and_kept() 
     );
     assert_eq!(
         streak(&store, 1, RepoWorkKind::Sync).await,
-        (1, Some("origin mismatch".to_owned()))
+        (1, Some("clone not reset".to_owned()))
     );
     let events = store.recent_events(100).await.unwrap();
     assert!(
         events.iter().any(|e| e.kind == "error"
-            && e.message.contains("origin is unreadable")
+            && e.message.contains("clone not reset: ")
             && e.message
-                .contains("refusing to work in a clone of a different repository")),
+                .contains("hunter runs no git there until its git directory is reset")),
         "{events:?}"
     );
     assert_eq!(

@@ -195,3 +195,40 @@ fn a_notes_file_git_cannot_classify_is_left_alone() {
     assert!(clone_dir.join("NOTES.md").is_file());
     assert!(!Store::notes_path(work_root, 6).exists());
 }
+
+/// Once the daemon has said at startup that it resets every clone first
+/// (`clones::await_resets`), the notes' migration runs no git in a clone
+/// it has not reset yet: a `core.fsmonitor` a worker of an earlier version
+/// left in a clone that tracks its `NOTES.md` never runs as the operator,
+/// whichever startup step comes first, and the file stays.
+#[test]
+fn no_git_runs_in_a_clone_before_its_reset() {
+    let dir = TempDir::new("notes-before-reset");
+    let work_root: &Path = dir.path();
+    let clone_dir = clone_at(work_root, 4);
+    std::fs::write(clone_dir.join("NOTES.md"), "the project's own\n").unwrap();
+    git(&clone_dir, &["add", "NOTES.md"]);
+    git(&clone_dir, &["commit", "-qm", "notes"]);
+    let marker = work_root.join("fsmonitor-ran");
+    let monitor = work_root.join("fsmonitor");
+    std::fs::write(
+        &monitor,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &monitor,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    git(
+        &clone_dir,
+        &["config", "core.fsmonitor", monitor.to_str().unwrap()],
+    );
+    hunter::clones::await_resets(&work_root.join("repos"));
+
+    assert_eq!(hunter::server::migrate_repo_notes(work_root), 0);
+
+    assert!(!marker.exists(), "the clone's fsmonitor ran");
+    assert!(clone_dir.join("NOTES.md").is_file());
+}

@@ -1046,11 +1046,7 @@ async fn a_starting_daemon_serves_before_its_sweep_caps_build_caches() {
     let bins = daemon_bins("daemon-cache-cap");
     bins.omp("echo 'fake omp: no usage data here' >&2\nexit 1");
     let _home = bins.env("HOME", dir.path());
-    let real_git = std::process::Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real_git = String::from_utf8(real_git.stdout).unwrap();
+    let real_git = support::real_git();
     let release = dir.join("release-git");
     // Bounded, so a failing test's daemon does not wait on forever.
     bins.script(
@@ -1058,7 +1054,7 @@ async fn a_starting_daemon_serves_before_its_sweep_caps_build_caches() {
         &format!(
             "case \" $* \" in *' --others '*) for _ in $(seq 1 900); do [ -f '{}' ] && break; sleep 0.05; done ;; esac\nexec '{}' \"$@\"",
             release.display(),
-            real_git.trim()
+            real_git
         ),
     );
     let mut cfg = support::load_config(dir.path());
