@@ -349,6 +349,35 @@ async fn a_verdict_reconfirmed_by_a_scan_is_not_rechecked_again() {
     assert_eq!(still.status, FindingStatus::Rejected);
 }
 
+/// The same reconfirmation, written by a worker in the real sandbox: the
+/// reconfirmation file beside the findings file is one of the run's
+/// declared outputs, so it reaches the daemon and moves the anchor. The
+/// sandbox shows a worker no other file of `<work_root>/out`.
+#[tokio::test]
+async fn a_reconfirmation_written_in_the_sandbox_is_applied() {
+    let f = fixture("supp-reconfirmed-sandbox").await;
+    let fid = f.queued_bug("alpha:src/lib.rs:phantom").await;
+    decline_phantom(&f, fid).await;
+    f.push("src/plot.rs", "// still drops the first bin, reworded\n");
+    let rechecked_at = f.origin_tip();
+    let bins = support::FakeBins::acquire("supp-reconfirmed-sandbox");
+    bins.omp(
+        r#"out=$(printf '%s\n' "$2" | sed -n 's/^-> //p')
+echo '[]' > "$out"
+echo '[{"fingerprint": "alpha:src/lib.rs:phantom", "holds_while": "still dropped"}]' > "${out%.json}.reconfirmed.json"
+exit 0"#,
+    );
+    let worker = ScriptedBackend::new(|_| done()).in_sandbox(f.cfg.clone());
+
+    f.hunt_with(&worker).await;
+
+    assert_eq!(
+        f.store.verdict_anchor(fid).await.unwrap().map(|a| a.sha),
+        Some(rechecked_at),
+        "the reconfirmation reached the daemon"
+    );
+}
+
 /// A reconfirmation file the scan wrote in the wrong shape, or one that
 /// cannot be read at all, moves nothing and says so in the event log:
 /// otherwise every CHANGED entry is re-checked again next scan with no

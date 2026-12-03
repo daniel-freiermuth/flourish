@@ -176,6 +176,69 @@ async fn wait_until<F, Fut>(
     }
 }
 
+/// Without a worker sandbox that works here the daemon does not start: a
+/// bwrap that cannot make its namespaces fails startup, saying what bwrap
+/// said, and nothing serves.
+#[test]
+fn the_daemon_refuses_to_start_without_a_working_sandbox() {
+    let bins = daemon_bins("daemon-no-sandbox");
+    bins.omp("exit 0");
+    bins.fail(
+        "bwrap",
+        1,
+        "bwrap: No permissions to create a new namespace",
+    );
+    let root = TempDir::new("daemon-no-sandbox-root");
+    let _home = bins.env("HOME", root.path());
+    let port = free_port();
+    std::fs::write(
+        root.join("config.json"),
+        format!(r#"{{"ompBin": "omp", {MODELS}, "serve": {{"port": {port}}}}}"#),
+    )
+    .unwrap();
+    let mut cfg = support::load_config(root.path());
+    support::healthy_auth(&mut cfg);
+
+    let err = spawn_daemon(cfg).join().unwrap().unwrap_err();
+
+    let said = format!("{err:#}");
+    assert!(said.contains("cannot start a worker sandbox"), "{said}");
+    assert!(
+        said.contains("No permissions to create a new namespace"),
+        "{said}"
+    );
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+/// A provider the auth gateway does not serve yet is refused at start:
+/// its sandboxed workers would have no login to reach it with.
+#[test]
+fn the_daemon_refuses_a_provider_its_sandboxed_workers_cannot_reach() {
+    let bins = daemon_bins("daemon-provider");
+    bins.omp("exit 0");
+    for provider in ["openai-codex", "github-copilot"] {
+        let root = TempDir::new(&format!("daemon-{provider}-root"));
+        let port = free_port();
+        std::fs::write(
+            root.join("config.json"),
+            format!(
+                r#"{{"ompBin": "omp", {MODELS}, "backend": {{"llmProvider": "{provider}"}}, "serve": {{"port": {port}}}}}"#
+            ),
+        )
+        .unwrap();
+        let cfg = support::load_config(root.path());
+
+        let err = spawn_daemon(cfg).join().unwrap().unwrap_err();
+
+        let said = format!("{err:#}");
+        assert!(
+            said.contains(&format!("{provider:?} is not supported yet")),
+            "{said}"
+        );
+        assert!(said.contains("auth gateway"), "{said}");
+    }
+}
+
 #[tokio::test]
 async fn a_paused_daemon_reports_it_and_stops_on_sigterm() {
     a_paused_daemon_stops_on(nix::sys::signal::Signal::SIGTERM).await;
@@ -1329,11 +1392,15 @@ async fn a_daemon_started_with_sighup_ignored_runs_on_through_a_hangup() {
     let root = TempDir::new("daemon-nohup-root");
     let _home = bins.env("HOME", root.path());
     let port = free_port();
-    // No auth gateway to stand up: a provider that runs none.
+    // Anthropic, the one provider a sandboxed worker can reach, through
+    // fake auth ports that answer.
+    let clients =
+        hunter::backends::omp_scavenge::gateway::AuthGateway::clients_file(&root.join("data"));
+    let (broker, gateway) = (support::fake_broker(), support::fake_gateway(clients));
     std::fs::write(
         root.join("config.json"),
         format!(
-            r#"{{"ompBin": "omp", {MODELS}, "backend": {{"llmProvider": "openai-codex"}}, "serve": {{"port": {port}}}}}"#
+            r#"{{"ompBin": "omp", {MODELS}, "authGateway": {{"brokerPort": {broker}, "gatewayPort": {gateway}}}, "serve": {{"port": {port}}}}}"#
         ),
     )
     .unwrap();

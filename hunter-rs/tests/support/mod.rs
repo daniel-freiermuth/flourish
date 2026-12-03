@@ -39,12 +39,32 @@ use sqlx::sqlite::SqliteConnectOptions;
 // ---------------------------------------------------------------------------
 
 /// A scratch directory removed on drop, panic or not.
+///
+/// Shown read-write to every sandboxed worker started from now on, in
+/// this process or a daemon it starts ([`hunter::sandbox::TEST_BINDS_ENV`]):
+/// the tests' scripted programs log and read their fixtures here. A test
+/// of what a worker must NOT see makes its directories
+/// [`TempDir::hidden`].
 pub struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
     pub fn new(label: &str) -> Self {
+        let dir = Self::hidden(label);
+        let mut shown: Vec<PathBuf> = std::env::var_os(hunter::sandbox::TEST_BINDS_ENV)
+            .map_or_else(Vec::new, |v| std::env::split_paths(&v).collect());
+        shown.push(dir.path.clone());
+        let joined = std::env::join_paths(shown).expect("join sandbox binds");
+        // SAFETY: the suite runs one test per process (nextest only, see
+        // `require_process_isolation`); a test makes its directories
+        // before it starts anything that reads the environment.
+        unsafe { std::env::set_var(hunter::sandbox::TEST_BINDS_ENV, joined) };
+        dir
+    }
+
+    /// A scratch directory no sandboxed worker sees.
+    pub fn hidden(label: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -75,7 +95,9 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        // A sandboxed worker's home layer holds overlay work directories
+        // mode 000, which a plain `remove_dir_all` cannot enter.
+        let _ = hunter::sandbox::remove_layer(&self.path);
     }
 }
 
@@ -140,6 +162,7 @@ pub fn test_config(root: &Path) -> hunter::config::Config {
         provider_hosts: None,
         network_gate: false,
         auth_gateway: hunter::config::AuthGatewayConfig::default(),
+        sandbox_extra_paths: Vec::new(),
         hunt_max_wall_s: 1800,
         hunt_max_findings: 8,
         hunt_rehunt_days: 90,
@@ -709,6 +732,9 @@ pub struct ScriptedBackend {
     /// Why workers get no credentials (`Backend::auth_unavailable`),
     /// [`ScriptedBackend::auth_down`].
     auth_down: Option<String>,
+    /// Run the scripted `omp` on `PATH` in the real worker sandbox under
+    /// this config ([`ScriptedBackend::in_sandbox`]) before the closure.
+    sandbox: Option<hunter::config::Config>,
 }
 
 impl ScriptedBackend {
@@ -740,6 +766,7 @@ impl ScriptedBackend {
             on_decide: None,
             usage_delta: None,
             auth_down: None,
+            sandbox: None,
         }
     }
 
@@ -748,6 +775,18 @@ impl ScriptedBackend {
     #[must_use]
     pub fn denying_above(mut self, tokens: i64) -> Self {
         self.deny_above = Some(tokens);
+        self
+    }
+
+    /// First run the scripted `omp` (on `PATH`, [`FakeBins::omp`]) as the
+    /// worker, in the real sandbox under `cfg` (`harness::run_worker`), so
+    /// what it writes reaches the daemon only as the sandbox lets it; then
+    /// the closure, whose result is the run's when the worker exited 0
+    /// (the scripted worker writes no ledger: metering is not under test
+    /// here). Otherwise the worker's own result.
+    #[must_use]
+    pub fn in_sandbox(mut self, cfg: hunter::config::Config) -> Self {
+        self.sandbox = Some(cfg);
         self
     }
 
@@ -953,6 +992,22 @@ impl Backend for ScriptedBackend {
             // chain reaches the operator or only the outermost message.
             return Err(anyhow::anyhow!("test: the blocking task panicked")
                 .context("test: the backend failed before the worker ran"));
+        }
+        if let Some(cfg) = &self.sandbox {
+            let worker = hunter::backends::omp_scavenge::harness::run_worker(
+                cfg,
+                ws,
+                prompt,
+                cap_tokens,
+                max_wall_s,
+                None,
+                resume_from,
+                None,
+                &hunter::child::Leash::default(),
+            );
+            if worker.exit_code != Some(0) {
+                return Ok(worker);
+            }
         }
         let mut result = (self.run)(&run);
         if self.usage_delta.is_some() {

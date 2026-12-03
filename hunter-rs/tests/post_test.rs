@@ -1340,6 +1340,37 @@ async fn a_reclaimed_id_is_never_reissued() {
     );
 }
 
+/// Deleting a repo deletes its sandbox home layer with its clone, overlay
+/// work directories (mode 000) included.
+#[tokio::test]
+async fn a_reaped_repo_takes_its_home_layer_along() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let state = test_state().await;
+    let (status, body) = post(
+        &state,
+        "/api/repos",
+        json!({ "name": "layered", "url": "https://example.com/l.git" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let rid = body["repo"]["id"].as_i64().unwrap();
+    let layer = hunter::sandbox::home_layer(&state.config.work_root, rid);
+    let work = layer.join("overlays/.rustup/work/work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (status, _) = post(&state, "/api/repo/delete", json!({ "id": rid })).await;
+    assert_eq!(status, StatusCode::OK);
+    hunter::server::reap_deleted_repos(
+        &support::admin(&state.store),
+        &state.config.work_root,
+        &state.repo_notes,
+    )
+    .await;
+
+    assert!(!layer.exists(), "{} survived the repo", layer.display());
+}
+
 /// Changing a repo's URL must not strand its clone.
 ///
 /// `sync_repo` refuses to work in a directory whose origin is not the
