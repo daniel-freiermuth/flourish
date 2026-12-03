@@ -33,8 +33,8 @@ use serde_json::Value;
 use support::{FakeBins, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The worker model every config here names: an anthropic config needs
-/// one (`Config::load`).
+/// The worker model every config here names: every config needs one
+/// (`Config::load`).
 const MODELS: &str = r#""models": {"default": "test-model"}"#;
 
 /// A port for a daemon under test to listen on, free now on 127.0.0.1
@@ -208,35 +208,6 @@ fn the_daemon_refuses_to_start_without_a_working_sandbox() {
         "{said}"
     );
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
-}
-
-/// A provider the auth gateway does not serve yet is refused at start:
-/// its sandboxed workers would have no login to reach it with.
-#[test]
-fn the_daemon_refuses_a_provider_its_sandboxed_workers_cannot_reach() {
-    let bins = daemon_bins("daemon-provider");
-    bins.omp("exit 0");
-    for provider in ["openai-codex", "github-copilot"] {
-        let root = TempDir::new(&format!("daemon-{provider}-root"));
-        let port = free_port();
-        std::fs::write(
-            root.join("config.json"),
-            format!(
-                r#"{{"ompBin": "omp", {MODELS}, "backend": {{"llmProvider": "{provider}"}}, "serve": {{"port": {port}}}}}"#
-            ),
-        )
-        .unwrap();
-        let cfg = support::load_config(root.path());
-
-        let err = spawn_daemon(cfg).join().unwrap().unwrap_err();
-
-        let said = format!("{err:#}");
-        assert!(
-            said.contains(&format!("{provider:?} is not supported yet")),
-            "{said}"
-        );
-        assert!(said.contains("auth gateway"), "{said}");
-    }
 }
 
 #[tokio::test]
@@ -1392,15 +1363,16 @@ async fn a_daemon_started_with_sighup_ignored_runs_on_through_a_hangup() {
     let root = TempDir::new("daemon-nohup-root");
     let _home = bins.env("HOME", root.path());
     let port = free_port();
-    // Anthropic, the one provider a sandboxed worker can reach, through
-    // fake auth ports that answer.
+    // Its auth broker and gateway (the fake omp, sleeping) on ports
+    // answered as healthy, so the start does not wait for them.
     let clients =
         hunter::backends::omp_scavenge::gateway::AuthGateway::clients_file(&root.join("data"));
     let (broker, gateway) = (support::fake_broker(), support::fake_gateway(clients));
     std::fs::write(
         root.join("config.json"),
         format!(
-            r#"{{"ompBin": "omp", {MODELS}, "authGateway": {{"brokerPort": {broker}, "gatewayPort": {gateway}}}, "serve": {{"port": {port}}}}}"#
+            r#"{{"ompBin": "omp", {MODELS}, "serve": {{"port": {port}}},
+                "authGateway": {{"brokerPort": {broker}, "gatewayPort": {gateway}}}}}"#
         ),
     )
     .unwrap();
@@ -1481,15 +1453,15 @@ impl Drop for KillBelow {
 /// it ends both (they are its children) and exits 0. Before its handlers
 /// were installed first, the SIGTERM killed it there by its default
 /// action, and both ran on. The daemon binary, so that the signal is its
-/// own.
-#[tokio::test]
-async fn a_daemon_stopped_while_its_auth_gateway_starts_ends_it_and_exits_cleanly() {
-    let cgroup = support::private_cgroup("daemon-stop-starting");
+/// own. Whichever the provider: every provider's workers reach it
+/// through the gateway.
+async fn stopped_while_its_auth_gateway_starts(label: &str, provider: &str) {
+    let cgroup = support::private_cgroup(label);
     let _kill = KillBelow(cgroup.clone());
-    let bins = FakeBins::acquire("daemon-stop-starting");
+    let bins = FakeBins::acquire(label);
     // Its auth broker and gateway sleep, never answering.
     bins.omp("exit 0");
-    let root = TempDir::new("daemon-stop-starting-root");
+    let root = TempDir::new(&format!("{label}-root"));
     let _home = bins.env("HOME", root.path());
     let (port, broker, gateway) = (free_port(), free_port(), free_port());
     assert!(port != broker && port != gateway && broker != gateway);
@@ -1497,6 +1469,7 @@ async fn a_daemon_stopped_while_its_auth_gateway_starts_ends_it_and_exits_cleanl
         root.join("config.json"),
         format!(
             r#"{{"ompBin": "omp", {MODELS}, "serve": {{"port": {port}}},
+                "backend": {{"llmProvider": "{provider}"}},
                 "authGateway": {{"brokerPort": {broker}, "gatewayPort": {gateway}}}}}"#
         ),
     )
@@ -1543,4 +1516,19 @@ async fn a_daemon_stopped_while_its_auth_gateway_starts_ends_it_and_exits_cleanl
         "the daemon did not stop cleanly: {status}"
     );
     assert_eq!(auth_sleeps_in(&cgroup), Vec::<u32>::new(), "left running");
+}
+
+#[tokio::test]
+async fn a_daemon_stopped_while_its_auth_gateway_starts_ends_it_and_exits_cleanly() {
+    stopped_while_its_auth_gateway_starts("daemon-stop-starting", "anthropic").await;
+}
+
+#[tokio::test]
+async fn a_codex_daemon_starts_its_auth_gateway_too() {
+    stopped_while_its_auth_gateway_starts("daemon-stop-starting-codex", "openai-codex").await;
+}
+
+#[tokio::test]
+async fn a_copilot_daemon_starts_its_auth_gateway_too() {
+    stopped_while_its_auth_gateway_starts("daemon-stop-starting-copilot", "github-copilot").await;
 }

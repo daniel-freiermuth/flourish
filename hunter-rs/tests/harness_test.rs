@@ -136,6 +136,45 @@ fn test_ledger_usage_no_usage_field() {
     assert_eq!(harness::ledger_usage(&file).unwrap(), (0, 0));
 }
 
+/// omp's side calls -- here the effort judgment of `auto` thinking, a
+/// record as omp 19 writes it -- leave no assistant message but a
+/// `model_usage` record with the usage at the top level. It is spend:
+/// its tokens and the call count, beside the turn's.
+#[test]
+fn test_ledger_usage_counts_side_calls() {
+    let dir = TempDir::new("lu-side");
+    let file = dir.join("test.jsonl");
+    fs::write(
+        &file,
+        concat!(
+            r#"{"type":"model_usage","id":"92da9c96","parentId":"04ea22c1","timestamp":"2026-12-04T06:14:30.500Z","runtime":{"version":"19.4.2"},"purpose":"auto-thinking","api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":425,"output":4,"cacheRead":0,"cacheWrite":0,"totalTokens":429,"cost":{"input":0.00085,"output":4e-05,"cacheRead":0,"cacheWrite":0,"total":0.00089}}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","usage":{"input":10,"output":45,"cacheRead":0,"cacheWrite":11128}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(harness::ledger_usage(&file).unwrap(), (429 + 11_183, 2));
+}
+
+/// A side call's usage that lacks a token field is unmeterable, as a
+/// turn's is: not free.
+#[test]
+fn test_ledger_usage_rejects_a_side_call_missing_a_token_field() {
+    let dir = TempDir::new("lu-side-drift");
+    let file = dir.join("test.jsonl");
+    fs::write(
+        &file,
+        concat!(
+            r#"{"type":"model_usage","purpose":"auto-thinking","usage":{"input":425,"output":4}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let err = harness::ledger_usage(&file).unwrap_err();
+    assert!(format!("{err:#}").contains("cacheWrite"), "got: {err:#}");
+}
+
 // ============================================================
 // ledger_dir_usage — "not metered yet" vs "cannot be metered"
 // ============================================================

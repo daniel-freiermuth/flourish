@@ -10,5 +10,6 @@
   "feedback": { "bots": [] },
   "models": { "default": "github-copilot/gpt-6.1-sol", "smol": "github-copilot/gpt-5-mini", "hunt": null, "fix": null },
   "backend": { "type": "omp-scavenge", "llmProvider": "github-copilot" },
+  "authGateway": { "brokerPort": 8765, "gatewayPort": 4000 },
   "sandbox": { "extraPaths": ["~/.local/share/uv"] }
 }

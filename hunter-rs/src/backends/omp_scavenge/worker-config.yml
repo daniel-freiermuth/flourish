@@ -1,0 +1,36 @@
+# The omp settings every hunter worker runs with. Compiled into the
+# daemon (harness.rs, WORKER_CONFIG) and handed to each worker as
+# `--config`: an overlay above the agent directory's config.yml and the
+# repo's `.omp/config.yml`, read-only in the sandbox. The daemon adds
+# `modelRoles` per run (harness::worker_config): every role omp knows,
+# pinned to hunter's models (config.json `models`, exact ids).
+#
+# A setting omp binds to an environment variable takes the variable over
+# this file, and omp fills unset variables from `.env` files: the daemon
+# pins each such variable to the value set here (harness::SETTING_ENV_PINS;
+# sandbox_test checks every setting here against omp's list).
+#
+# Measured against omp 18.12.3 with a stub provider: a worker with these
+# settings sends the operator's request controls (thinking `auto`: a
+# reasoning-effort judgment before the turn) and the same tools as an
+# empty home (read, bash, edit, eval, glob, grep, task, wait, todo,
+# web_search, write); the operator's own settings added `learn` and
+# `manage_skill` and memory, an empty home thinks at `high` throughout.
+
+# omp's default is `high`; the operator works at `auto`, where a cheap
+# judgment picks the effort per turn.
+defaultThinkingLevel: auto
+# Every run gets its own session directory (harness.rs); never continue
+# whatever session omp last had for a cwd.
+autoResume: false
+# Nothing a worker learns outlives its job: no lesson capture, no
+# memory backend, no skills (neither the home layer's nor the repo's).
+autolearn:
+  enabled: false
+memory:
+  backend: "off"
+skills:
+  enabled: false
+# No tool-issue reports into a home nobody reads.
+dev:
+  autoqa: false
