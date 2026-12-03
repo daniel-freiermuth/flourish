@@ -75,13 +75,25 @@ pub fn run_cmd(argv: &[&str], timeout_s: u64) -> (i32, String) {
 /// not: the fix landed four times, one of them two rounds late. There is
 /// one body now, so there is one place to get it right.
 pub fn run_cmd_in(argv: &[&str], cwd: Option<&Path>, timeout_s: u64) -> (i32, String) {
-    run_cmd_fed(argv, cwd, None, timeout_s)
+    run_cmd_fed(argv, cwd, None, false, timeout_s)
 }
 
 /// [`run_cmd`] with `input` written to the command's stdin, for a request
 /// body too structured for flags (`gh api --input -`).
 pub fn run_cmd_input(argv: &[&str], input: &str, timeout_s: u64) -> (i32, String) {
-    run_cmd_fed(argv, None, Some(input), timeout_s)
+    run_cmd_fed(argv, None, Some(input), false, timeout_s)
+}
+
+/// [`run_cmd`], with `input` on the command's stdin if any, confined as a
+/// worker's sandbox is (`crate::child::Command::confine`): in a session
+/// keyring of its own, which links none of the daemon's keys, and a
+/// Landlock domain scoped to abstract unix sockets and signals
+/// (`crate::landlock::scoped_ruleset`), so what it starts can neither
+/// connect to an abstract socket made outside it nor signal a process
+/// outside it. The git jail's commands
+/// (`crate::sandbox::jail`), which run on what a worker left.
+pub fn run_cmd_scoped(argv: &[&str], input: Option<&str>, timeout_s: u64) -> (i32, String) {
+    run_cmd_fed(argv, None, input, true, timeout_s)
 }
 
 /// A file in memory for a command's stdout or stderr.
@@ -110,6 +122,7 @@ fn run_cmd_fed(
     argv: &[&str],
     cwd: Option<&Path>,
     input: Option<&str>,
+    scoped: bool,
     timeout_s: u64,
 ) -> (i32, String) {
     let Some((prog, rest)) = argv.split_first() else {
@@ -135,6 +148,12 @@ fn run_cmd_fed(
         .stderr(err_end);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    if scoped {
+        match crate::landlock::scoped_ruleset() {
+            Ok(ruleset) => cmd.confine(ruleset),
+            Err(e) => return (127, format!("no Landlock domain for {prog}: {e}")),
+        };
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,

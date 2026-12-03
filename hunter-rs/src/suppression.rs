@@ -291,7 +291,10 @@ pub async fn apply_reconfirmations(
     at: &str,
 ) {
     let path = reconfirmed_path(out_path);
-    let parsed = match std::fs::read_to_string(&path) {
+    // A worker's output under `out/`: never read through a symlink.
+    let parsed = match crate::worker_files::read_beside(&path)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+    {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => Err(e.to_string()),
         Ok(text) => serde_json::from_str::<Vec<Reconfirmed>>(&text).map_err(|e| e.to_string()),
