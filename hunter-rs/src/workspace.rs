@@ -425,15 +425,42 @@ fn add_tree(permit: &CloneHold, tree: &Path, spec: &TreeSpec) -> Result<String, 
     }
 }
 
+/// What every [`tree_branch`] is named: this, then its chain's origin id.
+const TREE_BRANCH_PREFIX: &str = "hunter/tree-";
+
 /// The private branch an engage tree works on when the PR branch is
 /// checked out elsewhere: `hunter/tree-<origin_id>`, one per chain, so no
-/// other tree ever holds it. Deleted with the tree ([`release_tree`]).
+/// other tree ever holds it. Deleted with the tree ([`release_tree`]), or,
+/// when the tree went without it, by the sweep's step (d).
 pub fn tree_branch(tree: &Path) -> String {
     let chain = tree
         .parent()
         .and_then(Path::file_name)
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    format!("hunter/tree-{chain}")
+    format!("{TREE_BRANCH_PREFIX}{chain}")
+}
+
+/// The chains whose [`tree_branch`] is still in the held clone while
+/// their tree under `work_root` is gone: a tree removed by hand, or by a
+/// daemon killed between removing it and deleting the branch. One git
+/// call, however many chains the clone ever had.
+fn stray_tree_branches(hold: &CloneHold, work_root: &Path) -> Vec<i64> {
+    let prefix = format!("refs/heads/{TREE_BRANCH_PREFIX}");
+    let (rc, out) = hold.git(
+        &["for-each-ref", "--format=%(refname)", "refs/heads/hunter/"],
+        GIT_TIMEOUT_S,
+    );
+    if rc != 0 {
+        return Vec::new();
+    }
+    out.lines()
+        .filter_map(|r| r.strip_prefix(prefix.as_str())?.parse::<i64>().ok())
+        .filter(|id| {
+            !Workspace::in_clone(work_root, hold.clone_ref(), *id)
+                .tree
+                .exists()
+        })
+        .collect()
 }
 
 /// Remove a chain's tree from its clone. Never touches `session/`.
@@ -709,7 +736,8 @@ pub struct SweepReport {
 ///     releasing). Once the chain's latest attempt finished more than
 ///     [`SESSION_RETENTION_MS`] ago the whole workspace, transcript
 ///     included, goes. A workspace no job row owns is aged by its
-///     directory's mtime.
+///     directory's mtime. Git runs only for a chain whose tree is still
+///     there; what a tree gone some other way left in its clone is (d)'s.
 /// (b) `<work_root>/wt/*`, the finding-keyed trees of the previous layout:
 ///     removed, unless a live job's session file lies inside one or the
 ///     old per-kind naming (`f`/`e`/`h` + finding id) says a live job ran
@@ -720,9 +748,11 @@ pub struct SweepReport {
 ///     aged by the finish time of the jobs that recorded a transcript in
 ///     it, else by its mtime. Never one a live job recorded.
 /// (d) `git worktree prune` on every repo clone, so a tree removed by hand
-///     or by a killed `worktree add` does not keep its branch checked out.
-///     Every clone means every repo row's, including one flagged deleted:
-///     its clone stays on disk until it is reaped.
+///     or by a killed `worktree add` does not keep its branch checked out,
+///     then `branch -D` of every [`tree_branch`] left in it whose tree is
+///     gone and whose chain has no live attempt and no lease. Every clone
+///     means every repo row's, including one flagged deleted: its clone
+///     stays on disk until it is reaped.
 /// (e) `<work_root>/scan/*`: leftovers of an interrupted Renovate scan. A
 ///     live scan holds its repo's permit, so one is never removed.
 /// (f) Each clone's build caches, capped at `caches`' bytes; skipped
@@ -793,6 +823,15 @@ async fn sweep_in(
 }
 
 /// Step (a) of [`sweep`].
+///
+/// Git runs only for a chain whose tree is still there, which is a handful
+/// of the thousands of directories under `jobs/`: the rest lost their tree
+/// to a release, which unregistered it and deleted its branch with it. A
+/// tree that went any other way (by hand, or a daemon killed mid-release)
+/// leaves a registration and maybe a [`tree_branch`] behind, and step (d)
+/// clears those once per clone instead of once per chain. A tree-less
+/// workspace inside retention is not even locked for: nothing about it
+/// changes.
 async fn sweep_chains(
     lane: &mut Lane,
     work_root: &Path,
@@ -803,9 +842,19 @@ async fn sweep_chains(
     let in_use = |status: &ChainStatus, origin_id| {
         status.live > 0 || store.clones().chain_leases(origin_id) > 0
     };
+    // A workspace no row owns, or whose rows never finished, is aged by its
+    // directory instead.
+    let past_retention = |status: &ChainStatus, root: &Path| {
+        status
+            .last_finished_at
+            .or_else(|| mtime_ms(root))
+            .is_some_and(|t| now_ms - t > SESSION_RETENTION_MS)
+    };
     for (origin_id, root) in numbered_dirs(&jobs_root(work_root)) {
         let status = store.chain_status(origin_id).await?;
-        if in_use(&status, origin_id) {
+        if in_use(&status, origin_id)
+            || (!root.join("tree").exists() && !past_retention(&status, &root))
+        {
             continue;
         }
         let permit = match &status.clone {
@@ -822,13 +871,15 @@ async fn sweep_chains(
             permit.as_ref().map_or(Path::new(""), |p| p.clone_dir()),
             origin_id,
         );
-        // A workspace no row owns, or whose rows never finished, is aged by
-        // its directory instead.
-        let last = status.last_finished_at.or_else(|| mtime_ms(&root));
-        let expired = last.is_some_and(|t| now_ms - t > SESSION_RETENTION_MS);
+        let expired = past_retention(&status, &root);
         let had_tree = ws.tree.exists();
+        if !had_tree && !expired {
+            continue;
+        }
         let release = move |hold: Option<&CloneHold>| {
-            release_tree(hold, &ws.tree);
+            if had_tree {
+                release_tree(hold, &ws.tree);
+            }
             if expired {
                 let _ = std::fs::remove_dir_all(&ws.root);
             }
@@ -956,7 +1007,9 @@ async fn sweep_legacy_sessions(
 /// permit. A scan tree of a repo no longer listed is removed with every
 /// clone held, as its clone is only known to git, and only once every
 /// clone is free ([`Lane::try_lock_every`]). A scan tree a running scan
-/// leases is kept: the lease is taken under the same permit.
+/// leases is kept: the lease is taken under the same permit, and so is
+/// every chain lease, which keeps a stray [`tree_branch`] of a chain in
+/// use.
 async fn prune_clones_and_scans(
     lane: &mut Lane,
     work_root: &Path,
@@ -984,21 +1037,40 @@ async fn prune_clones_and_scans(
                     && store.clones().repo_chain_leases(repo_id) == 0
             })
             .map(|caches| caches.bytes);
-        let cleared = permit
+        let root = work_root.to_owned();
+        let (cleared, strays) = permit
             .blocking(move |hold| {
                 if !leased {
                     discard_scan_tree(hold, &scan);
                 }
                 if !hold.clone_dir().is_dir() {
-                    return None;
+                    return (None, Vec::new());
                 }
                 prune_worktrees(hold);
-                cap.and_then(|cap| clear_build_caches(hold, cap))
+                let strays = stray_tree_branches(hold, &root);
+                (cap.and_then(|cap| clear_build_caches(hold, cap)), strays)
             })
             .await?;
         if let Some(bytes) = cleared {
             report.caches_cleared += 1;
             report.cache_bytes_cleared += bytes;
+        }
+        let mut idle = Vec::new();
+        for origin_id in strays {
+            if store.clones().chain_leases(origin_id) == 0
+                && store.chain_status(origin_id).await?.live == 0
+            {
+                idle.push(format!("{TREE_BRANCH_PREFIX}{origin_id}"));
+            }
+        }
+        if !idle.is_empty() {
+            permit
+                .blocking(move |hold| {
+                    let mut args = vec!["branch", "-D"];
+                    args.extend(idle.iter().map(String::as_str));
+                    hold.git(&args, GIT_TIMEOUT_S);
+                })
+                .await?;
         }
     }
     scans.retain(|scan| {
