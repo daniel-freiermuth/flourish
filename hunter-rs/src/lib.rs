@@ -22,4 +22,5 @@ pub mod suppression;
 pub mod transition;
 pub mod types;
 pub mod util;
+pub mod worker_files;
 pub mod workspace;

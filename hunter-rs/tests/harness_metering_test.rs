@@ -737,28 +737,34 @@ fn a_workers_git_runs_ssh_without_connection_sharing() {
     );
 }
 
-/// What a worker left, a TERM-trapping loop whose cleanup takes 1.5 s:
-/// it runs on well after `omp` exited, and its cleanup takes up the start
-/// of the harness's kill. The worker goes on once the trap is set.
-const LEFTOVER_SH: &str = "sh -c 'trap \"sleep 1.5; exit 0\" TERM; touch trapping; \
+/// What a worker left, a TERM-trapping loop whose cleanup takes 6 s: it
+/// runs on well after `omp` exited, and its cleanup takes up the start of
+/// the harness's kill, past the 4 s wall clock of the test below. The
+/// worker goes on once the trap is set.
+const LEFTOVER_SH: &str = "sh -c 'trap \"sleep 6; exit 0\" TERM; touch trapping; \
                            while :; do sleep 0.1; done' &\n\
                            while [ ! -e trapping ]; do sleep 0.01; done\n";
 
 /// A worker that finished in time is not killed at the wall clock while
 /// what it left is still finishing its cleanup: the run ended when `omp`
 /// did, not when what it left does.
+///
+/// `omp` exits as soon as it has set its leftover up, and the wall clock
+/// leaves it 4 s for that, sandbox start included: with 0.8 s (a 2 s
+/// clock, `omp` sleeping 1.2 s) a loaded machine's start alone ran the
+/// clock out (failed once in a full parallel run).
 #[test]
 fn a_worker_that_ended_in_time_is_not_killed_at_the_wall_clock_by_its_leftovers() {
     let fx = Fixture::new("leftover-wallclock");
     fx.bins.script(
         "omp",
         &format!(
-            "{LEFTOVER_SH}{ledger}sleep 1.2\nexit 0",
+            "{LEFTOVER_SH}{ledger}exit 0",
             ledger = ledger_sh(&[(1000, 200, 50)])
         ),
     );
 
-    let res = fx.run(Some(1_000_000), 2);
+    let res = fx.run(Some(1_000_000), 4);
 
     assert_eq!(res.killed_reason, None, "{:?}", res.stdout_tail);
     assert_eq!(res.exit_code, Some(0));

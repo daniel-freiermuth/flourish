@@ -188,12 +188,12 @@ fn a_worker_commits_as_the_operator_with_none_of_their_other_git_settings() {
     let ws = Workspace::for_chain(&fx.cfg.work_root, &clone, 1).of_repo(1);
     std::fs::create_dir_all(&ws.root).unwrap();
     support::git(
-        &clone,
+        &ws.root,
         &[
-            "worktree",
-            "add",
+            "clone",
             "-q",
-            "--detach",
+            "--shared",
+            clone.to_str().unwrap(),
             ws.tree.to_str().unwrap(),
         ],
     );
@@ -244,6 +244,102 @@ fn a_worker_without_an_operator_identity_commits_as_hunter() {
         "{}",
         report(&ws)
     );
+}
+
+/// A worker commits in its own repository, reading the history it
+/// borrows from the clone's object store, and reaches nothing else of the
+/// clone's `.git`: not its objects to write, nor its refs, config or
+/// hooks, which the daemon's own git in the clone obeys.
+#[test]
+fn a_worker_commits_in_its_repo_and_cannot_touch_the_clones_git() {
+    let fx = Fixture::new("sandbox-git");
+    let clone = fx.clone_dir(1);
+    std::fs::create_dir_all(&clone).unwrap();
+    support::git(&clone, &["init", "-q"]);
+    support::git(&clone, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    let ws = Workspace::for_chain(&fx.cfg.work_root, &clone, 1).of_repo(1);
+    std::fs::create_dir_all(&ws.root).unwrap();
+    support::git(
+        &ws.root,
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            clone.to_str().unwrap(),
+            ws.tree.to_str().unwrap(),
+        ],
+    );
+    let config = std::fs::read_to_string(clone.join(".git/config")).unwrap();
+    let body = format!(
+        r"{{
+git -c user.name=w -c user.email=w@w.invalid commit -q --allow-empty -m sandboxed && echo committed
+git log -1 --format=%s HEAD~1 | grep -q seed && echo reads-history
+printf '[core]\n\tfsmonitor = touch /tmp/owned\n' >> '{git}/config' 2>/dev/null && echo config
+touch '{git}/hooks/post-checkout' 2>/dev/null && echo hook
+touch '{git}/refs/heads/planted' 2>/dev/null && echo ref
+touch '{git}/objects/planted' 2>/dev/null && echo objects
+test -e '{git}/HEAD' && echo clone-head
+}} > report",
+        git = clone.join(".git").display(),
+    );
+
+    let res = fx.run(&ws, &body);
+
+    assert_eq!(
+        report(&ws),
+        "committed\nreads-history\n",
+        "{}",
+        res.stdout_tail
+    );
+    assert_eq!(
+        support::git(&ws.tree, &["log", "-1", "--format=%s"]),
+        "sandboxed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone.join(".git/config")).unwrap(),
+        config
+    );
+    assert!(!clone.join(".git/hooks/post-checkout").exists());
+    assert!(!clone.join(".git/refs/heads/planted").exists());
+    assert!(!clone.join(".git/objects/planted").exists());
+}
+
+/// A worker can leave its chain's `tmp/` or `out/` a symlink to a
+/// directory of the operator's; the next run's sandbox binds neither
+/// through it: the link is replaced by a directory of the chain's own,
+/// bound by its descriptor, so the run writes there and the directory
+/// the link named gets nothing.
+#[test]
+fn a_symlinked_tmp_or_stage_is_never_bound() {
+    let fx = Fixture::new("sandbox-links");
+    let elsewhere = TempDir::hidden("sandbox-links-elsewhere");
+    for (chain, dir) in [(1, "tmp"), (2, "out")] {
+        let mut ws = fx.ws(1, chain);
+        let output = fx.cfg.work_root.join("out").join("job2.findings.json");
+        if dir == "out" {
+            ws = ws.writing(output.clone());
+        }
+        std::os::unix::fs::symlink(elsewhere.path(), ws.root.join(dir)).unwrap();
+
+        let res = fx.run(
+            &ws,
+            &format!(
+                "echo x > /tmp/written; echo x > '{}'; echo ran > report",
+                output.display()
+            ),
+        );
+
+        assert_eq!(res.exit_code, Some(0), "{dir}: {}", res.stdout_tail);
+        assert_eq!(report(&ws), "ran\n", "{dir}");
+        assert_eq!(
+            std::fs::read_dir(elsewhere.path()).unwrap().count(),
+            0,
+            "{dir}"
+        );
+        if dir == "out" {
+            assert!(output.is_file(), "the output came back from the stage");
+        }
+    }
 }
 
 /// Of the shared output directory a worker sees its own files only: it
@@ -544,6 +640,43 @@ fn startup_refuses_a_worker_program_it_cannot_find() {
     );
 
     assert!(err.contains("ompBin hunter-no-such-omp"), "{err}");
+}
+
+/// A host that lets a worker's sandbox start but forbids a namespace only
+/// the git jail makes (here a bwrap that fails on `--unshare-all` alone,
+/// as systemd's `RestrictNamespaces=` without `net` answers): refused at
+/// startup, naming the namespaces, rather than starting a daemon whose
+/// every git in a job repo fails.
+#[test]
+fn startup_refuses_a_host_that_cannot_make_a_git_jail() {
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v bwrap"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+    let bins = FakeBins::acquire("sandbox-no-jail");
+    bins.script(
+        "bwrap",
+        &format!(
+            "case \" $* \" in *\" --unshare-all \"*) \
+             echo 'bwrap: unshare failed: Operation not permitted' >&2; exit 1;; esac\n\
+             exec '{real}' \"$@\""
+        ),
+    );
+    let root = TempDir::new("sandbox-no-jail-root");
+
+    let err = format!(
+        "{:#}",
+        hunter::sandbox::check(root.path(), "sh", &[]).unwrap_err()
+    );
+
+    assert!(err.contains("cannot start a git jail"), "{err}");
+    assert!(err.contains("unshare failed"), "{err}");
+    assert!(err.contains("network"), "{err}");
+    assert!(
+        !root.join("homes/.probe").exists(),
+        "the probe leaves nothing"
+    );
 }
 
 /// A second worker of a repo whose home layer is mounted is refused, not
