@@ -1008,6 +1008,60 @@ async fn a_flagged_pr_whose_suspended_engage_lost_its_worktree_starts_fresh() {
     );
 }
 
+/// A checkpoint from before job repositories, whose tree is a worktree of
+/// the clone (`tree/.git` a file naming a git directory there): given up
+/// when the tier reaches it, saying why, with no failure counted and no
+/// hold, and the tier starts the work fresh. The daemon runs no git in
+/// such a tree, and could fetch nothing from it.
+#[tokio::test]
+async fn a_checkpoint_whose_tree_is_a_worktree_of_the_clone_is_given_up() {
+    let (dir, path, pool) = fresh_db().await;
+    seed_repo(&pool, &dir).await;
+    let cfg = support::test_config(dir.path());
+    let session = seed_session_in(&dir, 20, CTX);
+    let tree = cfg.work_root.join("jobs").join("20").join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let _ = std::fs::remove_dir_all(tree.join(".git"));
+    std::fs::write(tree.join(".git"), "gitdir: /nowhere/.git/worktrees/20\n").unwrap();
+    seed_flagged_finding(&pool, 5).await;
+    seed_finding_suspension(&pool, 20, "engage", 5, &session).await;
+    let store = rw_store(&path).await;
+
+    let picked = pick_next(&support::scope(&store), &cfg, None)
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(
+            picked,
+            Some(Candidate::Finding {
+                kind: FindingJobKind::Engage,
+                finding_id: 5,
+                ..
+            })
+        ),
+        "a worktree checkpoint must not be resumed, got {picked:?}"
+    );
+    assert_eq!(checkpoint_of(&store, 5, FindingJobKind::Engage).await, None);
+    assert_eq!(
+        resume_events(&pool, 20).await,
+        vec![(
+            format!(
+                "resume engage alpha: job 20 given up, its tree {} is a worktree of the \
+                 clone, from before job repos",
+                tree.display()
+            ),
+            Some(5)
+        )]
+    );
+    assert_eq!(streak(&store, 5, FindingJobKind::Engage).await, 0);
+    assert!(
+        support::hold_of(&store, 5, FindingJobKind::Engage)
+            .await
+            .is_none()
+    );
+}
+
 // -- fresh work supersedes a suspension --------------------------------------
 
 /// Starting a finding's work fresh drops that work item's checkpoint.
@@ -3189,7 +3243,7 @@ async fn a_resume_whose_tree_belongs_to_another_checkout_fails_without_touching_
         summary
             .failure
             .as_deref()
-            .is_some_and(|why| why.contains("is a worktree of")),
+            .is_some_and(|why| why.contains("is a worktree, not a job repo of its own")),
         "{summary:?}"
     );
     assert!(
@@ -3200,15 +3254,35 @@ async fn a_resume_whose_tree_belongs_to_another_checkout_fails_without_touching_
 }
 
 /// A suspended chain whose repo's clone was removed (to let hunter clone
-/// afresh) and is made again by the resume: its tree names a worktree the
-/// new clone does not have, so the resume fails before a worker starts,
-/// at no cost, and the chain is not offered again: the work starts fresh.
+/// afresh) and is made again by the resume, from an origin that no longer
+/// has what the chain's job repo borrowed from the old clone (its `HEAD`
+/// and pinned commit, a commit the old clone alone had): its jail cannot
+/// read them, so the resume fails before a worker starts, at no cost, and
+/// the chain is not offered again: the work starts fresh.
 #[tokio::test]
 async fn a_resume_after_the_clone_was_made_again_fails_unstarted() {
     let (dir, path, pool) = fresh_db().await;
     let (_repo, _session) = executable_repo(&dir, &pool, 10).await;
     let store = rw_store(&path).await;
     let cfg = support::test_config(dir.path());
+    let clone = store.clone_dir(1);
+    let only_here = git(
+        &clone,
+        &[
+            "commit-tree",
+            "-p",
+            "HEAD",
+            "-m",
+            "the old clone's alone",
+            "HEAD^{tree}",
+        ],
+    );
+    let only_here = only_here.trim();
+    sqlx::query("UPDATE jobs SET pinned_sha = ?1 WHERE id = 10")
+        .bind(only_here)
+        .execute(&pool)
+        .await
+        .unwrap();
     let plan = match pick_next(&support::scope(&store), &cfg, None)
         .await
         .unwrap()
@@ -3216,12 +3290,17 @@ async fn a_resume_after_the_clone_was_made_again_fails_unstarted() {
         Some(Candidate::Resume { plan, .. }) => *plan,
         other => panic!("expected a resume candidate, got {other:?}"),
     };
+    // The chain's job repo, borrowing the old clone's objects.
     let tree = plan.workspace().tree.clone();
-    std::fs::remove_dir_all(&tree).unwrap();
-    git(
-        &store.clone_dir(1),
-        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
-    );
+    let _ = std::fs::remove_dir_all(&tree);
+    std::fs::create_dir_all(&tree).unwrap();
+    git(&tree, &["init", "-q"]);
+    std::fs::write(
+        tree.join(".git/objects/info/alternates"),
+        format!("{}\n", clone.join(".git/objects").display()),
+    )
+    .unwrap();
+    git(&tree, &["update-ref", "--no-deref", "HEAD", only_here]);
     let bins = FakeBins::acquire("resume-reclone");
     let _route = bins.remove_clone(&store, 1).await;
     let backend = ScriptedBackend::noop();
@@ -3242,7 +3321,7 @@ async fn a_resume_after_the_clone_was_made_again_fails_unstarted() {
         summary
             .failure
             .as_deref()
-            .is_some_and(|why| why.contains("does not have")),
+            .is_some_and(|why| why.contains(&format!("cannot read HEAD and {only_here}"))),
         "{summary:?}"
     );
     assert_eq!(summary.tokens_new.unwrap_or(0), 0, "{summary:?}");

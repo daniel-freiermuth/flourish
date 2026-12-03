@@ -7,12 +7,13 @@
 //! home, environment, sockets, `/run/user`, `/proc`, cgroups, `/tmp` and
 //! the config the daemon generates for it. A worker acts on untrusted
 //! repository content with network access, so whatever it can reach can
-//! leak: the operator's home is private unless named. What the *daemon*
-//! does on the strength of what a worker left -- reading, writing or
-//! removing a worker's files (symlinks included), running git in the
-//! clone a worker commits into (its config, hooks, refs) -- is the
-//! confused-deputy class, the standalone job repositories' to close, not
-//! this sandbox's.
+//! leak: the operator's home is private unless named. That is half of
+//! one boundary; the other half is that the daemon trusts nothing a
+//! worker leaves: what it does on the strength of a worker's state --
+//! reading, writing or removing a worker's files (symlinks included),
+//! running git in a repository a worker wrote -- is the confused-deputy
+//! class, closed by the job repositories (`crate::clones::JobRepo`),
+//! the git [`jail`] and `crate::worker_files` (below).
 //!
 //! **What a worker sees** ([`Sandbox::for_worker`]; bwrap's own root is
 //! an empty tmpfs, read-only once everything is mounted):
@@ -45,13 +46,11 @@
 //!   still resolve: the repo's persistent home layer (below), not the
 //!   operator's home;
 //! - read-write, where they resolve to, their paths as the daemon names
-//!   them leading there ([`bind_job`]: git's gitfiles name the resolved
-//!   path, and the work root may be reached through a symlink): the
-//!   chain's workspace root `jobs/<origin>/` (tree, session, reviewer
-//!   sessions and outputs); the clone's `.git`, which the worktree
-//!   commits into (see the scope above), only of hunter's own clone and
-//!   never from a path a file in it names (a gitfile, `commondir`,
-//!   alternates: a worker writes those); the clone's `target/`
+//!   them leading there ([`bind_job`]: the work root may be reached
+//!   through a symlink): the
+//!   chain's workspace root `jobs/<origin>/` (tree, which is the job's
+//!   own repository, `.git` included; session, reviewer sessions and
+//!   outputs); the clone's `target/`
 //!   (`Workspace::build_cache`); and at the paths the daemon names them
 //!   by: `/tmp`, the chain's `tmp/`, per-run scratch: made empty for each
 //!   run and removed when it ends, however it ends ([`Scratch`]), and
@@ -78,7 +77,11 @@
 //!   [`unshown_path_executables`]), the latter naming what to add to
 //!   `sandbox.extraPaths`; a worker program whose file is not shown is
 //!   refused ([`View::program_unseen`]);
-//! - read-only: the daemon's ssh wrapper directory
+//! - read-only: the clone's object store (`.git/objects`), which the
+//!   job repository borrows from (`crate::clones::JobRepo`), and
+//!   nothing else of the clone's `.git`, so no worker changes a ref,
+//!   config or hook of the clone, nor the identity the daemon reads
+//!   there ([`worker_gitconfig`]); the daemon's ssh wrapper directory
 //!   (`child::install_ssh_wrapper`), and
 //!   `~/.gitconfig`, which the daemon writes for each run
 //!   ([`worker_gitconfig`]): the operator's commit identity and no other
@@ -88,6 +91,26 @@
 //! The program is run by the path it was found at (`ompBin`, or on
 //! `PATH`), not the file it resolves to, so a shim that dispatches on its
 //! name (mise's, Volta's) runs as `omp`; both must be shown.
+//!
+//! **The daemon trusts nothing a worker leaves: its git and a worker's
+//! repository.** A repository's config,
+//! hooks and attributes make git run code (`core.fsmonitor`, a hook, a
+//! filter, `diff.external`), and git's own advice is to run no git in a
+//! repository from an untrusted source. With worktrees the worker wrote
+//! the clone's `.git` and its tree's, and the daemon then ran status,
+//! diff, log, reset, checkout and push there: code the worker planted
+//! ran as the operator, with the operator's ssh agent and forge login.
+//! Now the daemon runs no git of its own in a job repository: what the
+//! worker committed is fetched out of it into the clone, with the
+//! serving side in a [`jail`], and read and pushed from there; what only
+//! its work tree knows (its status, a reviewer's changes undone) is asked
+//! of git in that jail too (`crate::clones::JobRepo`). The jail shows the
+//! chain's workspace root, never the tree by its host path, so a tree
+//! the worker left a symlink names nothing outside it; the run's `tmp/`
+//! and `out/` stage, which a worker can replace too, are bound by the
+//! descriptor of the directory checked (`--bind-fd`), never through a
+//! link; and every file of the workspace the daemon reads or writes goes
+//! through `crate::worker_files`, which follows no symlink.
 //!
 //! **Home.** `$HOME` is `<work_root>/homes/repo-<id>/home` ([`home_layer`],
 //! keyed by the repo, whatever its clone's path): empty at first, and
@@ -172,10 +195,14 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use rustix::fs::Mode;
+
+use crate::worker_files::flags;
 use crate::workspace::Workspace;
 
 /// The directory in the work root that holds every repo's home layer.
@@ -328,35 +355,145 @@ pub fn home_layer(work_root: &Path, repo_id: i64) -> PathBuf {
 
 /// Remove a home layer, or anything else an overlay or a worker worked
 /// in: overlayfs leaves its `work/work` directory mode 000, and a worker
-/// may leave any mode, which `remove_dir_all` cannot enter, so every
-/// directory is made the owner's first. No symlink is followed: one is
-/// removed as itself, and so is `layer` when it is one or a file. Gone
+/// may leave any mode and any depth, so every directory is made the
+/// owner's as it is reached ([`remove_tree`]). No symlink is followed: one
+/// is removed as itself, and so is `layer` when it is one or a file. Gone
 /// already is success.
+///
+/// Also how a chain's tree goes, which its worker made: every directory
+/// is reached through the descriptor of its parent and opened as itself,
+/// never through a symlink, so a link a worker left names nothing whose
+/// mode is changed or that is removed, and the walk holds a constant
+/// number of descriptors and stack frames however deep the tree is.
 pub fn remove_layer(layer: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     match fs::symlink_metadata(layer) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
         Ok(meta) if !meta.is_dir() => return fs::remove_file(layer),
         Ok(_) => {}
     }
-    let mut stack = vec![layer.to_owned()];
-    while let Some(dir) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        // Unconditionally: a no-op for a directory that is the owner's
-        // already, and every directory in a layer is the daemon's.
-        let mode = meta.permissions().mode() | 0o700;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
-        if let Ok(entries) = fs::read_dir(&dir) {
-            stack.extend(entries.flatten().map(|e| e.path()));
-        }
+    let (Some(parent), Some(name)) = (layer.parent(), layer.file_name()) else {
+        return Err(io::Error::other(format!(
+            "{} names no directory",
+            layer.display()
+        )));
+    };
+    let top = rustix::fs::open(
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        },
+        flags::DIR,
+        Mode::empty(),
+    )?;
+    remove_tree(&top, name)
+}
+
+/// Remove the directory `name` in `top` and all in it: a walk with an
+/// explicit stack, holding a constant number of descriptors however deep
+/// the tree goes (a worker can leave a chain of a hundred thousand
+/// directories; a recursive walk overflows the thread's stack, one that
+/// keeps a descriptor per level runs out of them). It goes down through
+/// each directory's descriptor, opening the next as itself (`O_NOFOLLOW`,
+/// so a symlink is unlinked, never followed) and giving it to its owner
+/// first (a worker or overlayfs may leave mode 000), and back up through
+/// `..`, checked to be the directory it came from, removing each
+/// directory once it is empty. The stack holds only names and identities.
+pub(crate) fn remove_tree(top: &OwnedFd, name: &OsStr) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    /// A directory on the way down: its name in its parent, and its
+    /// parent's device and inode, to check the way back up.
+    struct Level {
+        name: OsString,
+        parent: (u64, u64),
     }
-    fs::remove_dir_all(layer)
+    let id = |fd: &OwnedFd| -> io::Result<(u64, u64)> {
+        let st = rustix::fs::fstat(fd)?;
+        Ok((st.st_dev, st.st_ino))
+    };
+    let mut stack = vec![Level {
+        name: name.to_owned(),
+        parent: id(top)?,
+    }];
+    let mut cur = open_unlocked(top, name)?;
+    loop {
+        // The first entry left, if any: every one found before it is gone.
+        let mut down = None;
+        for entry in rustix::fs::Dir::read_from(&cur)? {
+            let entry = entry?;
+            let child = entry.file_name().to_bytes();
+            if child == b"." || child == b".." {
+                continue;
+            }
+            let child = OsStr::from_bytes(child).to_owned();
+            // Unlinked as itself, a symlink included; a directory says so
+            // (`EISDIR`), and is gone down into. No file type to trust:
+            // the entry is what the unlink finds.
+            match rustix::fs::unlinkat(&cur, child.as_os_str(), rustix::fs::AtFlags::empty()) {
+                Err(rustix::io::Errno::ISDIR) => {
+                    down = Some(child);
+                    break;
+                }
+                other => other?,
+            }
+        }
+        if let Some(child) = down {
+            let next = open_unlocked(&cur, &child)?;
+            stack.push(Level {
+                name: child,
+                parent: id(&cur)?,
+            });
+            cur = next;
+            continue;
+        }
+        // Empty: up to its parent, which must be the one it was reached
+        // from, and remove it there.
+        let Some(level) = stack.pop() else {
+            return Ok(());
+        };
+        let parent = if stack.is_empty() {
+            rustix::fs::openat(top, ".", flags::LISTING, Mode::empty())?
+        } else {
+            rustix::fs::openat(&cur, "..", flags::LISTING_ITSELF, Mode::empty())?
+        };
+        if id(&parent)? != level.parent {
+            return Err(io::Error::other(format!(
+                "{}: its parent changed while it was removed",
+                Path::new(&level.name).display()
+            )));
+        }
+        rustix::fs::unlinkat(
+            &parent,
+            level.name.as_os_str(),
+            rustix::fs::AtFlags::REMOVEDIR,
+        )?;
+        if stack.is_empty() {
+            return Ok(());
+        }
+        cur = parent;
+    }
+}
+
+/// The directory `name` in `parent`, opened as itself (`O_NOFOLLOW`) for
+/// reading and its owner's to enter and change: its mode gets `0o700`
+/// first, through an `O_PATH` descriptor and `/proc/self/fd` (the one way
+/// to reach a directory of mode 000, and one that cannot be `fchmod`ed).
+fn open_unlocked(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
+    let path = rustix::fs::openat(parent, name, flags::DIR_ITSELF, Mode::empty())?;
+    let mode = Mode::from_bits_truncate(rustix::fs::fstat(&path)?.st_mode);
+    if !mode.contains(Mode::RWXU) {
+        rustix::fs::chmod(
+            format!("/proc/self/fd/{}", path.as_raw_fd()),
+            mode.union(Mode::RWXU),
+        )?;
+    }
+    Ok(rustix::fs::openat(
+        &path,
+        ".",
+        flags::LISTING,
+        Mode::empty(),
+    )?)
 }
 
 /// bwrap's arguments, built in order: bwrap applies its mounts in the
@@ -386,6 +523,15 @@ impl Args {
         };
         self.dests.push((PathBuf::from(dest.as_ref()), Some(kind)));
         self.arg(op).arg(src).arg(dest)
+    }
+
+    /// `--bind-fd fd dest`: a bind of the directory `fd` is open on
+    /// ([`own_dir`]) at `dest`.
+    fn bind_fd(&mut self, fd: &OwnedFd, dest: &Path) -> &mut Self {
+        self.dests.push((dest.to_owned(), Some(MountKind::Dir)));
+        self.arg("--bind-fd")
+            .arg(fd.as_raw_fd().to_string())
+            .arg(dest)
     }
 
     /// An overlay at `dest`: `lower` below, read-only; `upper` above,
@@ -957,21 +1103,8 @@ impl View {
                 .into_iter()
                 .flatten()
                 .collect(),
-            private: private_homes(Some(home)),
-            work_root: work_root.to_owned(),
-            own: private.to_vec(),
-            ..Self::default()
+            ..Self::covering(Some(home), (work_root, private))
         };
-        let homes: Vec<PathBuf> = view
-            .private
-            .iter()
-            .filter_map(|home| home.canonicalize().ok())
-            .flat_map(|real| through_system(&real))
-            .collect();
-        for dir in outermost(homes) {
-            view.hidden.push(dir);
-        }
-        view.homes_hidden = view.hidden.len();
         for dir in shared_dirs(home, extra) {
             if view.may_show(&dir).is_ok() {
                 view.add(dir, Show::CopyOnWrite);
@@ -1002,6 +1135,38 @@ impl View {
         if in_store {
             view.add(PathBuf::from(NIX_STORE), Show::ReadOnly);
         }
+        view.finish()
+    }
+
+    /// A view that shows nothing yet and covers the operator's homes
+    /// (`home`, and the account's: [`private_homes`]) where a system
+    /// directory shows them ([`Self::hidden`]); hunter's own, the work
+    /// root and its `private` paths, are covered once the rest is known
+    /// ([`Self::finish`]). The start of [`Self::plan`] and
+    /// [`Self::for_program`].
+    fn covering(home: Option<&Path>, (work_root, private): (&Path, &[PathBuf])) -> Self {
+        let mut view = Self {
+            private: private_homes(home),
+            work_root: work_root.to_owned(),
+            own: private.to_vec(),
+            ..Self::default()
+        };
+        let homes: Vec<PathBuf> = view
+            .private
+            .iter()
+            .filter_map(|home| home.canonicalize().ok())
+            .flat_map(|real| through_system(&real))
+            .collect();
+        view.hidden = outermost(homes);
+        view.homes_hidden = view.hidden.len();
+        view
+    }
+
+    /// The view in mount order, its links pruned, and what it covers of
+    /// hunter's own wherever anything shown shows it (the end of
+    /// [`Self::plan`] and [`Self::for_program`]).
+    fn finish(self) -> Self {
+        let mut view = self;
         // Parents first, so a directory inside another is mounted over
         // it; a read-only one inside another is shown by it already.
         view.dirs.sort_by_key(|(dir, _)| dir.components().count());
@@ -1063,6 +1228,39 @@ impl View {
         view.covered_files
             .retain(|file| !hidden.iter().any(|dir| file.starts_with(dir)));
         view
+    }
+
+    /// What a [`jail`] sees of the operator's tools: the one `program` it
+    /// runs (git), found where the daemon finds it, by the rules of
+    /// [`Self::plan`] for the program: the directory it was found in, a
+    /// `sandbox.extraPaths` directory holding the file it resolves to,
+    /// the Nix store whole for a file there; no parent of any. The jail
+    /// mounts every directory read-only: it writes nothing but the job
+    /// repo. It covers what a worker's sandbox covers ([`Self::hidden`],
+    /// [`Self::covered_files`]): the operator's homes (`home`, and the
+    /// account's) and hunter's own (the `work_root`, its `private` paths)
+    /// wherever anything shown shows them. A program whose file nothing
+    /// shown holds is refused ([`Self::program_unseen`]).
+    fn for_program(
+        home: Option<&Path>,
+        (work_root, private): (&Path, &[PathBuf]),
+        extra: &[PathBuf],
+        program: (PathBuf, PathBuf),
+    ) -> Self {
+        let mut view = Self::covering(home, (work_root, private));
+        if let Some(dir) = program.0.parent() {
+            view.show_dir(dir);
+        }
+        for dir in extra {
+            if program.1.starts_with(dir) {
+                view.show_dir(dir);
+            }
+        }
+        if program.1.starts_with(NIX_STORE) {
+            view.add(PathBuf::from(NIX_STORE), Show::ReadOnly);
+        }
+        view.program = Some(program);
+        view.finish()
     }
 
     /// Whether `path` lies in a directory a worker sees as the host has
@@ -1367,6 +1565,9 @@ pub struct Sandbox {
     /// more can be added ([`Args::mount_points`]).
     workspace: PathBuf,
     _scratch: Scratch,
+    /// Directories bound by descriptor (`--bind-fd`, [`own_dir`]), which
+    /// bwrap inherits ([`Self::command`]).
+    fds: Vec<OwnedFd>,
     _staged: Option<Staged>,
     _claim: Claim,
 }
@@ -1427,7 +1628,9 @@ impl Sandbox {
         // hidden by it. Made afresh: whatever is there (an earlier run's
         // leftovers, a symlink a worker put in its place) goes first.
         let scratch = Scratch::make(&ws.root)?;
-        args.bind("--bind", &scratch.0, "/tmp");
+        let tmp = own_dir(&scratch.0)?;
+        args.bind_fd(&tmp, Path::new("/tmp"));
+        let mut fds = vec![tmp];
         // In test builds, directories shown whole as `/opt` is: after
         // `/tmp`, under which they lie.
         for dir in test_system_dirs() {
@@ -1468,18 +1671,18 @@ impl Sandbox {
         // Before what protects or narrows a part of the job's, which one
         // holding the work root would undo.
         test_binds(&mut args);
-        // The clone's `.git` directory, in hunter's own clone
-        // (`Store::clone_dir`): never a path read from a file in it (a
-        // gitfile, `commondir`, alternates), which workers write.
-        let git = ws.clone.join(".git");
-        if git.is_dir() {
-            bind_job(&mut args, &view, &git);
-        }
+        // The clone's objects, which the job repo borrows, read-only, at the
+        // daemon's path for them ([`crate::clones::objects_of`]): never a
+        // path a file in the clone names (a gitfile, `commondir`,
+        // alternates), which workers of earlier versions could write.
+        clone_objects(&mut args, &ws.clone);
         fs::create_dir_all(build_cache)?;
         bind_job(&mut args, &view, build_cache);
         let staged = Staged::stage(ws)?;
         if let Some(staged) = &staged {
-            args.bind("--bind", &staged.stage, &staged.dir);
+            let stage = staged.stage.try_clone()?;
+            args.bind_fd(&stage, &staged.dir);
+            fds.push(stage);
         }
         if let Some(wrapper) = crate::child::ssh_wrapper_dir() {
             args.bind("--ro-bind-try", &wrapper, &wrapper);
@@ -1489,6 +1692,12 @@ impl Sandbox {
             .setenv("TMP", "/tmp")
             .setenv("TEMP", "/tmp")
             .setenv("GIT_SSH_COMMAND", git_ssh_command(&base, &home))
+            // Every git of the worker's sees objects as they are: a replace
+            // ref an earlier worker of the chain made (`refs/replace/*`)
+            // shows no reviewer other content than what ships. omp keeps
+            // the value it was started with for its tools, whatever a
+            // `.env` in the tree says.
+            .setenv("GIT_NO_REPLACE_OBJECTS", "1")
             .arg("--unsetenv")
             .arg("SSH_AUTH_SOCK")
             .arg("--unsetenv")
@@ -1507,6 +1716,7 @@ impl Sandbox {
             program: found,
             workspace: ws.root.canonicalize()?,
             _scratch: scratch,
+            fds,
             _staged: staged,
             _claim: claim,
         })
@@ -1545,6 +1755,9 @@ impl Sandbox {
             .arg(ENV_PROGRAM)
             .arg("--default-signal=TERM")
             .arg(program);
+        for fd in &self.fds {
+            cmd.inherit_fd(fd.as_fd());
+        }
         // In a session keyring of its own, which links nothing: the
         // daemon's links the operator's user keyring under systemd
         // (`KeyringMode=inherit`). And in a Landlock domain scoped to
@@ -1560,19 +1773,8 @@ impl Sandbox {
 
 /// The system's read-only part of every sandbox (module docs).
 fn system(args: &mut Args) {
-    args.bind("--ro-bind", "/usr", "/usr");
-    // A root link as the host has it: a symlink (`/bin -> usr/bin` on a
-    // merged-/usr system) as the same symlink, a directory (or anything
-    // else that exists) bound read-only, a missing one not at all.
-    for link in ROOT_LINKS {
-        if let Ok(target) = fs::read_link(link) {
-            args.arg("--symlink").arg(target).arg(link);
-        } else {
-            args.bind("--ro-bind-try", link, link);
-        }
-    }
-    args.bind("--ro-bind", "/etc", "/etc")
-        .bind("--ro-bind-try", "/opt", "/opt")
+    programs(args);
+    args.bind("--ro-bind-try", "/opt", "/opt")
         .arg("--proc")
         .arg("/proc")
         .arg("--dev")
@@ -1598,11 +1800,10 @@ fn system(args: &mut Args) {
         .arg("/var/tmp");
 }
 
-/// Bind the job's `path` (its workspace root, the clone's `.git`, which
-/// the worktree commits into, the build cache) read-write where it
-/// resolves to, the path git's gitfiles name (`git worktree add` writes
-/// the resolved one), and make its given path, the one the daemon's
-/// config and database hold, a link there: the work root or a clone may
+/// Bind the job's `path` (its workspace root, the build cache)
+/// read-write where it resolves to, and make its given path, the one the
+/// daemon's config and database hold, a link there: the work root or a
+/// clone may
 /// be reached through a symlink (`hunter/data -> /mnt/big/data`, a
 /// symlinked home), as a shown tool directory may ([`View::add`]). No
 /// link where the given path lies in a directory the sandbox shows as the
@@ -1732,7 +1933,9 @@ const fn test_system_dirs() -> Vec<PathBuf> {
 /// `hasconfig:remote.*.url:` matches its real remote, `onbranch:` the
 /// clone's `HEAD`. A `gitdir:` condition matches the clone's own path
 /// (`<workRoot>/repos/repo-<id>`), not wherever the operator keeps a
-/// checkout of the same repository.
+/// checkout of the same repository. No worker can steer what is read
+/// there: a job repo shares only the clone's objects, read-only, never
+/// its `.git/config` (with worktrees a worker could write it).
 fn worker_gitconfig(layer: &Path, clone: &Path) -> io::Result<PathBuf> {
     let at = if clone.is_dir() {
         clone
@@ -1772,6 +1975,261 @@ fn quoted(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// The clone's object store, read-only: what a job repo's alternates
+/// name ([`crate::clones::JobRepo`]), so the worker reads the clone's
+/// history and writes none of it. Nothing else of the clone's `.git`:
+/// its config, hooks, refs and worktree registry are the daemon's.
+///
+/// Over an empty, read-only `.git`: bwrap makes the directories a mount
+/// point needs where they are missing, and where `.git` falls under a
+/// writable mount already made (the job's `/tmp`, where a test's or an
+/// operator's work root may be), it would make `.git` there, writable,
+/// and the worker could write a file at the clone's `.git/config` path
+/// (one of its own, but one it should not have).
+///
+/// At the daemon's path for it ([`crate::clones::objects_of`]), and only
+/// where `.git` and `objects` there are directories, neither a symlink a
+/// worker of an earlier version could have left in the clone's `.git`,
+/// which bwrap would follow ([`own_objects`]); none is shown otherwise, and
+/// the worker's git finds no objects.
+fn clone_objects(args: &mut Args, clone: &Path) {
+    let objects = crate::clones::objects_of(clone);
+    if own_objects(&objects)
+        && let Some(git) = objects.parent()
+    {
+        args.arg("--tmpfs")
+            .arg(git)
+            .bind("--ro-bind", &objects, &objects)
+            .arg("--remount-ro")
+            .arg(git);
+    }
+}
+
+/// Whether `objects`, a clone's `.git/objects`, and its `.git` are
+/// directories themselves, not symlinks: a mount of it shows what the
+/// clone has, not a path a link names.
+fn own_objects(objects: &Path) -> bool {
+    let real_dir = |at: &Path| fs::symlink_metadata(at).is_ok_and(|meta| meta.is_dir());
+    real_dir(objects) && objects.parent().is_some_and(real_dir)
+}
+
+/// The directory at `path`, made if missing, opened as itself: an error
+/// when it is (or became) a symlink or anything but a directory. For a
+/// directory in a chain's workspace, which the chain's workers can
+/// replace, bound by its descriptor (`--bind-fd`), so bwrap binds the
+/// directory checked, never one a link put in its place.
+fn own_dir(path: &Path) -> io::Result<OwnedFd> {
+    fs::create_dir_all(path)?;
+    rustix::fs::open(path, flags::DIR_ITSELF, Mode::empty()).map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("{} is not a directory of its own", path.display()),
+        )
+    })
+}
+
+/// `/usr`, the links at `/` into it and `/etc`, read-only: the system's
+/// programs and their configuration.
+fn programs(args: &mut Args) {
+    args.bind("--ro-bind", "/usr", "/usr");
+    // A root link as the host has it: a symlink (`/bin -> usr/bin` on a
+    // merged-/usr system) as the same symlink, a directory (or anything
+    // else that exists) bound read-only, a missing one not at all.
+    for link in ROOT_LINKS {
+        if let Ok(target) = fs::read_link(link) {
+            args.arg("--symlink").arg(target).arg(link);
+        } else {
+            args.bind("--ro-bind-try", link, link);
+        }
+    }
+    args.bind("--ro-bind", "/etc", "/etc");
+}
+
+/// What a [`jail`]'s command may do to the job repo it is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// The repo is read-only.
+    Read,
+    /// The repo is writable (a reviewer's changes undone).
+    Write,
+}
+
+/// The command line, up to and including `--`, that runs `program` in
+/// the jail of a job repo, started in `repo` (a path inside the jail):
+/// how the daemon runs git in a repo a worker had: its config, hooks,
+/// attributes and refs are the worker's, and git runs code they name
+/// (`core.fsmonitor`, a hook, a filter). So that code runs with no more
+/// than the worker had, and less: bwrap with every namespace unshared
+/// (no network), an empty environment and `$HOME`, the system's programs
+/// and `/etc` read-only, and git's own install prefix if it lies elsewhere
+/// ([`View::for_program`]), read-only, an empty `/tmp`, the clone's `objects` (which
+/// the repo's alternates name) read-only, and the chain's workspace root
+/// `root`, which the daemon made, at `mount`, read-only, the repo's own
+/// directory in it (`repo`, with its `.git`) writable for
+/// [`Access::Write`]; nothing else of the host's. The repo's
+/// own `.git/config` is never read: the daemon's `config` is bound over
+/// it, read-only, and git is told the repo's git and common directory
+/// and work tree (`GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`), so a
+/// `.git` file a worker left is no repository to it and a `commondir`
+/// file leads it to no other config (git's refs backend still follows
+/// one, to refs in the workspace, the worker's either way). So a path
+/// in it, the repo's own included, that a worker made a symlink resolves
+/// in the jail and names nothing outside it (`crate::clones::JobRepo`).
+/// Its own process group, and gone with the process that started it.
+/// Started confined as a worker's sandbox is (`crate::util::run_cmd_scoped`,
+/// by every caller): in a session keyring of its own, so none of the
+/// daemon's keys, and a Landlock domain scoped to abstract unix sockets
+/// and signals, redundant with the namespaces as long as bwrap makes them
+/// and what still holds if a jailed process escaped them. An
+/// error when a path is not UTF-8 (the daemon runs commands from
+/// `&str`s) or bwrap or setpriv is not on its `PATH`.
+pub fn jail(
+    program: &OsStr,
+    (root, mount): (&Path, &Path),
+    repo: &Path,
+    (objects, config): (&Path, &Path),
+    access: Access,
+) -> io::Result<Vec<String>> {
+    // `program` (git) as the daemon finds it, shown as a worker's program
+    // is ([`View::for_program`]). Its directory comes first on the jail's
+    // `PATH`, so the name there is that one.
+    let (found, program) = resolve(program)?;
+    // The work root a workspace root lies in (`<work_root>/jobs/<origin>`),
+    // which no directory shown may overlap ([`shown`]).
+    let work_root = root.parent().and_then(Path::parent).unwrap_or(root);
+    let mut path = OsString::from(found.parent().unwrap_or(Path::new("/")));
+    path.push(":/usr/local/bin:/usr/bin:/bin");
+    if !own_objects(objects) {
+        return Err(io::Error::other(format!(
+            "{} is not a directory of the clone's own (a symlink, or missing): refused",
+            objects.display()
+        )));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let view = View::for_program(
+        home.as_deref(),
+        (work_root, jail_private()),
+        jail_extra_paths(),
+        (found, program),
+    );
+    if let Some(refused) = view.program_unseen() {
+        return Err(refused);
+    }
+    // The host paths of the mounts made in the job repo, a worker's: made
+    // ready now, with no worker running, following no symlink it left
+    // ([`mount_point`]): its `.git` and the tree must be directories of
+    // their own, the config a file.
+    let host = repo
+        .strip_prefix(mount)
+        .map(|rel| root.join(rel))
+        .map_err(|_| {
+            io::Error::other(format!("{} is not in {}", repo.display(), mount.display()))
+        })?;
+    mount_point(root, &host, MountKind::Dir)?;
+    mount_point(root, &host.join(".git").join("config"), MountKind::File)?;
+    let mut args = Args::default();
+    args.arg(bwrap()?)
+        .arg("--unshare-all")
+        .arg("--die-with-parent")
+        .arg("--new-session")
+        .arg("--clearenv")
+        .setenv("PATH", &path)
+        .setenv("HOME", "/tmp")
+        .setenv("LC_ALL", "C")
+        // No config but the daemon's (`config`, bound over the repo's
+        // own below), and no attributes but the repo's: none of the
+        // system's, which the jail shows, and none of a home.
+        .setenv("GIT_CONFIG_NOSYSTEM", "1")
+        .setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+        .setenv("GIT_ATTR_NOSYSTEM", "1")
+        .setenv("GIT_DIR", repo.join(".git"))
+        .setenv("GIT_COMMON_DIR", repo.join(".git"))
+        .setenv("GIT_WORK_TREE", repo)
+        // The repo's objects and history as they are: no replace refs
+        // (which could show another object in place of one that ships),
+        // no grafts and no shallow file (which could give a commit other
+        // parents). Paths that cannot exist: git reads no file there, and
+        // says nothing (an empty file is a graft file it warns about, and
+        // a shallow file that makes the repo shallow).
+        .setenv("GIT_NO_REPLACE_OBJECTS", "1")
+        .setenv("GIT_GRAFT_FILE", "/dev/null/grafts")
+        .setenv("GIT_SHALLOW_FILE", "/dev/null/shallow")
+        // An untracked cache in the index (a worker's git may have made
+        // one) records the tree at the path it was made at, never the
+        // jail's: git would only warn that it cannot use it here.
+        .setenv("GIT_DISABLE_UNTRACKED_CACHE", "1");
+    programs(&mut args);
+    // `/tmp` first, so a program shown from under it lands on the jail's
+    // `/tmp` rather than being hidden by it.
+    args.arg("--tmpfs").arg("/tmp");
+    // In test builds, directories shown whole as `/usr` is: after `/tmp`,
+    // under which they lie.
+    for dir in test_system_dirs() {
+        args.bind("--ro-bind", &dir, &dir);
+    }
+    // What the jail covers, as a worker's sandbox does ([`View::hidden`]):
+    // the operator's homes a system directory shows; then, after the
+    // view's mounts, hunter's own wherever anything shown shows it (a
+    // work root, `config.json` or the database under `/usr` or `/etc`),
+    // before the workspace root, the clone's objects and the daemon's
+    // config for the repo land in it.
+    let (homes, own) = view.hidden.split_at(view.homes_hidden);
+    for dir in homes {
+        args.tmpfs(dir);
+    }
+    // As a worker's sandbox shows them ([`View::add`]), read-only: each
+    // directory at the path it resolves to, its given path a symlink
+    // there.
+    for (dir, _) in &view.dirs {
+        args.bind("--ro-bind", dir, dir);
+    }
+    for (link, mount) in &view.links {
+        args.symlink(mount, link);
+    }
+    for dir in own {
+        args.tmpfs(dir);
+    }
+    for file in &view.covered_files {
+        args.bind("--ro-bind", "/dev/null", file);
+    }
+    args.arg("--proc")
+        .arg("/proc")
+        .arg("--dev")
+        .arg("/dev")
+        .bind("--ro-bind", objects, objects);
+    // The command dies with bwrap's waiting process, as a worker does
+    // (`Sandbox::command`): re-armed by `setpriv` inside.
+    let setpriv = setpriv()?;
+    args.bind("--ro-bind", root, mount);
+    // Writable, the tree alone (its `.git` included): not the review
+    // outputs, the daemon's markers, `tmp/` or `out/` beside it, which
+    // code a submodule's own config names may run near (the clean's
+    // `submodule foreach`). Bound from the host path the tree has, a
+    // directory of its own (`JobRepo`), with no worker running.
+    if matches!(access, Access::Write) {
+        args.bind("--bind", &host, repo);
+    }
+    args.bind("--ro-bind", config, repo.join(".git").join("config"))
+        .bind("--ro-bind", setpriv, setpriv)
+        .arg("--remount-ro")
+        .arg("/")
+        .arg("--chdir")
+        .arg(repo)
+        .arg("--")
+        .arg(setpriv)
+        .arg("--pdeathsig")
+        .arg("KILL")
+        .arg("--");
+    args.args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string().map_err(|arg| {
+                io::Error::other(format!("{} is not UTF-8", Path::new(&arg).display()))
+            })
+        })
+        .collect()
 }
 
 /// The `GIT_SSH_COMMAND` a worker's git runs ssh with: ssh with the
@@ -1845,7 +2303,11 @@ impl Drop for Claim {
 /// the stage by a daemon that died mid-run, an output goes back after
 /// the chain's next run.
 struct Staged {
-    stage: PathBuf,
+    /// The chain's `out/`, opened as itself ([`own_dir`]): every move in
+    /// and out of it is relative to this descriptor, never through a
+    /// link a worker put at its path.
+    stage: OwnedFd,
+    stage_path: PathBuf,
     dir: PathBuf,
     names: Vec<OsString>,
 }
@@ -1875,39 +2337,47 @@ impl Staged {
                 }
             }
         }
-        let stage = ws.root.join(OUTPUTS_DIR);
+        let stage_path = ws.root.join(OUTPUTS_DIR);
         // A worker sees the workspace root: what it left in the stage's
         // place that is not a directory (a symlink to a directory of the
         // operator's, say) is removed, never bound or moved into.
-        if fs::symlink_metadata(&stage).is_ok_and(|m| !m.is_dir()) {
-            remove_layer(&stage)?;
+        if fs::symlink_metadata(&stage_path).is_ok_and(|m| !m.is_dir()) {
+            remove_layer(&stage_path)?;
         }
-        fs::create_dir_all(&stage)?;
+        let stage = own_dir(&stage_path)?;
         fs::create_dir_all(&dir)?;
         for name in &names {
             let at = dir.join(name);
             if fs::symlink_metadata(&at).is_ok() {
-                move_file(&at, &stage.join(name))?;
+                move_at(rustix::fs::CWD, &at, &stage, Path::new(name))?;
             }
         }
-        Ok(Some(Self { stage, dir, names }))
+        Ok(Some(Self {
+            stage,
+            stage_path,
+            dir,
+            names,
+        }))
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !fs::symlink_metadata(&self.stage).is_ok_and(|m| m.is_dir()) {
-            tracing::warn!(
-                "sandbox: output stage {} is no longer a directory; outputs left",
-                self.stage.display()
-            );
-            return;
-        }
+        // Through the stage's descriptor: the directory staged into, even
+        // if a worker has since put something else at its path.
         for name in &self.names {
-            let from = self.stage.join(name);
-            match fs::symlink_metadata(&from) {
-                Ok(meta) if meta.is_file() => {
-                    if let Err(e) = move_file(&from, &self.dir.join(name)) {
+            let from = self.stage_path.join(name);
+            let found =
+                rustix::fs::statat(&self.stage, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW);
+            match found.map(|st| rustix::fs::FileType::from_raw_mode(st.st_mode)) {
+                Ok(rustix::fs::FileType::RegularFile) => {
+                    let back = move_at(
+                        &self.stage,
+                        Path::new(name),
+                        rustix::fs::CWD,
+                        &self.dir.join(name),
+                    );
+                    if let Err(e) = back {
                         tracing::warn!("sandbox: putting back output {}: {e}", from.display());
                     }
                 }
@@ -1921,27 +2391,28 @@ impl Drop for Staged {
     }
 }
 
-/// Move the file at `from` to `to` by rename, or, where they are on two
-/// filesystems (the work root's `out/` and `jobs/` on different mounts),
-/// by a copy: `from`, never followed if a symlink, is copied into a new
-/// file next to `to` (`create_new`: a symlink there is refused, not
-/// followed), which is renamed over `to` (replacing whatever is there,
-/// a worker's symlink included, without following it) and then `from`
-/// is removed. Only a regular file is copied.
-fn move_file(from: &Path, to: &Path) -> io::Result<()> {
+/// Move the file `from` in the directory `from_dir` to `to` in `to_dir`
+/// (a descriptor, or `CWD` for a path of the daemon's) by rename, or,
+/// where they are on two filesystems (the work root's `out/` and `jobs/`
+/// on different mounts), by a copy: `from`, never followed if a symlink
+/// and only a regular file, is copied into a new file next to `to`
+/// (`O_EXCL`: a symlink there is refused, not followed), which is renamed
+/// over `to` (replacing whatever is there, a worker's symlink included,
+/// without following it), and then `from` is removed.
+fn move_at(from_dir: impl AsFd, from: &Path, to_dir: impl AsFd, to: &Path) -> io::Result<()> {
     // Any failed rename tries the copy, which fails with its own error
-    // where the rename's was not `CrossesDevices` (a missing source, no
+    // where the rename's was not `EXDEV` (a missing source, no
     // permission).
-    fs::rename(from, to).or_else(|_| copy_over(from, to))
-}
-
-/// [`move_file`] across filesystems.
-fn copy_over(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut src = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(from)?;
+    if rustix::fs::renameat(&from_dir, from, &to_dir, to).is_ok() {
+        return Ok(());
+    }
+    let src = rustix::fs::openat(
+        &from_dir,
+        from,
+        crate::worker_files::flags::READ.union(crate::worker_files::flags::ITSELF),
+        Mode::empty(),
+    )?;
+    let mut src = fs::File::from(src);
     let meta = src.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other(format!(
@@ -1949,32 +2420,38 @@ fn copy_over(from: &Path, to: &Path) -> io::Result<()> {
             from.display()
         )));
     }
-    let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else {
-        return Err(io::Error::other(format!("{} names no file", to.display())));
-    };
     let mut part = OsString::from(".");
-    part.push(name);
+    part.push(to.file_name().unwrap_or_default());
     part.push(".hunter-part");
-    let part = dir.join(part);
+    let part = to.with_file_name(part);
     // A leftover of a move cut short, or anything a worker put there:
-    // `remove_file` takes a symlink itself, never its target, and what it
-    // cannot remove `create_new` below refuses.
-    let _ = fs::remove_file(&part);
+    // unlinked itself, never followed, and what cannot be removed the
+    // `O_EXCL` open below refuses.
+    let _ = rustix::fs::unlinkat(&to_dir, &part, rustix::fs::AtFlags::empty());
+
     let copied = (|| {
-        let mut dst = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)?;
+        let dst = rustix::fs::openat(
+            &to_dir,
+            &part,
+            flags::NEW.union(flags::ITSELF),
+            // The mode `st_mode` gives, its file type dropped.
+            Mode::from_raw_mode(std::os::unix::fs::PermissionsExt::mode(&meta.permissions())),
+        )?;
+        let mut dst = fs::File::from(dst);
         io::copy(&mut src, &mut dst)?;
-        dst.set_permissions(meta.permissions())?;
         dst.sync_all()?;
-        fs::rename(&part, to)
+        rustix::fs::renameat(&to_dir, &part, &to_dir, to)?;
+        Ok::<_, io::Error>(())
     })();
     if let Err(e) = copied {
-        let _ = fs::remove_file(&part);
+        let _ = rustix::fs::unlinkat(&to_dir, &part, rustix::fs::AtFlags::empty());
         return Err(e);
     }
-    fs::remove_file(from)
+    Ok(rustix::fs::unlinkat(
+        &from_dir,
+        from,
+        rustix::fs::AtFlags::empty(),
+    )?)
 }
 
 /// Start a probe sandbox, as a worker running `program` (`ompBin`) with
@@ -1991,6 +2468,13 @@ fn copy_over(from: &Path, to: &Path) -> io::Result<()> {
 /// worker would start and exit 1 at once, read as its own failure; and a
 /// program the sandbox did not show would have every worker exit 127.
 /// Nor is a kernel without Landlock's scopes ([`landlock_scopes`]).
+///
+/// Then a probe [`jail`], with the jail's own flags: it unshares every
+/// namespace (`--unshare-all`: user, mount, IPC, PID, network, UTS,
+/// cgroup), more than a worker's sandbox, so a host that allows the one
+/// and forbids a namespace only the jail makes (systemd's
+/// `RestrictNamespaces=` without `net`, say) would start a daemon whose
+/// every git in a job repo fails, and no fix, review or engage could end.
 /// `private` as [`Sandbox::for_worker`] takes them, hidden as there.
 pub fn check(
     work_root: &Path,
@@ -2001,6 +2485,10 @@ pub fn check(
     bwrap()?;
     setpriv()?;
     landlock_scopes()?;
+    // The first check's, the daemon's at startup: what every later jail
+    // may show its git from ([`jail_extra_paths`]).
+    let _ = JAIL_EXTRA_PATHS.set(extra_paths.to_vec());
+    let _ = JAIL_PRIVATE.set(private.to_vec());
     let (found, file) = resolve(OsStr::new(program))
         .map_err(|e| anyhow::anyhow!("ompBin {program}: {e}: hunter runs every worker with it"))?;
     if let Some(home) = std::env::var_os("HOME")
@@ -2021,11 +2509,7 @@ pub fn check(
     let hidden: Vec<PathBuf> = std::iter::once(work_root.to_path_buf())
         .chain(private.iter().cloned())
         .collect();
-    let probed = probe_in(&probe, &hidden, program, extra_paths);
-    if let Err(e) = remove_layer(&probe) {
-        tracing::warn!("removing the sandbox probe {}: {e}", probe.display());
-    }
-    probed.map_err(|e| {
+    let probed = probe_in(&probe, &hidden, program, extra_paths).map_err(|e| {
         anyhow::anyhow!(
             "cannot start a worker sandbox for {} ({e}). hunter runs every worker under bwrap \
              and starts none without it. Needs bubblewrap 0.11 or later (0.12 recommended), \
@@ -2035,7 +2519,69 @@ pub fn check(
              systemd's RestrictNamespaces=",
             file.display()
         )
-    })
+    });
+    let probed = probed.and_then(|()| {
+        jail_probe_in(&probe).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot start a git jail ({e}). hunter runs its git in a worker's repository \
+                 only in a jail of bwrap --unshare-all, which needs user, mount, IPC, PID, \
+                 network, UTS and cgroup namespaces: check systemd's RestrictNamespaces= (it \
+                 must allow all of them) or a container that forbids one; and a git the jail \
+                 shows (one in your home only if named in sandbox.extraPaths)"
+            )
+        })
+    });
+    if let Err(e) = remove_layer(&probe) {
+        tracing::warn!("removing the sandbox probe {}: {e}", probe.display());
+    }
+    probed
+}
+
+/// The `sandbox.extraPaths` a [`jail`] may show its program from, as
+/// [`check`] was given them at startup (the daemon's config, which a
+/// restart changes); none before it ran.
+fn jail_extra_paths() -> &'static [PathBuf] {
+    JAIL_EXTRA_PATHS.get().map_or(&[], Vec::as_slice)
+}
+
+static JAIL_EXTRA_PATHS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+/// hunter's own paths besides the work root (`Config::private_paths`) a
+/// [`jail`] covers wherever what it shows holds them, as [`check`] was
+/// given them at startup; none before it ran.
+fn jail_private() -> &'static [PathBuf] {
+    JAIL_PRIVATE.get().map_or(&[], Vec::as_slice)
+}
+
+static JAIL_PRIVATE: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+/// [`check`]'s jail probe in the scratch directory `probe`: the jail's
+/// git (`crate::clones::GIT`, as the daemon finds it) asked its version
+/// in a [`jail`] of a workspace root there, as a job repo's git runs.
+fn jail_probe_in(probe: &Path) -> io::Result<()> {
+    let root = probe.join("jail-root");
+    let objects = probe.join("jail-objects");
+    fs::create_dir_all(root.join("tree").join(".git"))?;
+    fs::write(root.join("tree").join(".git").join("config"), "")?;
+    fs::create_dir_all(&objects)?;
+    let config = probe.join("jail-config");
+    fs::write(&config, "")?;
+    let mount = objects.with_file_name("jail-mount");
+    let argv = jail(
+        OsStr::new(crate::clones::GIT),
+        (&root, &mount),
+        &mount.join("tree"),
+        (&objects, &config),
+        Access::Read,
+    )?;
+    let mut argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    argv.extend([crate::clones::GIT, "--version"]);
+    let (rc, out) = crate::util::run_cmd_scoped(&argv, None, 30);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("exit {rc}: {}", out.trim())))
+    }
 }
 
 /// Landlock with the scopes for abstract unix sockets and signals (ABI 6,
@@ -2060,11 +2606,11 @@ fn landlock_scopes() -> anyhow::Result<()> {
 
 /// [`check`]'s work in the scratch directory `probe`: the sandbox a
 /// worker running `program` gets, running `sh` in its place, which checks
-/// the path the program is run by is there to run, and that a worktree's
-/// gitfile, naming the clone's `.git` where it resolves to as `git
-/// worktree add` writes it, leads to it (a work root reached through a
-/// symlink, [`bind_job`]). `private` hidden as a worker's are: the
-/// probe's work root is `probe`, in the real one.
+/// the path the program is run by is there to run, and that a job repo's
+/// alternates, naming the clone's objects as the daemon does, lead to
+/// them (a work root reached through a symlink, [`clone_objects`]).
+/// `private` hidden as a worker's are: the probe's work root is `probe`,
+/// in the real one.
 fn probe_in(
     probe: &Path,
     private: &[PathBuf],
@@ -2073,13 +2619,13 @@ fn probe_in(
 ) -> io::Result<()> {
     use std::io::Read as _;
     let ws = Workspace::for_chain(probe, &probe.join("clone"), 0).of_repo(0);
-    fs::create_dir_all(&ws.tree)?;
-    let worktree = ws.clone.join(".git/worktrees/tree");
-    fs::create_dir_all(&worktree)?;
-    fs::write(
-        ws.tree.join(".git"),
-        format!("gitdir: {}\n", worktree.canonicalize()?.display()),
-    )?;
+    // The clone's object store, which a job repo names in its alternates
+    // as `clone_objects` finds it.
+    fs::create_dir_all(ws.clone.join(".git").join("objects"))?;
+    let info = ws.tree.join(".git/objects/info");
+    fs::create_dir_all(&info)?;
+    let objects = crate::clones::objects_of(&ws.clone);
+    fs::write(info.join("alternates"), format!("{}\n", objects.display()))?;
     let lower = probe.join("lower");
     fs::create_dir_all(&lower)?;
     fs::write(lower.join("probe"), b"")?;
@@ -2101,8 +2647,8 @@ fn probe_in(
         .arg(
             "test -e \"$0\" || { echo \"the overlay $0 is not there\" >&2; exit 1; }\n\
              test -x \"$1\" || { echo \"$1, the worker program, is not there to run\" >&2; exit 1; }\n\
-             gitdir=$(sed -n 's/^gitdir: //p' .git)\n\
-             test -d \"$gitdir\" || { echo \"a worktree's git directory $gitdir is not there\" >&2; exit 1; }",
+             objects=$(cat .git/objects/info/alternates)\n\
+             test -d \"$objects\" || { echo \"the clone's objects $objects, which a job repo borrows, are not there\" >&2; exit 1; }",
         )
         .arg(seen.join("probe"))
         .arg(found)
@@ -2123,4 +2669,127 @@ fn probe_in(
         "{status}: {}",
         String::from_utf8_lossy(&said).trim()
     )))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use rustix::fs::OFlags;
+
+    /// The jail shows the directory its git was found in and, for a git
+    /// that resolves elsewhere, the `sandbox.extraPaths` directory holding
+    /// its file, read-only, and nothing beside them: without that entry
+    /// such a git is refused.
+    #[test]
+    fn a_jails_git_resolving_elsewhere_runs_only_if_named() {
+        let dir = std::env::temp_dir().join(format!("jail-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (home, work_root) = (dir.join("home"), dir.join("work"));
+        let tools = home.join("tools/git");
+        fs::create_dir_all(tools.join("libexec")).unwrap();
+        fs::create_dir_all(home.join("bin")).unwrap();
+        fs::create_dir_all(&work_root).unwrap();
+        let file = tools.join("libexec/git");
+        fs::write(&file, "").unwrap();
+        let found = home.join("bin/git");
+        std::os::unix::fs::symlink(&file, &found).unwrap();
+
+        let own = (work_root.as_path(), &[][..]);
+        let unnamed = View::for_program(None, own, &[], (found.clone(), file.clone()));
+        let named = View::for_program(None, own, std::slice::from_ref(&tools), (found, file));
+
+        assert!(unnamed.program_unseen().is_some());
+        assert!(named.program_unseen().is_none());
+        let mut shown: Vec<_> = named
+            .dirs
+            .iter()
+            .map(|(d, show)| (d.clone(), *show))
+            .collect();
+        shown.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            shown,
+            [
+                (home.join("bin"), Show::ReadOnly),
+                (tools.clone(), Show::ReadOnly)
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A chain twenty thousand directories deep, one of them mode 000,
+    /// with a file and a symlink to a file outside at the bottom, goes on
+    /// a thread with a 64 KiB stack (about three bytes a level: no walk
+    /// that recursed would fit) under a limit of 32 open files; the file
+    /// the symlink names stays.
+    #[test]
+    fn a_very_deep_tree_goes_with_a_small_stack_and_few_descriptors() {
+        let dir = std::env::temp_dir().join(format!("deep-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside");
+        fs::write(&outside, "kept\n").unwrap();
+        let root = dir.join("tree");
+        fs::create_dir(&root).unwrap();
+        let mut cur = rustix::fs::open(
+            &root,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        for depth in 0..20_000 {
+            rustix::fs::mkdirat(&cur, "d", Mode::from_raw_mode(0o700)).unwrap();
+            let next = rustix::fs::openat(
+                &cur,
+                "d",
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap();
+            if depth == 10_000 {
+                rustix::fs::chmod(format!("/proc/self/fd/{}", cur.as_raw_fd()), Mode::empty())
+                    .unwrap();
+            }
+            cur = next;
+        }
+        let bottom = rustix::fs::openat(
+            &cur,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let file = rustix::fs::openat(
+            &bottom,
+            "file",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        drop(file);
+        rustix::fs::symlinkat(&outside, &bottom, "link").unwrap();
+        drop((bottom, cur));
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        rustix::process::setrlimit(
+            rustix::process::Resource::Nofile,
+            rustix::process::Rlimit {
+                current: Some(32),
+                maximum: limit.maximum,
+            },
+        )
+        .unwrap();
+
+        let removing = root.clone();
+        let removed = std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || remove_layer(&removing))
+            .unwrap()
+            .join()
+            .unwrap();
+
+        removed.unwrap();
+        assert!(!root.exists());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "kept\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

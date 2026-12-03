@@ -304,9 +304,11 @@ pub(super) async fn publishes_as_reviewed(record: &StepRecord, ws: &Workspace) -
     let Some(saved) = record.verdict.as_ref() else {
         return false;
     };
+    // One git cannot read now is not known to publish only: its retry
+    // runs as any, and ends on that failure kept at its publish.
     record.step == Step::Publish
         && record.rewrite.is_none()
-        && covers(saved, &tree_state(&ws.tree).await)
+        && tree_state(ws).await.is_ok_and(|now| covers(saved, &now))
 }
 
 /// A reviewed tree to put back to ([`undo`]), and the fixer's description:
@@ -353,6 +355,10 @@ pub(super) struct Reviewed {
     /// this attempt or found unrecorded at its start. Any other report
     /// starts the fix over ([`Self::concluded_on_report`]).
     held: bool,
+    /// Why the fixer's finished run left nothing to ship, where
+    /// [`ready_to_ship`] found so: no commits, or no description
+    /// (`conclude_fix`'s failure).
+    pub unready: Option<String>,
 }
 
 impl Reviewed {
@@ -650,7 +656,7 @@ impl Rounds<'_> {
         if !follow_ups.is_empty() {
             let _ = write!(report, "\n\n{}", follow_ups_note(follow_ups));
         }
-        if let Err(e) = std::fs::write(start.ws.tree.join(BLOCKED_REPORT), &report) {
+        if let Err(e) = write_tree_file(&start.ws.tree, BLOCKED_REPORT, report.as_bytes()) {
             tracing::warn!("fix #{}: holding on the review: {e}", start.finding.id);
             return false;
         }
@@ -916,6 +922,7 @@ pub(super) async fn review_fix(
         failure: None,
         record,
         held: false,
+        unready: None,
     };
     // Answers the store cannot take would be lost to the next reviewer:
     // the attempt fails, kept at its step, and its retry records them.
@@ -949,7 +956,7 @@ pub(super) async fn review_fix(
             // fix was under review: no reviewer runs, and the fix ships as
             // it stands, with what the review came to.
             Step::Review(_) if cfg.review_max_rounds == 0 => Flow::Finish(Ending::default()),
-            Step::Review(round) => next_round(&rounds, lane, &mut job, round).await,
+            Step::Review(round) => next_round(&rounds, &mut job, round).await,
             Step::Answer(round) => {
                 let released = after_hold.take();
                 answer(&rounds, &mut job, (round, owed.take()), released).await
@@ -958,7 +965,7 @@ pub(super) async fn review_fix(
             Step::Publish => publish(&rounds, &mut job).await,
         };
         let flow = match flow {
-            Flow::Finish(ending) => finish(&rounds, lane, &mut job, ending).await,
+            Flow::Finish(ending) => finish(&rounds, &mut job, ending).await,
             flow => flow,
         };
         match flow {
@@ -971,15 +978,19 @@ pub(super) async fn review_fix(
 
 /// Whether `start`'s tree holds a report: `BLOCKED.md`, or a decline.
 fn has_report(start: &FixStart) -> bool {
-    let tree = &start.ws.tree;
-    tree.join(BLOCKED_REPORT).exists() || tree.join(decline_report(start.finding.kind)).exists()
+    let (root, tree) = (&start.ws.root, &start.ws.tree);
+    [BLOCKED_REPORT, decline_report(start.finding.kind)]
+        .iter()
+        .any(|report| crate::worker_files::left(root, &tree.join(report)))
 }
 
 /// Remove from `tree` every report a worker may leave: `BLOCKED.md` and
 /// both declines.
 fn remove_reports(tree: &Path) {
     for report in [BLOCKED_REPORT, "NOT-A-BUG.md", "DECLINED.md"] {
-        let _ = std::fs::remove_file(tree.join(report));
+        // Beneath the workspace root, never through a symlinked tree
+        // (`crate::worker_files`).
+        let _ = crate::worker_files::remove(tree.parent().unwrap_or(tree), &tree.join(report));
     }
 }
 
@@ -995,30 +1006,37 @@ fn remove_reports(tree: &Path) {
 /// kept to publish.
 async fn implemented(rounds: &Rounds<'_>, job: &mut Reviewed) -> Flow {
     let start = rounds.start;
-    let now = tree_state(&start.ws.tree).await;
-    if job
-        .record
-        .verdict
-        .as_ref()
-        .is_some_and(|saved| covers(saved, &now))
-    {
-        rounds.go(job, Step::Publish).await;
-        return Flow::On;
+    if let Some(saved) = job.record.verdict.clone() {
+        match tree_state(&start.ws).await {
+            Ok(now) if covers(&saved, &now) => {
+                rounds.go(job, Step::Publish).await;
+                return Flow::On;
+            }
+            Ok(_) => {}
+            Err(why) => return end_unanswered(job, &why),
+        }
     }
     job.record.verdict = None;
-    let ready = ready_to_ship(start, &job.rr).await;
+    let ready = match ready_to_ship(start, job).await {
+        Ok(ready) => ready,
+        Err(why) => return end_unanswered(job, &why),
+    };
     if rounds.cfg.review_max_rounds == 0 {
         // Unreviewed, it ships as it stands, as it always has; a fixer
         // that finished with nothing to ship is `conclude_fix`'s failure.
-        if ready || job_state(&job.rr) != FinishedState::Done {
-            job.ending = Some(Ending::default());
-        }
         if ready {
+            let now = match tree_state(&start.ws).await {
+                Ok(now) => now,
+                Err(why) => return end_unanswered(job, &why),
+            };
             job.record.verdict = Some(Saved {
                 note: None,
                 tree: now,
             });
             rounds.go(job, Step::Publish).await;
+        }
+        if ready || job_state(&job.rr) != FinishedState::Done {
+            job.ending = Some(Ending::default());
         }
         return Flow::End;
     }
@@ -1042,7 +1060,7 @@ async fn implemented(rounds: &Rounds<'_>, job: &mut Reviewed) -> Flow {
 /// kept at this step ([`Reviewed::failure`]): the loop reads what is open
 /// from the record, so its issues would reach no fixer. The retry runs the
 /// round again.
-async fn next_round(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed, round: u32) -> Flow {
+async fn next_round(rounds: &Rounds<'_>, job: &mut Reviewed, round: u32) -> Flow {
     let start = rounds.start;
     let Some((earlier, settled, shown)) = before_round(rounds, job).await else {
         return Flow::End;
@@ -1064,7 +1082,15 @@ async fn next_round(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed, ro
         }
     };
     let (run, head, verdict, raised_follow_ups) =
-        review_round(rounds, lane, job, shown, (cap, wall), (&earlier, &settled)).await;
+        match review_round(rounds, job, shown, (cap, wall), (&earlier, &settled)).await {
+            Ok(round) => round,
+            Err(RoundUnanswered { run, why }) => {
+                if let Some(run) = run {
+                    add_spend(&mut job.rr, &run);
+                }
+                return end_unanswered(job, &why);
+            }
+        };
     if let Some(run) = &run {
         add_spend(&mut job.rr, run);
     }
@@ -1243,7 +1269,7 @@ async fn record_round(
     // Answers still waiting in the file (their record failed) were to the
     // rounds before this one, which was reviewed without them: kept, they
     // would be recorded as answers to this round.
-    let _ = std::fs::remove_file(start.ws.root.join(ANSWERS_FILE));
+    let _ = crate::worker_files::remove_beside(&start.ws.root.join(ANSWERS_FILE));
     Ok(())
 }
 
@@ -1295,12 +1321,10 @@ async fn read_verdicts(rounds: &Rounds<'_>, shown: u32, earlier: &[ChainIssue]) 
 /// as that reviewer left it, covers no tree: it ships in this attempt, and
 /// any later one puts the tree back and reviews it again in a new pass. A
 /// review whose record cannot be read ships without its summary, logged.
-async fn finish(
-    rounds: &Rounds<'_>,
-    lane: &mut Lane,
-    job: &mut Reviewed,
-    mut ending: Ending,
-) -> Flow {
+/// The verdict covers the commit the review came to, `HEAD` before the
+/// clean: a clean that left `HEAD` elsewhere fails the attempt, nothing
+/// shipped.
+async fn finish(rounds: &Rounds<'_>, job: &mut Reviewed, mut ending: Ending) -> Flow {
     let start = rounds.start;
     match rounds.review().await {
         Ok(review) => with_summary(&mut ending, review_summary(&review)),
@@ -1314,7 +1338,26 @@ async fn finish(
         return Flow::End;
     }
     let fid = start.finding.id;
-    let cleaned = match clean_tree(lane, start).await {
+    // The commit the review came to its ending on, read before the
+    // clean, whose git (`reset --hard`, `submodule foreach`) runs in the
+    // job repo with the worker's config: `crate::clones::JobRepo` turns
+    // off what of it can run code, and a verdict never covers a commit
+    // anything that still ran moved `HEAD` to.
+    let bound = match tree_state(&start.ws).await {
+        Ok(tree) => tree.head,
+        Err(why) => return end_unanswered(job, &why),
+    };
+    if let Some(note) = drop_overrides(start).await {
+        let _ = fix_event(
+            rounds.store(),
+            "review",
+            fid,
+            start.job,
+            format!("#{fid} {note}"),
+        )
+        .await;
+    }
+    let cleaned = match clean_tree(start).await {
         Ok(cleaned) if cleaned.is_empty() => None,
         Ok(cleaned) => Some(format!(
             "#{fid} the tree was cleaned before shipping: {}",
@@ -1325,7 +1368,20 @@ async fn finish(
     if let Some(message) = cleaned {
         let _ = fix_event(rounds.store(), "review", fid, start.job, message).await;
     }
-    let tree = tree_state(&start.ws.tree).await;
+    let tree = match tree_state(&start.ws).await {
+        Ok(tree) => tree,
+        Err(why) => return end_unanswered(job, &why),
+    };
+    if let Some(bound) = bound
+        && tree.head.as_deref() != Some(bound.as_str())
+    {
+        let now = tree.head.as_deref().unwrap_or_default();
+        job.failure = Some(format!(
+            "{HEAD_MOVED}: HEAD is {now} after the tree was cleaned for shipping, not {bound}, \
+             the commit the review came to; nothing ships"
+        ));
+        return Flow::End;
+    }
     job.record.verdict = Some(Saved {
         note: ending.note,
         tree,
@@ -1349,7 +1405,10 @@ async fn finish(
 /// by hand while the job waited to be curated), is reviewed again
 /// ([`review_again`]).
 async fn curation(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed) -> Flow {
-    let now = tree_state(&rounds.start.ws.tree).await;
+    let now = match tree_state(&rounds.start.ws).await {
+        Ok(now) => now,
+        Err(why) => return end_unanswered(job, &why),
+    };
     let Some(saved) = job
         .record
         .verdict
@@ -1364,7 +1423,10 @@ async fn curation(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed) -> F
     };
     match curate(rounds, lane, job, &mut ending).await {
         Curated::Accepted => {
-            let tree = tree_state(&rounds.start.ws.tree).await;
+            let tree = match tree_state(&rounds.start.ws).await {
+                Ok(tree) => tree,
+                Err(why) => return end_unanswered(job, &why),
+            };
             job.record.verdict = Some(Saved {
                 note: ending.note,
                 tree,
@@ -1396,7 +1458,10 @@ async fn curation(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed) -> F
 /// the verdict) is reviewed again ([`review_again`]); with the review off,
 /// that ships it as it stands, with what the review came to ([`finish`]).
 async fn publish(rounds: &Rounds<'_>, job: &mut Reviewed) -> Flow {
-    let now = tree_state(&rounds.start.ws.tree).await;
+    let now = match tree_state(&rounds.start.ws).await {
+        Ok(now) => now,
+        Err(why) => return end_unanswered(job, &why),
+    };
     match &job.record.verdict {
         Some(saved) if covers(saved, &now) => {
             job.ending = Some(Ending {
@@ -1415,8 +1480,10 @@ async fn publish(rounds: &Rounds<'_>, job: &mut Reviewed) -> Flow {
 /// its fixer's state.
 async fn review_again(rounds: &Rounds<'_>, job: &mut Reviewed) -> Flow {
     job.record.verdict = None;
-    if !ready_to_ship(rounds.start, &job.rr).await {
-        return Flow::End;
+    match ready_to_ship(rounds.start, job).await {
+        Ok(true) => {}
+        Ok(false) => return Flow::End,
+        Err(why) => return end_unanswered(job, &why),
     }
     rounds.go(job, Step::Review(1)).await;
     Flow::On
@@ -1480,8 +1547,11 @@ enum Curated {
 /// commit, or with no transcript to resume (logged).
 async fn curation_due(rounds: &Rounds<'_>, job: &Reviewed) -> Option<(usize, String)> {
     let (cfg, start) = (rounds.cfg, rounds.start);
+    // One git could not count is not curated: the commits ship as they
+    // are, the curation never failing the fix.
     let commits = commit_count(start)
         .await
+        .ok()
         .filter(|n| cfg.review_curate && *n > 1)?;
     let Some(session) = job.rr.session_file.clone() else {
         let fid = start.finding.id;
@@ -1514,9 +1584,16 @@ async fn curated_head(
         let _ = fix_event(rounds.store(), "review", fid, start.job, message).await;
     };
     let tree = &start.ws.tree;
+    let before = match tree_state(&start.ws).await {
+        Ok(before) => before,
+        Err(why) => {
+            note(format!("skipped ({GIT_UNANSWERED}: {})", why.0)).await;
+            return Curated::Not;
+        }
+    };
     let curating = ReviewedTree {
-        before: tree_state(tree).await,
-        description: std::fs::read(tree.join(DESCRIPTION)).unwrap_or_default(),
+        before,
+        description: read_tree_file(tree, DESCRIPTION).unwrap_or_default(),
     };
     let (Some(reviewed), Ok((cap, wall))) =
         (curating.before.head.clone(), rounds.allowance(&job.rr))
@@ -1545,7 +1622,7 @@ async fn curated_head(
             Some(Path::new(&session)),
         )
         .await;
-    let after = tree_state(tree).await;
+    let after = tree_state(&start.ws).await;
     let capped = run
         .as_ref()
         .is_ok_and(|rr| rr.killed_reason.as_deref() == Some("cap"));
@@ -1555,7 +1632,10 @@ async fn curated_head(
         Ok(rr) => {
             add_spend(&mut job.rr, rr);
             if job_state(rr) == FinishedState::Done {
-                curated(start, &curating.before, &after, &reviewed).await
+                match &after {
+                    Ok(after) => curated(lane, start, &curating.before, after, &reviewed).await,
+                    Err(why) => Err(format!("{GIT_UNANSWERED}: {}", why.0)),
+                }
             } else {
                 Err(format!("the curation {}", run_failure(rr)))
             }
@@ -1568,7 +1648,7 @@ async fn curated_head(
             Curated::Accepted
         }
         Err(why) => {
-            let undone = undo(lane, start, &curating.before, &curating.description).await;
+            let undone = undo(start, &curating.before, &curating.description).await;
             if undone.is_ok() {
                 job.record.rewrite = None;
             }
@@ -1597,21 +1677,27 @@ async fn curated_head(
     }
 }
 
-/// How many commits `start`'s branch has on top of its pinned commit, if
-/// git can say.
-async fn commit_count(start: &FixStart) -> Option<usize> {
-    let range = format!("{}..HEAD", start.pinned);
-    let tree = start.ws.tree.clone();
-    let (rc, commits) =
-        crate::child::spawn_blocking(move || Unheld::Commits { range: &range }.run(&tree, 30))
-            .await
-            .ok()?;
-    (rc == 0).then(|| commits.lines().filter(|l| !l.trim().is_empty()).count())
+/// How many commits `start`'s branch has on top of its pinned commit, or
+/// [`GitUnanswered`]: the job repo's word (its jail), which decides whether
+/// the fix may ship and a curation is due, not what ships.
+async fn commit_count(start: &FixStart) -> Result<usize, GitUnanswered> {
+    let (repo, pinned) = (start.ws.job_repo(), start.pinned.clone());
+    crate::child::spawn_blocking(move || repo.commits_on(&pinned, 30))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+        .map_err(|out| GitUnanswered(format!("its commits could not be counted: {out}")))
 }
 
 /// Whether a curation that ended the tree as `after` (from `before`, at
 /// the `reviewed` commit) may ship: the commit count it left, or why not.
+///
+/// Judged in the clone, on the job repo's commits fetched there
+/// ([`OpenWorkspace::snapshot`]): what the curated tree is, and whether
+/// it descends from the pinned commit, are the real objects', whatever
+/// the job repo's config, attributes or replace refs would have git say
+/// there. The reviewed commit is fetched with it, by id.
 async fn curated(
+    lane: &mut Lane,
     start: &FixStart,
     before: &TreeState,
     after: &TreeState,
@@ -1626,23 +1712,28 @@ async fn curated(
     {
         return Err("the worktree changed besides its history".to_owned());
     }
-    let (tree, reviewed, pinned) = (
-        start.ws.tree.clone(),
+    start.ws.snapshot(lane, &[reviewed.to_owned()]).await?;
+    let (clone, reviewed, pinned) = (
+        start.ws.clone.clone(),
         reviewed.to_owned(),
         start.pinned.clone(),
     );
-    let (same, descends) = crate::child::spawn_blocking(move || {
+    let head = start.ws.fetched("HEAD");
+    let (same, descends, commits) = crate::child::spawn_blocking(move || {
         let same = Unheld::SameTree {
             from: &reviewed,
-            to: "HEAD",
+            to: &head,
         }
-        .run(&tree, 60);
+        .run(&clone, 60);
         let descends = Unheld::IsAncestor {
             ancestor: &pinned,
-            rev: "HEAD",
+            rev: &head,
         }
-        .run(&tree, 30);
-        (same.0 == 0, descends.0 == 0)
+        .run(&clone, 30);
+        let range = format!("{pinned}..{head}");
+        let (rc, commits) = Unheld::Commits { range: &range }.run(&clone, 30);
+        let commits = (rc == 0).then(|| commits.lines().filter(|l| !l.trim().is_empty()).count());
+        (same.0 == 0, descends.0 == 0, commits)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1652,7 +1743,7 @@ async fn curated(
     if !descends {
         return Err("the curated history does not descend from the pinned commit".to_owned());
     }
-    match commit_count(start).await {
+    match commits {
         Some(0) | None => Err("no commits are left on the branch".to_owned()),
         Some(n) => Ok(n),
     }
@@ -1713,7 +1804,6 @@ pub(super) const TREE_NOT_RESTORED: &str = "reviewed tree not restored";
 /// ends. Anywhere else a report is the agent's that changed the tree, and
 /// goes with its changes.
 pub(super) async fn put_back(
-    lane: &mut Lane,
     store: &JobStore,
     start: &FixStart,
     record: &mut StepRecord,
@@ -1722,14 +1812,13 @@ pub(super) async fn put_back(
         return Ok(());
     };
     let commit = shown.before.head.clone().unwrap_or_default();
-    let unrecorded = start.ws.tree.join(BLOCKED_REPORT);
     let report = record
         .holding()
-        .then(|| std::fs::read(&unrecorded).ok())
+        .then(|| read_tree_file(&start.ws.tree, BLOCKED_REPORT).ok())
         .flatten();
-    let undone = undo(lane, start, &shown.before, &shown.description).await;
+    let undone = undo(start, &shown.before, &shown.description).await;
     if let Some(report) = report {
-        std::fs::write(&unrecorded, report)
+        write_tree_file(&start.ws.tree, BLOCKED_REPORT, &report)
             .map_err(|e| format!("keeping the review's unrecorded {BLOCKED_REPORT}: {e}"))?;
     }
     undone.map_err(|e| format!("putting the tree back to the reviewed commit {commit}: {e}"))?;
@@ -1859,8 +1948,10 @@ async fn send_back(
             take_run(&mut job.rr, &fx);
             // A report (or a broken branch) ends the attempt:
             // `conclude_fix` decides.
-            if !ready_to_ship(start, &job.rr).await {
-                return Flow::End;
+            match ready_to_ship(start, job).await {
+                Ok(true) => {}
+                Ok(false) => return Flow::End,
+                Err(why) => return end_unanswered(job, &why),
             }
             rounds.go(job, Step::Review(round + 1)).await;
             if let Err(why) = recorded {
@@ -1962,7 +2053,10 @@ async fn no_answer(
 /// shown: `Err` says why it cannot be told so.
 async fn reviewed_head(rounds: &Rounds<'_>) -> Result<(), String> {
     let reviewed = rounds.review().await?.head;
-    let head = tree_state(&rounds.start.ws.tree).await.head;
+    let head = tree_state(&rounds.start.ws)
+        .await
+        .map_err(|why| format!("{GIT_UNANSWERED}: {}", why.0))?
+        .head;
     match (reviewed, head) {
         (Some(reviewed), Some(head)) if reviewed == head => Ok(()),
         (_, None) => Err("its HEAD could not be read".to_owned()),
@@ -1993,7 +2087,7 @@ async fn record_answers(store: &JobStore, start: &FixStart) -> Result<(), String
     let fid = start.finding.id;
     let (message, recorded) = match parse_answers(&path) {
         Err(why) => {
-            let _ = std::fs::remove_file(&path);
+            let _ = crate::worker_files::remove_beside(&path);
             (
                 format!("#{fid} the fixer's answers were not read: {why}"),
                 Ok(()),
@@ -2009,7 +2103,7 @@ async fn record_answers(store: &JobStore, start: &FixStart) -> Result<(), String
                 .await
             {
                 Ok(n) => {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = crate::worker_files::remove_beside(&path);
                     let mut message = format!("#{fid} the fixer answered {n} review issue(s)");
                     if !dropped.is_empty() {
                         let ids: Vec<String> = dropped.iter().map(i64::to_string).collect();
@@ -2055,43 +2149,24 @@ async fn sent_answers(
     Ok((sent, other.into_iter().map(|(id, _)| id).collect()))
 }
 
-/// Why a fixer that finished is not shipped when no review ran
-/// ([`ready_to_ship`] was false and no report concludes it): what
-/// `ship_pr` would say for nothing to ship, or that its commits could not
-/// be listed. Nothing unreviewed ships while the review is on.
-pub(super) async fn unshippable(start: &FixStart) -> String {
-    let range = format!("{}..HEAD", start.pinned);
-    let tree = start.ws.tree.clone();
-    let (rc, commits) =
-        crate::child::spawn_blocking(move || Unheld::Commits { range: &range }.run(&tree, 30))
-            .await
-            .unwrap_or((127, String::new()));
-    match rc {
-        0 if commits.trim().is_empty() => "no commits".to_owned(),
-        0 if !start.ws.tree.join(DESCRIPTION).exists() => format!("no {DESCRIPTION}"),
-        _ => "the review could not list the change's commits (git failed)".to_owned(),
-    }
-}
-
 /// Whether the fixer's run left a fix `conclude_fix` would ship: it
 /// finished, wrote no report, committed on top of the pinned commit, and
-/// described the change.
-async fn ready_to_ship(start: &FixStart, rr: &RunResult) -> bool {
-    let tree = &start.ws.tree;
-    if job_state(rr) != FinishedState::Done
-        || !tree.join("PR-DESCRIPTION.md").exists()
-        || tree.join(BLOCKED_REPORT).exists()
-        || tree.join(decline_report(start.finding.kind)).exists()
-    {
-        return false;
+/// described the change; or [`GitUnanswered`], where git could not count its
+/// commits. Not ready, the attempt keeps why ([`Reviewed::unready`]).
+async fn ready_to_ship(start: &FixStart, job: &mut Reviewed) -> Result<bool, GitUnanswered> {
+    if job_state(&job.rr) != FinishedState::Done || has_report(start) {
+        // `conclude_fix` says why: the run's state, or the report.
+        return Ok(false);
     }
-    let range = format!("{}..HEAD", start.pinned);
-    let tree = tree.clone();
-    let (rc, commits) =
-        crate::child::spawn_blocking(move || Unheld::Commits { range: &range }.run(&tree, 30))
-            .await
-            .unwrap_or((127, String::new()));
-    rc == 0 && !commits.trim().is_empty()
+    let why = if commit_count(start).await? == 0 {
+        "no commits".to_owned()
+    } else if read_tree_file(&start.ws.tree, DESCRIPTION).is_err() {
+        format!("no {DESCRIPTION}")
+    } else {
+        return Ok(true);
+    };
+    job.unready = Some(why);
+    Ok(false)
 }
 
 /// Remove the files round `round`'s reviewer writes (its issues and its
@@ -2103,7 +2178,7 @@ fn fresh_outputs(start: &FixStart, round: u32) -> PathBuf {
         .review_session(start.job, round)
         .with_extension("json");
     for stale in [&out, &verdicts_path(start, round)] {
-        let _ = std::fs::remove_file(stale);
+        let _ = crate::worker_files::remove_beside(stale);
     }
     out
 }
@@ -2133,19 +2208,50 @@ fn fresh_outputs(start: &FixStart, round: u32) -> PathBuf {
 /// reverted, logged in the round's event, and its verdict stands. One that
 /// changed more keeps its written issues, as a killed reviewer does; a
 /// verdict of none does not, since it was reached on a tree it changed.
-async fn review_round(
-    rounds: &Rounds<'_>,
-    lane: &mut Lane,
-    job: &mut Reviewed,
-    label: u32,
-    (cap, wall): (Option<i64>, i64),
-    (earlier, settled): (&[ChainIssue], &[ChainIssue]),
-) -> (
+/// A review round's run, if one happened, the commit the reviewer was
+/// shown, if git could say, its verdict and its follow-ups
+/// ([`review_round`]).
+type RoundRun = (
     Option<RunResult>,
     Option<String>,
     RoundVerdict,
     Vec<ReportedIssue>,
-) {
+);
+
+/// A review round git could not tell the tree of, before its reviewer
+/// ran or after (asked twice): no verdict, neither a changed tree nor a
+/// failed round. The attempt ends as the daemon's failure, kept at the
+/// round ([`end_unanswered`]), whose retry has it again, its reviewer
+/// too when it had run (`run`, whose spend counts).
+struct RoundUnanswered {
+    run: Option<Box<RunResult>>,
+    why: GitUnanswered,
+}
+
+/// The tree as the reviewer of a round left it ([`review_round`]), asked
+/// once more where git could not answer, before the paid `run` is given
+/// up for it ([`RoundUnanswered`]).
+async fn after_review(
+    ws: &Workspace,
+    run: &anyhow::Result<RunResult>,
+) -> Result<TreeState, RoundUnanswered> {
+    let after = match tree_state(ws).await {
+        Err(_) => tree_state(ws).await,
+        read => read,
+    };
+    after.map_err(|why| RoundUnanswered {
+        run: run.as_ref().ok().cloned().map(Box::new),
+        why,
+    })
+}
+
+async fn review_round(
+    rounds: &Rounds<'_>,
+    job: &mut Reviewed,
+    label: u32,
+    (cap, wall): (Option<i64>, i64),
+    (earlier, settled): (&[ChainIssue], &[ChainIssue]),
+) -> Result<RoundRun, RoundUnanswered> {
     let start = rounds.start;
     let _phase = crate::activity::job_phase(JobPhase::Reviewing);
     let fail = |why: String| RoundVerdict::Failed {
@@ -2157,20 +2263,23 @@ async fn review_round(
     let out = fresh_outputs(start, label);
     // The fixer's description, put back if the reviewer touches it: it is
     // the PR body, and untracked, so no commit protects it.
-    let description = std::fs::read(start.ws.tree.join(DESCRIPTION)).unwrap_or_default();
+    let description = read_tree_file(&start.ws.tree, DESCRIPTION).unwrap_or_default();
     let prompt = match reviewer_prompt(rounds, label, &description, (earlier, settled)) {
         Ok(prompt) => prompt,
         Err(e) => {
-            let head = tree_state(&start.ws.tree).await.head;
+            let head = tree_state(&start.ws).await.ok().and_then(|tree| tree.head);
             let why = format!("no reviewer prompt: {e}");
-            return (None, head, fail(why), Vec::new());
+            return Ok((None, head, fail(why), Vec::new()));
         }
     };
     // The change is the commits: the reviewer is shown them alone, and
     // whatever it leaves besides is its own. What the clean cannot remove
     // stays, part of the tree the reviewer is held to, as before there
     // was a clean: a leftover never costs the fix its review.
-    match clean_tree(lane, start).await {
+    if let Some(note) = drop_overrides(start).await {
+        log_round(rounds.store(), start, label, &note).await;
+    }
+    match clean_tree(start).await {
         Ok(cleaned) if cleaned.is_empty() => {}
         Ok(cleaned) => {
             let message = format!(
@@ -2184,14 +2293,12 @@ async fn review_round(
             log_round(rounds.store(), start, label, &message).await;
         }
     }
-    let before = tree_state(&start.ws.tree).await;
-    // A detached `HEAD` (no branch) is a state like any other; only a
-    // commit or status git could not report leaves nothing to compare.
-    if !before.readable() {
-        // Nothing to hold the reviewer's tree against, or to put back to:
-        // no review this round.
-        return (None, before.head, fail(UNREADABLE.to_owned()), Vec::new());
-    }
+    // A tree git could not read leaves nothing to hold the reviewer
+    // against or put back to: no reviewer runs, and the round is had
+    // again ([`RoundUnanswered`]).
+    let before = tree_state(&start.ws)
+        .await
+        .map_err(|why| RoundUnanswered { run: None, why })?;
     let head = before.head.clone();
     let shown = ReviewedTree {
         before,
@@ -2204,19 +2311,21 @@ async fn review_round(
     }
     let ws = Workspace {
         session,
-        ..(*start.ws).clone()
+        ..start.ws.clone()
     };
     let run = rounds
         .backend
         .run(&ws, &prompt, cap, wall, JobClass::Fix, None)
         .await;
-    let after = tree_state(&start.ws.tree).await;
+    // Unread, the tree to put back stays in the record: the retry puts it
+    // back and has the round again, its reviewer too.
+    let after = after_review(&start.ws, &run).await?;
     job.record.rewrite = None;
     let rr = match run {
         Ok(rr) => rr,
         Err(e) => {
             let why = format!("the reviewer could not run: {e}");
-            return (None, head, fail(why), Vec::new());
+            return Ok((None, head, fail(why), Vec::new()));
         }
     };
     let finished = rr.killed_reason.is_none() && rr.exit_code == Some(0);
@@ -2237,14 +2346,13 @@ async fn review_round(
         }
         Err(why) => (Err(why), Vec::new()),
     };
-    if shown.before != after
-        && let Some(verdict) =
-            undo_reviewer(rounds, lane, label, &shown, &after, &mut written).await
+    if after != shown.before
+        && let Some(verdict) = undo_reviewer(rounds, label, &shown, &after, &mut written).await
     {
         if matches!(verdict, RoundVerdict::Failed { head: Some(_), .. }) {
             job.record.rewrite = Some(shown);
         }
-        return (Some(rr), head, verdict, follow_ups);
+        return Ok((Some(rr), head, verdict, follow_ups));
     }
     let verdict = match written {
         Ok(issues) if issues.is_empty() && finished => RoundVerdict::Clean,
@@ -2258,7 +2366,7 @@ async fn review_round(
         // Ended early with no issue written: no verdict.
         Ok(_) | Err(_) => fail(format!("the reviewer {}", run_failure(&rr))),
     };
-    (Some(rr), head, verdict, follow_ups)
+    Ok((Some(rr), head, verdict, follow_ups))
 }
 
 /// Round `round`'s reviewer prompt (`review.md`): the change and the
@@ -2368,8 +2476,8 @@ fn issues_json(issues: &[ChainIssue]) -> serde_json::Result<String> {
 }
 
 /// Undo the changes of round `label`'s reviewer (as people are shown the
-/// round), which left `after` of the
-/// tree it was `shown` ([`undo`]), and give the round's verdict on the
+/// round), which left `after` of the tree it was `shown` ([`undo`]), and
+/// give the round's verdict on the
 /// issues it wrote (`written`, taken when the verdict is given here).
 /// `None` when it left the commits alone ([`uncommitted_only`]): its
 /// changes are reverted, the round's event names them, and its verdict
@@ -2379,7 +2487,6 @@ fn issues_json(issues: &[ChainIssue]) -> serde_json::Result<String> {
 /// issues.
 async fn undo_reviewer(
     rounds: &Rounds<'_>,
-    lane: &mut Lane,
     label: u32,
     shown: &ReviewedTree,
     after: &TreeState,
@@ -2388,8 +2495,8 @@ async fn undo_reviewer(
     const CHANGED: &str = "the reviewer changed the worktree";
     let start = rounds.start;
     // Read before the undo reverts them.
-    let left = uncommitted_only(&start.ws.tree, &shown.before, after).await;
-    let undone = undo(lane, start, &shown.before, &shown.description).await;
+    let left = uncommitted_only(&start.ws, &shown.before, after).await;
+    let undone = undo(start, &shown.before, &shown.description).await;
     let mut issues = || written.as_mut().map_or_default(std::mem::take);
     match (undone, left) {
         (Ok(()), Some(left)) => {
@@ -2455,7 +2562,7 @@ const SUBMODULE_RESET: [&str; 5] = [
     "foreach",
     "--quiet",
     "--recursive",
-    "git checkout --force --quiet \"$sha1\" && git clean -ffdq",
+    "git --no-replace-objects checkout --force --quiet \"$sha1\" && git clean -ffdq",
 ];
 
 /// The git commands that clean a tree once `first` has put its tracked
@@ -2485,23 +2592,23 @@ const UNREADABLE: &str = "the worktree's state could not be read (git failed)";
 /// clean removes it and the reset a staged one), as do ignored files
 /// (build caches, dependencies). What went, as `git status --porcelain`
 /// listed it; an error says why the round cannot be reviewed.
-async fn clean_tree(lane: &mut Lane, start: &FixStart) -> Result<Vec<String>, String> {
+async fn clean_tree(start: &FixStart) -> Result<Vec<String>, String> {
     let tree = &start.ws.tree;
-    let listed = uncommitted(tree).await?;
+    let listed = uncommitted(&start.ws).await?;
     if listed.is_empty() {
         return Ok(listed);
     }
-    let description = std::fs::read(tree.join(DESCRIPTION)).ok();
+    let description = read_tree_file(tree, DESCRIPTION).ok();
     let reset = vec![
         "reset".to_owned(),
         "--hard".to_owned(),
         "--quiet".to_owned(),
     ];
-    let mut failed = git_ops(lane, start, cleaning(reset)).await;
+    let mut failed = git_ops(start, cleaning(reset)).await;
     if let Err(e) = write_description(tree, description.as_deref()) {
         failed.push(e);
     } else {
-        let left = uncommitted(tree).await?;
+        let left = uncommitted(&start.ws).await?;
         if left.is_empty() {
             return Ok(listed);
         }
@@ -2513,12 +2620,51 @@ async fn clean_tree(lane: &mut Lane, start: &FixStart) -> Result<Vec<String>, St
     ))
 }
 
-/// What `git status --porcelain` lists in `tree` besides the fixer's
-/// description: uncommitted changes and untracked files that are not
-/// ignored. [`UNREADABLE`] when git cannot say.
-async fn uncommitted(tree: &Path) -> Result<Vec<String>, String> {
-    let tree = tree.to_owned();
-    let (rc, out) = crate::child::spawn_blocking(move || Unheld::Status.run(&tree, 60))
+/// The failure of an attempt whose clean before shipping left `HEAD`
+/// elsewhere than the commit the review came to ([`finish`]): its streak
+/// key (`scheduler::fix_failure_key`), the commit ids in the detail.
+pub(super) const HEAD_MOVED: &str = "HEAD moved while the tree was cleaned for shipping";
+
+/// Drop what in `start`'s job repo makes git show other objects or
+/// another history than the commits have
+/// ([`crate::clones::JobRepo::drop_overrides`]: replace refs, grafts, a
+/// shallow file, the repo's own attributes, a `commondir`), ahead of a
+/// clean: against accidents (an honest fixer's replace ref would mislead
+/// the reviewer too), not a security boundary; what ships is bound by the
+/// head check in [`finish`]. A note for the round's event naming what
+/// went and what could not.
+async fn drop_overrides(start: &FixStart) -> Option<String> {
+    let repo = start.ws.job_repo();
+    let (dropped, failed) = crate::child::spawn_blocking(move || repo.drop_overrides(60))
+        .await
+        .unwrap_or_else(|e| (Vec::new(), vec![e.to_string()]));
+    let notes: Vec<String> = [
+        (!dropped.is_empty()).then(|| {
+            format!(
+                "what made git show other objects or history was removed: {}",
+                quoted(&dropped)
+            )
+        }),
+        (!failed.is_empty()).then(|| {
+            format!(
+                "what makes git show other objects or history could not all be removed ({})",
+                failed.join("; ")
+            )
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+/// What `git status --porcelain` lists in `ws`'s job repo (asked in its
+/// jail) besides the fixer's description: uncommitted changes and
+/// untracked files that are not ignored. [`UNREADABLE`] when git cannot
+/// say.
+async fn uncommitted(ws: &Workspace) -> Result<Vec<String>, String> {
+    let repo = ws.job_repo();
+    let (rc, out) = crate::child::spawn_blocking(move || repo.status(60))
         .await
         .unwrap_or((127, String::new()));
     if rc != 0 {
@@ -2535,7 +2681,7 @@ async fn uncommitted(tree: &Path) -> Result<Vec<String>, String> {
 /// and [`undo`] reverts the rest. `None` when it changed more, or git
 /// cannot say.
 async fn uncommitted_only(
-    tree: &Path,
+    ws: &Workspace,
     before: &TreeState,
     after: &TreeState,
 ) -> Option<Vec<String>> {
@@ -2544,7 +2690,7 @@ async fn uncommitted_only(
     if !kept {
         return None;
     }
-    uncommitted(tree).await.ok()
+    uncommitted(ws).await.ok()
 }
 
 /// The lines of `git status --porcelain` output but the description's
@@ -2591,27 +2737,36 @@ fn cleaned_note(cleaned: &[String]) -> String {
     parts.join("; ")
 }
 
-/// Run the git commands `ops` in `start`'s tree, every one of them, under
-/// the clone's permit: what failed, each with the first line git said.
-async fn git_ops(lane: &mut Lane, start: &FixStart, ops: Vec<Vec<String>>) -> Vec<String> {
-    let permit = match lane.lock_clone(start.repo.id).await {
-        Ok(permit) => permit,
-        Err(e) => return vec![format!("locking the clone: {e}")],
-    };
-    let at = start.ws.tree.clone();
-    let failed = permit
-        .blocking(move |hold| {
-            let failed = ops.iter().filter_map(|op| {
-                let args: Vec<&str> = op.iter().map(String::as_str).collect();
-                let (rc, out) = hold.git_in(&at, &args, 60);
-                let said = out.lines().find(|line| !line.trim().is_empty());
-                let what = args.first().copied().unwrap_or_default();
-                (rc != 0).then(|| format!("{what} failed: {}", said.unwrap_or_default()))
-            });
-            failed.collect()
-        })
-        .await;
-    failed.unwrap_or_else(|e| vec![e.to_string()])
+/// Run the git commands `ops` in `start`'s job repo, every one of them,
+/// in its jail ([`crate::clones::JobRepo::change`]): what failed, each
+/// with the first line git said. The repo is the worker's, not the
+/// clone's, so no permit is needed: nothing here reaches a clone.
+async fn git_ops(start: &FixStart, ops: Vec<Vec<String>>) -> Vec<String> {
+    let repo = start.ws.job_repo();
+    crate::child::spawn_blocking(move || {
+        let failed = ops.iter().filter_map(|op| {
+            let args: Vec<&str> = op.iter().map(String::as_str).collect();
+            let (rc, out) = repo.change(&args, 60);
+            let said = out.lines().find(|line| !line.trim().is_empty());
+            let what = args.first().copied().unwrap_or_default();
+            (rc != 0).then(|| format!("{what} failed: {}", said.unwrap_or_default()))
+        });
+        failed.collect()
+    })
+    .await
+    .unwrap_or_else(|e| vec![e.to_string()])
+}
+
+/// The worker's file `name` in its tree `tree`, read beneath the
+/// workspace root without following a symlink (`crate::worker_files`).
+fn read_tree_file(tree: &Path, name: &str) -> std::io::Result<Vec<u8>> {
+    crate::worker_files::read(tree.parent().unwrap_or(tree), &tree.join(name))
+}
+
+/// Write `bytes` to the file `name` in the tree `tree`, never through a
+/// symlink (`crate::worker_files`).
+fn write_tree_file(tree: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    crate::worker_files::write(tree.parent().unwrap_or(tree), &tree.join(name), bytes)
 }
 
 /// Write the fixer's `description` back into `tree`, unless there was none.
@@ -2619,7 +2774,7 @@ fn write_description(tree: &Path, description: Option<&[u8]>) -> Result<(), Stri
     let Some(description) = description else {
         return Ok(());
     };
-    std::fs::write(tree.join(DESCRIPTION), description)
+    write_tree_file(tree, DESCRIPTION, description)
         .map_err(|e| format!("restoring {DESCRIPTION}: {e}"))
 }
 
@@ -2633,29 +2788,19 @@ fn write_description(tree: &Path, description: Option<&[u8]>) -> Result<(), Stri
 /// fixer may work on a branch of its own, and what ships is the commit),
 /// delete the
 /// untracked files that are not ignored, and do the same in every
-/// checked-out submodule ([`cleaning`]), all under the clone's permit,
-/// then write the fixer's `description` back (the checkout removes it when
-/// it was committed or staged). Ignored files stay. Undone or not is
-/// judged by the tree ([`unrestored`]) once the description is back; an
-/// error says what git could not do and what is still not back.
-async fn undo(
-    lane: &mut Lane,
-    start: &FixStart,
-    before: &TreeState,
-    description: &[u8],
-) -> Result<(), String> {
+/// checked-out submodule ([`cleaning`]), all in the job repo's jail
+/// ([`git_ops`]), then write the fixer's `description` back (the
+/// checkout removes it when it was committed or staged). Ignored files
+/// stay. Undone or not is judged by the tree ([`unrestored`]) once the
+/// description is back; an error says what git could not do and what is
+/// still not back.
+async fn undo(start: &FixStart, before: &TreeState, description: &[u8]) -> Result<(), String> {
     let tree = &start.ws.tree;
-    if let Ok(permit) = lane.lock_clone(start.repo.id).await {
-        let at = tree.clone();
-        let _ = permit
-            .blocking(move |hold| {
-                for op in ["rebase", "cherry-pick", "merge", "am"] {
-                    // Nothing in progress is fine.
-                    let _ = hold.git_in(&at, &[op, "--abort"], 60);
-                }
-            })
-            .await;
-    }
+    let aborts = ["rebase", "cherry-pick", "merge", "am"]
+        .map(|op| vec![op.to_owned(), "--abort".to_owned()])
+        .to_vec();
+    // Nothing in progress is fine: what they say is not read.
+    let _ = git_ops(start, aborts).await;
     remove_reports(tree);
     let head = before.head.clone().ok_or("no commit to go back to")?;
     let mut checkout = vec!["checkout".to_owned(), "--force".to_owned()];
@@ -2667,13 +2812,13 @@ async fn undo(
         None => checkout.push("--detach".to_owned()),
     }
     checkout.push(head);
-    let mut failed = git_ops(lane, start, cleaning(checkout)).await;
+    let mut failed = git_ops(start, cleaning(checkout)).await;
     let description = before.description.as_ref().map(|_| description);
     write_description(tree, description).map_err(|e| {
         failed.push(e);
         failed.join("; ")
     })?;
-    let Some(left) = unrestored(before, &tree_state(tree).await) else {
+    let Some(left) = unrestored(before, &tree_state(&start.ws).await) else {
         return Ok(());
     };
     failed.push(left);
@@ -2686,7 +2831,11 @@ async fn undo(
 /// description (written back, so as it was) and what `before` already
 /// listed (a leftover the clean could not remove). Named for the operator
 /// who has to clear it.
-fn unrestored(before: &TreeState, now: &TreeState) -> Option<String> {
+fn unrestored(before: &TreeState, now: &Result<TreeState, GitUnanswered>) -> Option<String> {
+    let now = match now {
+        Ok(now) => now,
+        Err(why) => return Some(format!("{GIT_UNANSWERED}: {}", why.0)),
+    };
     let mut differs = Vec::new();
     if now.head != before.head {
         let head = now.head.as_deref().unwrap_or("unreadable");
@@ -2737,7 +2886,7 @@ async fn answer_review(
         Some(hold) => format!("{}\n\n{prompt}", released(hold)),
         None => prompt,
     };
-    let _ = std::fs::remove_file(start.ws.root.join(ANSWERS_FILE));
+    let _ = crate::worker_files::remove_beside(&start.ws.root.join(ANSWERS_FILE));
     rounds
         .backend
         .run(
@@ -2801,39 +2950,80 @@ pub(super) struct TreeState {
     description: Option<Vec<u8>>,
 }
 
-impl TreeState {
-    /// Whether git reported the commit and the status: only then is there
-    /// a state to compare a reviewer's tree against.
-    pub(super) const fn readable(&self) -> bool {
-        self.head.is_some() && self.status.is_some()
+/// What `ws`'s job repo is like now, asked of git in its jail
+/// ([`crate::clones::JobRepo`]): the worker's word, for telling a
+/// reviewer's or a curator's changes from the tree it was shown, never
+/// for what ships. Its commit and status always, its branch where `HEAD`
+/// is on one; or [`GitUnanswered`] where git could not say (the jail not
+/// starting, a full disk, a timeout, a `HEAD` that names no commit), which
+/// no caller may take for a tree that changed.
+pub(super) async fn tree_state(ws: &Workspace) -> Result<TreeState, GitUnanswered> {
+    let (repo, tree) = (ws.job_repo(), ws.tree.clone());
+    crate::child::spawn_blocking(move || {
+        let head = repo
+            .head(30)
+            .ok_or_else(|| GitUnanswered("HEAD could not be read".to_owned()))?;
+        let branch = repo
+            .head_ref(30)
+            .map_err(|out| GitUnanswered(format!("HEAD's branch could not be read: {out}")))?;
+        // Only the end is trimmed: a porcelain line's first column is its
+        // index state, a blank for an unstaged edit (` M path`).
+        let status = match repo.status(60) {
+            (0, out) => out.trim_end().to_owned(),
+            (_, out) => {
+                return Err(GitUnanswered(format!(
+                    "the status could not be read: {}",
+                    crate::util::tail(&out, 300)
+                )));
+            }
+        };
+        Ok(TreeState {
+            head: Some(head),
+            branch,
+            status: Some(status),
+            description: read_tree_file(&tree, DESCRIPTION)
+                .ok()
+                .map(|bytes| Sha256::digest(bytes).to_vec()),
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(GitUnanswered(format!("the read did not run: {e}"))))
+}
+
+/// What git in a job repo's jail could not answer, and why: the jail not
+/// starting (bwrap, setpriv), the job's config not written (a full disk),
+/// a timeout, a `HEAD` that names no commit. Never "no commits" or "the
+/// tree changed": a fix whose fate hangs on it ends as the daemon's
+/// failure, kept at its step ([`end_unanswered`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GitUnanswered(String);
+
+impl std::fmt::Display for GitUnanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{GIT_UNANSWERED}: {}", self.0)
     }
 }
 
-pub(super) async fn tree_state(tree: &Path) -> TreeState {
-    let tree: PathBuf = tree.to_owned();
-    crate::child::spawn_blocking(move || {
-        let ok = |(rc, out): (i32, String)| (rc == 0).then(|| out.trim().to_owned());
-        TreeState {
-            head: ok(Unheld::Commit { rev: "HEAD" }.run(&tree, 30)),
-            branch: ok(Unheld::HeadRef.run(&tree, 30)),
-            // Only the end is trimmed: a porcelain line's first column is
-            // its index state, a blank for an unstaged edit (` M path`).
-            status: {
-                let (rc, out) = Unheld::Status.run(&tree, 60);
-                (rc == 0).then(|| out.trim_end().to_owned())
-            },
-            description: std::fs::read(tree.join("PR-DESCRIPTION.md"))
-                .ok()
-                .map(|bytes| Sha256::digest(bytes).to_vec()),
-        }
-    })
-    .await
-    .unwrap_or(TreeState {
-        head: None,
-        branch: None,
-        status: None,
-        description: None,
-    })
+/// The fixed key of a fix that ended on [`GitUnanswered`] at any step but
+/// its publish: kept there, its retry runs that step again.
+pub(super) const GIT_UNANSWERED: &str = "git could not answer";
+
+/// The fixed key of a fix that ended on [`GitUnanswered`] at its publish:
+/// kept to publish, as a refused push is (`scheduler::KEPT_TO_PUBLISH`),
+/// its retry running no model.
+pub(super) const PUBLISH_UNANSWERED: &str = "git could not answer at the publish";
+
+/// End the attempt on `why` ([`GitUnanswered`]), as the daemon's failure kept
+/// at its step ([`Reviewed::failure`]): under [`PUBLISH_UNANSWERED`] at
+/// its publish, under [`GIT_UNANSWERED`] at any other.
+fn end_unanswered(job: &mut Reviewed, why: &GitUnanswered) -> Flow {
+    let key = if job.record.step == Step::Publish {
+        PUBLISH_UNANSWERED
+    } else {
+        GIT_UNANSWERED
+    };
+    job.failure = Some(format!("{key}: {}", why.0));
+    Flow::End
 }
 
 /// The reviewer's issues, blocking ones first and otherwise in its order,
@@ -2843,7 +3033,8 @@ pub(super) async fn tree_state(tree: &Path) -> TreeState {
 /// taken as blocking (a slip in severity must not let a defect ship), and
 /// anything else is counted and dropped, never taking the others with it.
 pub(super) fn parse_review(out: &Path) -> Result<(Vec<ReportedIssue>, usize), String> {
-    let bytes = std::fs::read(out).map_err(|e| format!("no review file: {e}"))?;
+    let bytes =
+        crate::worker_files::read_beside(out).map_err(|e| format!("no review file: {e}"))?;
     let entries: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
         .map_err(|e| format!("the review file is not an array: {e}"))?;
     let total = entries.len();
@@ -2922,7 +3113,9 @@ pub(super) fn parse_verdicts<J: Judged>(
     path: &Path,
     earlier: &[J],
 ) -> Result<Vec<Verdict>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("no verdict file: {e}"))?;
+    let text = crate::worker_files::read_beside(path)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+        .map_err(|e| format!("no verdict file: {e}"))?;
     let entries: Vec<serde_json::Value> =
         serde_json::from_str(&text).map_err(|e| format!("unparseable verdict file: {e}"))?;
     let mut named: HashSet<i64> = HashSet::new();
@@ -2971,7 +3164,8 @@ const ANSWER_CAP_CHARS: usize = 2000;
 /// sent is for [`sent_answers`] to check. `Err` when the file is not a JSON
 /// array.
 fn parse_answers(path: &Path) -> Result<Vec<(i64, IssueAnswer)>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("no answers file: {e}"))?;
+    let bytes =
+        crate::worker_files::read_beside(path).map_err(|e| format!("no answers file: {e}"))?;
     let entries: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
         .map_err(|e| format!("the answers file is not an array: {e}"))?;
     let text = |entry: &serde_json::Value, key: &str| {

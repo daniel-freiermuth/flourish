@@ -625,6 +625,7 @@ fn push_forces_to_the_url_as_stored_for_both_forges() {
         vec![
             vec![
                 "git",
+                "--no-replace-objects",
                 "-C",
                 d.as_str(),
                 "push",
@@ -634,6 +635,7 @@ fn push_forces_to_the_url_as_stored_for_both_forges() {
             ],
             vec![
                 "git",
+                "--no-replace-objects",
                 "-C",
                 d.as_str(),
                 "push",

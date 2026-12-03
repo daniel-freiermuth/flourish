@@ -383,6 +383,67 @@ async fn failed_close_does_not_record_the_withdrawal() {
     );
 }
 
+/// A `WITHDRAW.md` the daemon will not read (a symlink, even to a file in
+/// the tree) or that gives no reason is the worker's failure: nothing
+/// goes to the forge, no close and no comment, and the PR and its finding
+/// stay open. A lost reason never becomes a silent close.
+#[tokio::test]
+async fn an_unreadable_or_empty_withdrawal_closes_nothing() {
+    for case in ["symlink", "empty"] {
+        let label = format!("engage-withdraw-{case}");
+        let f = fixture(&label).await;
+        let bins = FakeBins::acquire(&label);
+        bins.ok("gh", PR_VIEW_JSON);
+        let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
+        let backend = ScriptedBackend::new(move |tree| {
+            if case == "symlink" {
+                std::fs::write(tree.join("NOTES.md"), "superseded by #9\n").unwrap();
+                std::os::unix::fs::symlink("NOTES.md", tree.join("WITHDRAW.md")).unwrap();
+            } else {
+                std::fs::write(tree.join("WITHDRAW.md"), " \n").unwrap();
+            }
+            support::done()
+        });
+
+        let summary = hunter::scheduler::run_engage(
+            &support::scope(&f.store),
+            f.store.test_lane(),
+            &f.cfg,
+            Attempt::Cold(&finding),
+            &backend,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            summary
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.starts_with("unreadable WITHDRAW.md")),
+            "{case}: {summary:?}"
+        );
+        assert!(
+            !bins.called_with("gh", "close"),
+            "{case}: {:?}",
+            bins.calls()
+        );
+        assert!(
+            !bins.called_with("gh", "comment"),
+            "{case}: {:?}",
+            bins.calls()
+        );
+        let after = f.store.get_finding(f.fid).await.unwrap().unwrap();
+        assert_eq!(after.status, FindingStatus::PrOpen, "{case}");
+        assert_eq!(f.pr_state().await.as_deref(), Some("OPEN"), "{case}");
+        let (state, _, notes) = f.job_row(summary.job_id.unwrap()).await;
+        assert_eq!(state, "failed", "{case}: the finished job is failed");
+        assert!(
+            notes.is_some_and(|n| n.starts_with("unreadable WITHDRAW.md")),
+            "{case}"
+        );
+    }
+}
+
 /// The happy path, so the test above is known to be asserting on a
 /// difference rather than on a runner that always declines. A withdrawal
 /// closes the PR and leaves the finding `closed`, awaiting its harvest,
@@ -2257,6 +2318,59 @@ fn committing_and_replying() -> ScriptedBackend {
     })
 }
 
+/// A worker's `PR-REPLY.md` that is a symlink to a file of the operator's
+/// (one the worker cannot read, the daemon can) is never read through:
+/// no comment carries its content. It is the worker's failure, not a
+/// refused publish: nothing is pushed, the attempt is not kept for a
+/// publish retry, and the streak counts it under its own key.
+#[tokio::test]
+async fn a_reply_symlinked_to_a_secret_is_never_posted() {
+    let f = fixture("engage-reply-symlink").await;
+    let bins = FakeBins::acquire("engage-reply-symlink");
+    bins.ok("gh", PR_VIEW_JSON);
+    let origin = push_to(&f, None).await;
+    let head = git(&origin, &["rev-parse", BRANCH]);
+    let secret_dir = TempDir::new("engage-reply-symlink-secret");
+    let secret = secret_dir.join("hosts.yml");
+    std::fs::write(&secret, "oauth_token: SECRET-TOKEN\n").unwrap();
+    let target = secret.clone();
+    let backend = ScriptedBackend::new(move |tree| {
+        std::fs::write(tree.join("review.txt"), "addressed\n").unwrap();
+        support::git(tree, &["add", "review.txt"]);
+        support::git(tree, &["commit", "-m", "address review"]);
+        std::os::unix::fs::symlink(&target, tree.join("PR-REPLY.md")).unwrap();
+        support::done()
+    });
+
+    let (summary, branch) = engage_once(&f, &backend).await;
+
+    assert_eq!(branch, head, "nothing pushed");
+    assert!(
+        f.store
+            .checkpoint_job(f.fid, hunter::domain::FindingJobKind::Engage)
+            .await
+            .unwrap()
+            .is_none(),
+        "not kept for a publish retry"
+    );
+    assert!(
+        !bins
+            .calls()
+            .iter()
+            .flatten()
+            .any(|a| a.contains("SECRET-TOKEN")),
+        "{:?}",
+        bins.calls()
+    );
+    assert!(
+        summary
+            .failure
+            .as_deref()
+            .is_some_and(|f| f.starts_with("unreadable PR-REPLY.md")),
+        "{summary:?}"
+    );
+}
+
 /// An engage that drops the PR's last commit by moving the branch back
 /// (`reset --hard HEAD~1`, as a maintainer asked) pushes that: the PR
 /// branch on the forge moves back too, and the reply saying so is posted.
@@ -2381,6 +2495,63 @@ async fn a_rewind_with_a_scratch_file_left_behind_is_pushed() {
 
     assert_eq!(summary.outcome.as_deref(), Some("engaged"), "{summary:?}");
     assert_eq!(branch, parent);
+}
+
+/// A worker that deleted the PR branch in its tree changed nothing: its
+/// reply is posted and nothing is pushed, the PR branch as it was.
+#[tokio::test]
+async fn an_engage_whose_worker_deleted_its_branch_only_replies() {
+    let f = fixture("engage-branch-deleted").await;
+    let bins = FakeBins::acquire("engage-branch-deleted");
+    bins.ok("gh", PR_VIEW_JSON);
+    let origin = push_to(&f, None).await;
+    let head = git(&origin, &["rev-parse", BRANCH]);
+    let backend = ScriptedBackend::new(|tree| {
+        git(tree, &["checkout", "-q", "--detach"]);
+        git(tree, &["branch", "-q", "-D", BRANCH]);
+        std::fs::write(tree.join("PR-REPLY.md"), "nothing to change").unwrap();
+        support::done()
+    });
+
+    let (summary, branch) = engage_once(&f, &backend).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("engaged"), "{summary:?}");
+    assert_eq!(branch, head, "nothing pushed");
+    assert!(bins.called_with("gh", "comment"), "{:?}", bins.calls());
+}
+
+/// An engage whose commit brings Git LFS in (a `.gitattributes` assigning
+/// `filter=lfs`) pushes nothing and posts nothing: the pointers it
+/// committed would ship without their objects, which never leave its job
+/// repo.
+#[tokio::test]
+async fn an_engage_whose_commit_brings_in_git_lfs_pushes_nothing() {
+    let f = fixture("engage-brings-lfs").await;
+    let bins = FakeBins::acquire("engage-brings-lfs");
+    bins.ok("gh", PR_VIEW_JSON);
+    let backend = ScriptedBackend::new(|tree| {
+        std::fs::create_dir_all(tree.join("sub")).unwrap();
+        std::fs::write(tree.join("sub/.gitattributes"), "*.bin filter=lfs\n").unwrap();
+        git(tree, &["add", "sub/.gitattributes"]);
+        commit_in(tree);
+        std::fs::write(tree.join("PR-REPLY.md"), "addressed").unwrap();
+        support::done()
+    });
+
+    let (summary, _) = engage_once(&f, &backend).await;
+
+    let failure = summary.failure.as_deref().unwrap_or_default();
+    assert!(
+        failure.starts_with("its commits use Git LFS: sub/.gitattributes assigns filter=lfs"),
+        "{summary:?}"
+    );
+    let origin = push_to(&f, None).await;
+    let pushed = git(&origin, &["ls-tree", "-r", "--name-only", BRANCH]);
+    assert!(
+        !pushed.contains(".gitattributes"),
+        "nothing is pushed: {pushed}"
+    );
+    assert!(!bins.called_with("gh", "comment"), "{:?}", bins.calls());
 }
 
 /// A worker that commits on the branch and then leaves more edits to the
@@ -2558,76 +2729,11 @@ async fn an_unfinished_uncommit_fails_with_nothing_published() {
     );
 }
 
-/// An engage tree on a private branch (another worktree holds the PR
-/// branch) whose branch cannot be read (git fails, rather than saying the
-/// ref is missing) is not taken for one on the PR branch, which is the
-/// other worktree's: the engage fails before its worker runs, with
-/// nothing pushed or posted.
-#[tokio::test]
-async fn an_unreadable_tree_branch_fails_the_engage() {
-    let f = fixture("engage-branch-unreadable").await;
-    let bins = FakeBins::acquire("engage-branch-unreadable");
-    bins.ok("gh", PR_VIEW_JSON);
-    let origin = push_to(&f, None).await;
-    let head = git(&origin, &["rev-parse", BRANCH]);
-    let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
-    let clone = PathBuf::from(
-        f.store
-            .get_repo_by_id(finding.repo_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .path,
-    );
-    let other = TempDir::new("engage-branch-unreadable-holder");
-    let holder = other.path().join("holder");
-    let h = holder.to_string_lossy().into_owned();
-    let remote = format!("origin/{BRANCH}");
-    git(
-        &clone,
-        &["worktree", "add", "-q", "-B", BRANCH, &h, &remote],
-    );
-    let real = String::from_utf8(
-        std::process::Command::new("sh")
-            .args(["-c", "command -v git"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
-    bins.script(
-        "git",
-        &format!(
-            "case \"$*\" in *rev-parse*refs/heads/hunter/tree-*) exit 128;; esac\nexec '{}' \"$@\"",
-            real.trim()
-        ),
-    );
-    let backend = committing_and_replying();
-
-    let (summary, branch) = engage_once(&f, &backend).await;
-
-    let failure = summary.failure.clone().unwrap_or_default();
-    assert!(failure.starts_with("tree branch unreadable"), "{summary:?}");
-    let jobs = f.store.jobs_by_finding(f.fid).await.unwrap();
-    assert_eq!(
-        (summary.kind, summary.finding_id, summary.job_id),
-        (
-            Some(hunter::domain::FindingJobKind::Engage.into()),
-            Some(f.fid),
-            jobs.first().map(|j| j.id),
-        ),
-        "the cycle reports whose engage failed"
-    );
-    assert!(backend.runs().is_empty(), "no worker ran");
-    assert_eq!(branch, head, "nothing pushed");
-    assert!(!bins.called_with("gh", "comment"), "{:?}", bins.calls());
-}
-
-/// When another worktree of the clone has the PR branch checked out, the
-/// engage's tree works on a private branch of its own at the PR head: the
-/// worker's commits and rewinds on it are pushed, never the other
-/// worktree's branch, even when that worktree lets the branch go before
-/// the push.
+/// When a worktree of the clone has the PR branch checked out (the
+/// operator's, an older layout's), the engage's tree, a repository of its
+/// own, has the branch all the same: the worker's commits and rewinds on
+/// it are pushed, never the other worktree's branch, even when that
+/// worktree lets the branch go before the push.
 #[tokio::test]
 async fn a_branch_held_by_another_worktree_is_never_pushed() {
     for case in ["commit", "rewind", "holder gone"] {
@@ -2718,8 +2824,19 @@ async fn an_engage_left_on_the_default_branch_pushes_nothing() {
     git(&up, &["add", "UPSTREAM.md"]);
     git(&up, &["commit", "-q", "-m", "upstream"]);
     git(&up, &["push", "-q", "origin", "HEAD"]);
+    // The clone has it before the tree is made, as fetch-ahead brings it:
+    // a job repo has `origin/main` as its clone had it, and no remote.
+    let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
+    let clone = PathBuf::from(
+        f.store
+            .get_repo_by_id(finding.repo_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .path,
+    );
+    git(&clone, &["fetch", "-q", "origin"]);
     let backend = ScriptedBackend::new(|tree| {
-        git(tree, &["fetch", "-q", "origin"]);
         git(tree, &["checkout", "-q", "origin/main"]);
         std::fs::write(tree.join("PR-REPLY.md"), "still broken on main").unwrap();
         support::done()
@@ -3502,6 +3619,98 @@ async fn an_engage_whose_reply_was_refused_after_its_push_only_replies_again() {
             .await
             .unwrap();
     assert_eq!(push_count, 1, "the one push is counted once");
+}
+
+/// An engage whose commits could not be fetched from its job repo (the
+/// jailed `upload-pack` fails, as a full disk or bwrap failing would) is
+/// kept as a refused publish is: it waits, and its retry, which reserves
+/// nothing, pushes and replies without resuming the worker.
+#[tokio::test]
+async fn an_engage_whose_commits_could_not_be_fetched_waits_and_publishes_without_its_worker() {
+    let f = fixture("engage-snapshot-fails").await;
+    let bins = FakeBins::acquire("engage-snapshot-fails");
+    bins.ok("gh", PR_VIEW_JSON);
+    let failed = f.db.with_file_name("upload-pack-failed");
+    bins.script(
+        "bwrap",
+        &format!(
+            "case \" $* \" in *\" upload-pack \"*) [ -e '{failed}' ] || {{ touch '{failed}'; \
+             exit 1; }};; esac\nexec '{}' \"$@\"",
+            support::real_bwrap(),
+            failed = failed.display()
+        ),
+    );
+    let origin = push_to(&f, None).await;
+    let finished = ScriptedBackend::new(|tree| {
+        git(tree, &["commit", "--allow-empty", "-qm", "address review"]);
+        std::fs::write(tree.join("PR-REPLY.md"), "addressed").unwrap();
+        support::done_with_transcript(tree)
+    });
+
+    let kept = f.run(&finished).await.unwrap();
+
+    assert_eq!(kept.outcome.as_deref(), Some("retry"), "{kept:?}");
+    assert!(
+        kept.failure
+            .as_deref()
+            .is_some_and(|f| f.starts_with("its commits could not be listed")),
+        "{kept:?}"
+    );
+    let checkpoint = f
+        .store
+        .checkpoint_job(f.fid, hunter::domain::FindingJobKind::Engage)
+        .await
+        .unwrap()
+        .map(|j| j.id);
+    assert_eq!(checkpoint, kept.job_id, "kept to publish");
+    let waits = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        .await
+        .unwrap();
+    assert!(
+        !matches!(
+            waits,
+            Some(
+                hunter::scheduler::Candidate::Resume { .. }
+                    | hunter::scheduler::Candidate::Finding { .. }
+            )
+        ),
+        "neither continued nor redone before the wait: {waits:?}"
+    );
+    let pool = support::open_pool(&f.db).await;
+    sqlx::query("UPDATE jobs SET finished_at = finished_at - ?1")
+        .bind(hunter::scheduler::PUBLISH_RETRY_MS)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+            .await
+            .unwrap()
+    else {
+        panic!("the kept engage is continued");
+    };
+    assert_eq!(plan.anticipated(), 0, "the budget gate reserves nothing");
+    let idle = ScriptedBackend::new(support::done_with_transcript);
+    let published = hunter::scheduler::run_engage(
+        &support::scope(&f.store),
+        f.store.test_lane(),
+        &f.cfg,
+        Attempt::Resume(&Resumed::load(&f.store, &plan).await.unwrap()),
+        &idle,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        published.outcome.as_deref(),
+        Some("engaged"),
+        "{published:?}"
+    );
+    assert!(idle.runs().is_empty(), "no worker resumed to publish");
+    assert_eq!(
+        git(&origin, &["log", "-1", "--format=%s", BRANCH]).trim(),
+        "address review"
+    );
 }
 
 /// The fixture engage after its push landed and its reply was refused:
@@ -5908,38 +6117,6 @@ async fn continue_held(f: &Fixture) -> String {
     .await
     .unwrap();
     resumed.runs()[0].prompt.clone()
-}
-
-/// With `worktree.useRelativePaths` (git 2.48 and later), git writes the
-/// tree's gitfile with a relative `gitdir`: hunter still knows the tree
-/// as one of its clone's, runs git in it, and the engage pushes.
-#[tokio::test]
-async fn an_engage_works_in_a_tree_whose_gitfile_is_relative() {
-    let f = fixture("engage-relative-gitdir").await;
-    let bins = FakeBins::acquire("engage-relative-gitdir");
-    bins.ok("gh", PR_VIEW_JSON);
-    let origin = push_to(&f, None).await;
-    let clone = f.store.clone_dir(1);
-    git(&clone, &["config", "worktree.useRelativePaths", "true"]);
-    let gitfile = Arc::new(OnceLock::new());
-    let slot = Arc::clone(&gitfile);
-    let (backend, _seen) = recording(move |cwd| {
-        let _ = slot.set(std::fs::read_to_string(cwd.join(".git")).unwrap_or_default());
-        commit_in(cwd);
-    });
-
-    let summary = f.run(&backend).await.unwrap();
-
-    assert_eq!(summary.outcome.as_deref(), Some("engaged"), "{summary:?}");
-    let gitfile = gitfile.get().expect("the worker ran");
-    assert!(
-        gitfile.starts_with("gitdir: ../"),
-        "the tree's gitfile is relative: {gitfile}"
-    );
-    assert_eq!(
-        git(&origin, &["log", "-1", "--format=%s", BRANCH]).trim(),
-        "address review",
-    );
 }
 
 /// With no clone at all, a cold engage clones it before fetching the PR

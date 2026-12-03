@@ -128,6 +128,7 @@ cat '/proc/{pid}/environ' >/dev/null 2>&1 && echo daemon-environ
 test -n "$SSH_AUTH_SOCK" && echo agent
 test -n "$XDG_RUNTIME_DIR" && echo runtime-dir
 test "$TMPDIR" = /tmp || echo tmpdir
+test "$GIT_NO_REPLACE_OBJECTS" = 1 || echo replace-objects
 echo job > /tmp/written
 test "$(cat '{tmp}/written')" = job || echo not-the-jobs-tmp
 }} > report"#,
@@ -225,12 +226,12 @@ fn a_worker_commits_as_the_operator_with_none_of_their_other_git_settings() {
     let ws = Workspace::for_chain(&fx.cfg.work_root, &clone, 1).of_repo(1);
     std::fs::create_dir_all(&ws.root).unwrap();
     support::git(
-        &clone,
+        &ws.root,
         &[
-            "worktree",
-            "add",
+            "clone",
             "-q",
-            "--detach",
+            "--shared",
+            clone.to_str().unwrap(),
             ws.tree.to_str().unwrap(),
         ],
     );
@@ -284,10 +285,11 @@ fn a_worker_without_an_operator_identity_commits_as_hunter() {
 }
 
 /// A work root reached through a symlink (`hunter/data -> /mnt/big/data`,
-/// a symlinked home): the tree's gitfile names the clone's `.git` where
-/// it resolves to, as `git worktree add` writes it, so the job's paths are
-/// mounted there and the given paths lead to them. git works in the
-/// worker, `status` and `commit`, and the startup probe passes.
+/// a symlinked home): the job's paths are mounted where they resolve to
+/// and the given paths lead to them, and the job repo's alternates, which
+/// name the clone's objects where git resolves them, reach them there.
+/// git works in the worker, `status` and `commit`, and the startup probe
+/// passes.
 #[test]
 fn git_works_in_a_worker_under_a_symlinked_work_root() {
     let mut fx = Fixture::new("sandbox-linked-root");
@@ -302,15 +304,22 @@ fn git_works_in_a_worker_under_a_symlinked_work_root() {
     let ws = Workspace::for_chain(&fx.cfg.work_root, &clone, 1).of_repo(1);
     std::fs::create_dir_all(&ws.root).unwrap();
     support::git(
-        &clone,
+        &ws.root,
         &[
-            "worktree",
-            "add",
+            "clone",
             "-q",
-            "--detach",
+            "--shared",
+            clone.to_str().unwrap(),
             ws.tree.to_str().unwrap(),
         ],
     );
+    // The clone's objects as the daemon names them in a job repo's
+    // alternates (`CloneHold::make_job_repo`).
+    std::fs::write(
+        ws.tree.join(".git/objects/info/alternates"),
+        format!("{}\n", hunter::clones::objects_of(&clone).display()),
+    )
+    .unwrap();
 
     let res = fx.run(
         &ws,
@@ -326,30 +335,37 @@ fn git_works_in_a_worker_under_a_symlinked_work_root() {
     hunter::sandbox::check(&fx.cfg.work_root, &[], "omp", &[]).unwrap();
 }
 
-/// Chain `chain`'s workspace, its tree a worktree added in `clone`.
-fn worktree_of(fx: &Fixture, clone: &Path, chain: i64) -> Workspace {
+/// Chain `chain`'s workspace, its tree a job repo of `clone`, borrowing
+/// the clone's objects as the daemon names them in a job repo's
+/// alternates (`CloneHold::make_job_repo`).
+fn job_repo_of(fx: &Fixture, clone: &Path, chain: i64) -> Workspace {
     let ws = Workspace::for_chain(&fx.cfg.work_root, clone, chain).of_repo(1);
     std::fs::create_dir_all(&ws.root).unwrap();
     support::git(
-        clone,
+        &ws.root,
         &[
-            "worktree",
-            "add",
+            "clone",
             "-q",
-            "--detach",
+            "--shared",
+            clone.to_str().unwrap(),
             ws.tree.to_str().unwrap(),
         ],
     );
+    std::fs::write(
+        ws.tree.join(".git/objects/info/alternates"),
+        format!("{}\n", hunter::clones::objects_of(clone).display()),
+    )
+    .unwrap();
     ws
 }
 
-/// A worker writes its clone's `.git`, so it can plant there what git
-/// reads paths from: an alternates file, a `commondir` in its tree's
-/// registration. Nothing of it is mounted for the repo's next worker,
-/// which does not see the directory they name (its git may fail on the
-/// broken clone; it does not reach the directory).
+/// A worker of an earlier version, which saw its clone's `.git`, could
+/// plant there what git reads paths from: an alternates file. Nothing it
+/// names is mounted for a worker now, which sees the clone's objects
+/// alone, at the daemon's path (its git may fail on the broken clone; it
+/// does not reach the directory).
 #[test]
-fn paths_a_worker_plants_in_the_clones_git_show_the_next_worker_nothing() {
+fn paths_planted_in_the_clones_git_show_a_worker_nothing() {
     let fx = Fixture::new("sandbox-planted-paths");
     let secret = TempDir::hidden("sandbox-planted-paths-secret");
     std::fs::write(secret.join("token"), "secret\n").unwrap();
@@ -358,29 +374,45 @@ fn paths_a_worker_plants_in_the_clones_git_show_the_next_worker_nothing() {
     std::fs::create_dir_all(&clone).unwrap();
     support::git(&clone, &["init", "-q"]);
     support::git(&clone, &["commit", "-q", "--allow-empty", "-m", "seed"]);
-    let first = worktree_of(&fx, &clone, 1);
+    let ws = job_repo_of(&fx, &clone, 1);
     let s = secret.path().display();
-    fx.run(
-        &first,
-        &format!(
-            "echo '{s}' >> \"$(git rev-parse --git-common-dir)/objects/info/alternates\"\n\
-             echo '{s}' > \"$(git rev-parse --git-dir)/commondir\"\n"
-        ),
-    );
-    assert!(
-        std::fs::read_to_string(clone.join(".git/objects/info/alternates"))
-            .unwrap()
-            .contains(&s.to_string()),
-        "the worker planted the alternates file"
-    );
+    std::fs::write(clone.join(".git/objects/info/alternates"), format!("{s}\n")).unwrap();
 
-    let next = worktree_of(&fx, &clone, 2);
     fx.run(
-        &next,
+        &ws,
         &format!("{{ cat '{s}/token' || echo unseen; }} > report 2>/dev/null\n"),
     );
 
-    assert_eq!(report(&next), "unseen\n");
+    assert_eq!(report(&ws), "unseen\n");
+}
+
+/// The clone's `objects` made a symlink (as a worker of an earlier
+/// version, which saw the clone's `.git`, could have left it) is not
+/// mounted: bwrap would mount what the link names. The worker sees
+/// nothing there.
+#[test]
+fn a_symlinked_object_store_of_the_clone_is_never_mounted() {
+    let fx = Fixture::new("sandbox-objects-link");
+    let secret = TempDir::hidden("sandbox-objects-link-secret");
+    std::fs::write(secret.join("token"), "secret\n").unwrap();
+    let clone = fx.clone_dir(1);
+    std::fs::create_dir_all(&clone).unwrap();
+    support::git(&clone, &["init", "-q"]);
+    support::git(&clone, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    let ws = job_repo_of(&fx, &clone, 1);
+    let objects = hunter::clones::objects_of(&clone);
+    std::fs::rename(&objects, clone.join(".git/objects-moved")).unwrap();
+    std::os::unix::fs::symlink(secret.path(), &objects).unwrap();
+
+    fx.run(
+        &ws,
+        &format!(
+            "{{ cat '{}/token' || echo unseen; }} > report 2>/dev/null\n",
+            objects.display()
+        ),
+    );
+
+    assert_eq!(report(&ws), "unseen\n");
 }
 
 /// A worker program that is a shim dispatching on the name it is run by
@@ -405,6 +437,102 @@ fn a_shim_worker_program_runs_by_its_own_name() {
     let res = run_program(&fx, &ws);
 
     assert_eq!(report(&ws), "omp\n", "{}", res.stdout_tail);
+}
+
+/// A worker commits in its own repository, reading the history it
+/// borrows from the clone's object store, and reaches nothing else of the
+/// clone's `.git`: not its objects to write, nor its refs, config or
+/// hooks, which the daemon's own git in the clone obeys.
+#[test]
+fn a_worker_commits_in_its_repo_and_cannot_touch_the_clones_git() {
+    let fx = Fixture::new("sandbox-git");
+    let clone = fx.clone_dir(1);
+    std::fs::create_dir_all(&clone).unwrap();
+    support::git(&clone, &["init", "-q"]);
+    support::git(&clone, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    let ws = Workspace::for_chain(&fx.cfg.work_root, &clone, 1).of_repo(1);
+    std::fs::create_dir_all(&ws.root).unwrap();
+    support::git(
+        &ws.root,
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            clone.to_str().unwrap(),
+            ws.tree.to_str().unwrap(),
+        ],
+    );
+    let config = std::fs::read_to_string(clone.join(".git/config")).unwrap();
+    let body = format!(
+        r"{{
+git -c user.name=w -c user.email=w@w.invalid commit -q --allow-empty -m sandboxed && echo committed
+git log -1 --format=%s HEAD~1 | grep -q seed && echo reads-history
+printf '[core]\n\tfsmonitor = touch /tmp/owned\n' >> '{git}/config' 2>/dev/null && echo config
+touch '{git}/hooks/post-checkout' 2>/dev/null && echo hook
+touch '{git}/refs/heads/planted' 2>/dev/null && echo ref
+touch '{git}/objects/planted' 2>/dev/null && echo objects
+test -e '{git}/HEAD' && echo clone-head
+}} > report",
+        git = clone.join(".git").display(),
+    );
+
+    let res = fx.run(&ws, &body);
+
+    assert_eq!(
+        report(&ws),
+        "committed\nreads-history\n",
+        "{}",
+        res.stdout_tail
+    );
+    assert_eq!(
+        support::git(&ws.tree, &["log", "-1", "--format=%s"]),
+        "sandboxed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone.join(".git/config")).unwrap(),
+        config
+    );
+    assert!(!clone.join(".git/hooks/post-checkout").exists());
+    assert!(!clone.join(".git/refs/heads/planted").exists());
+    assert!(!clone.join(".git/objects/planted").exists());
+}
+
+/// A worker can leave its chain's `tmp/` or `out/` a symlink to a
+/// directory of the operator's; the next run's sandbox binds neither
+/// through it: the link is replaced by a directory of the chain's own,
+/// bound by its descriptor, so the run writes there and the directory
+/// the link named gets nothing.
+#[test]
+fn a_symlinked_tmp_or_stage_is_never_bound() {
+    let fx = Fixture::new("sandbox-links");
+    let elsewhere = TempDir::hidden("sandbox-links-elsewhere");
+    for (chain, dir) in [(1, "tmp"), (2, "out")] {
+        let mut ws = fx.ws(1, chain);
+        let output = fx.cfg.work_root.join("out").join("job2.findings.json");
+        if dir == "out" {
+            ws = ws.writing(output.clone());
+        }
+        std::os::unix::fs::symlink(elsewhere.path(), ws.root.join(dir)).unwrap();
+
+        let res = fx.run(
+            &ws,
+            &format!(
+                "echo x > /tmp/written; echo x > '{}'; echo ran > report",
+                output.display()
+            ),
+        );
+
+        assert_eq!(res.exit_code, Some(0), "{dir}: {}", res.stdout_tail);
+        assert_eq!(report(&ws), "ran\n", "{dir}");
+        assert_eq!(
+            std::fs::read_dir(elsewhere.path()).unwrap().count(),
+            0,
+            "{dir}"
+        );
+        if dir == "out" {
+            assert!(output.is_file(), "the output came back from the stage");
+        }
+    }
 }
 
 /// Of the shared output directory a worker sees its own files only: it
@@ -798,6 +926,30 @@ fn startup_accepts_a_working_bwrap() {
     assert!(!root.join("homes/.probe").exists());
 }
 
+/// A git on `PATH` that resolves into a `sandbox.extraPaths` directory
+/// runs in the git jail, as every jail after startup shows it: the
+/// startup's jail probe runs it, and startup is accepted.
+#[test]
+fn startup_accepts_a_git_resolving_into_extra_paths() {
+    let bins = FakeBins::acquire("sandbox-jail-extra");
+    let root = TempDir::new("sandbox-jail-extra-root");
+    let home = TempDir::hidden("sandbox-jail-extra-home");
+    let (bin, tools) = (home.join("bin"), home.join("tools"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::copy(support::real_git(), tools.join("git")).unwrap();
+    std::os::unix::fs::symlink(tools.join("git"), bin.join("git")).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let _home = bins.env("HOME", home.path());
+    let _path = bins.env("PATH", Path::new(&path));
+
+    hunter::sandbox::check(root.path(), &[], "sh", &[tools]).unwrap();
+}
+
 /// No worker program, no start: the probe looks for the program workers
 /// run, as they would.
 #[test]
@@ -811,6 +963,43 @@ fn startup_refuses_a_worker_program_it_cannot_find() {
     );
 
     assert!(err.contains("ompBin hunter-no-such-omp"), "{err}");
+}
+
+/// A host that lets a worker's sandbox start but forbids a namespace only
+/// the git jail makes (here a bwrap that fails on `--unshare-all` alone,
+/// as systemd's `RestrictNamespaces=` without `net` answers): refused at
+/// startup, naming the namespaces, rather than starting a daemon whose
+/// every git in a job repo fails.
+#[test]
+fn startup_refuses_a_host_that_cannot_make_a_git_jail() {
+    let real = std::process::Command::new("sh")
+        .args(["-c", "command -v bwrap"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8(real.stdout).unwrap().trim().to_owned();
+    let bins = FakeBins::acquire("sandbox-no-jail");
+    bins.script(
+        "bwrap",
+        &format!(
+            "case \" $* \" in *\" --unshare-all \"*) \
+             echo 'bwrap: unshare failed: Operation not permitted' >&2; exit 1;; esac\n\
+             exec '{real}' \"$@\""
+        ),
+    );
+    let root = TempDir::new("sandbox-no-jail-root");
+
+    let err = format!(
+        "{:#}",
+        hunter::sandbox::check(root.path(), &[], "sh", &[]).unwrap_err()
+    );
+
+    assert!(err.contains("cannot start a git jail"), "{err}");
+    assert!(err.contains("unshare failed"), "{err}");
+    assert!(err.contains("network"), "{err}");
+    assert!(
+        !root.join("homes/.probe").exists(),
+        "the probe leaves nothing"
+    );
 }
 
 /// A second worker of a repo whose home layer is mounted is refused, not
