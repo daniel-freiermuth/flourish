@@ -1,6 +1,6 @@
 // Shared formatting utilities (ported from app.ts helpers).
 
-import type { PrReviewOut } from "./types";
+import type { PrReviewIssueOut, PrReviewOut, PrReviewRoundOut } from "./types";
 
 /** Token count to human-readable: 150000 → "150k", 2100000 → "2.1M" */
 export function ktok(n: number | null): string {
@@ -264,6 +264,32 @@ export function issuesAwaitingJudgment(review: PrReviewOut): number {
     n += round.issues.filter((i) => i.awaits_judgment).length;
   }
   return n;
+}
+
+/** An issue a review holds open, with the round that reported it. */
+export interface OpenIssue {
+  issue: PrReviewIssueOut;
+  round: PrReviewRoundOut;
+}
+
+/**
+ * The issues of a review no round settled, whichever round reported them:
+ * open, or reopened by a human since hunter resolved them. Blocking ones
+ * first, then the newest round's. A discarded round's issues were never
+ * the review's, and an earlier binding's rounds reviewed the PR the
+ * repo's old URL named: neither counts, as for the daemon's next round.
+ */
+export function openIssues(review: PrReviewOut): OpenIssue[] {
+  const open: OpenIssue[] = [];
+  // Rounds arrive newest first, each round's issues blocking first.
+  for (const round of review.rounds) {
+    if (!round.current_binding || round.post_state === "discarded") continue;
+    for (const issue of round.issues) {
+      if (issue.status === "open" || issue.status === "reopened") open.push({ issue, round });
+    }
+  }
+  // Stable, so the newest round's still come first within each group.
+  return open.sort((a, b) => Number(b.issue.blocking) - Number(a.issue.blocking));
 }
 
 /**

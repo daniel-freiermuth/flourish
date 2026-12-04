@@ -220,7 +220,11 @@ export function isEventList(v: unknown): v is Event[] {
  * `/api/pr-reviews`. `ReviewsPage` keys reviews by `review.id`, each
  * review's rounds by `round.id` and each round's issues by `issue.id`, and
  * per round slices both shas for the `base..head` label — all without a
- * `?.`. A round's `post_state` decides which posting controls it shows;
+ * `?.`. It lists a review's open issues of every round together, keyed by
+ * `issue.id` too, so those are distinct across the review's rounds; which
+ * issues are open is the issue's `status` and the round's
+ * `current_binding`, where a wrong type would leave issues out silently.
+ * A round's `post_state` decides which posting controls it shows;
  * anything but a string or null would show none, silently. Its
  * `resolutions` and each issue's `hidden_replies` are counted into labels,
  * where anything but a number reads as nonsense, as is each issue's
@@ -238,14 +242,17 @@ export function isPrReviewList(v: unknown): v is PrReviewOut[] {
       && isKeyedList(r.rounds, "id", "number")
       && r.rounds.every((round) => typeof round.base_sha === "string"
         && typeof round.head_sha === "string"
+        && typeof round.current_binding === "boolean"
         && (round.post_state === null || typeof round.post_state === "string")
         && typeof round.resolutions === "number"
         && isKeyedList(round.issues, "id", "number")
-        && round.issues.every((issue) => typeof issue.hidden_replies === "number"
+        && round.issues.every((issue) => typeof issue.status === "string"
+          && typeof issue.hidden_replies === "number"
           && typeof issue.awaits_judgment === "boolean"
           && isObjectArray(issue.replies)
           && issue.replies.every((reply) => typeof reply.author === "string" && typeof reply.body === "string"
-            && typeof reply.own === "boolean"))));
+            && typeof reply.own === "boolean")))
+      && isKeyedList(r.rounds.flatMap((round) => round.issues as unknown[]), "id", "number"));
 }
 
 /**

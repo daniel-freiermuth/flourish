@@ -1594,6 +1594,7 @@ impl Store {
                    r.head_sha, r.verdict, r.failure, r.finished_at AS "finished_at!: i64",
                    o.post_state, o.post_error, o.posted_at,
                    o.landed_at IS NOT NULL AS "landed!: bool",
+                   o.binding = p.binding AS "current_binding!: bool",
                    (SELECT COUNT(*) FROM review_verdicts v
                     JOIN pr_review_threads t ON t.issue_id = v.issue_id
                     WHERE v.round_id = r.id AND v.verdict != 'open'
@@ -1605,7 +1606,7 @@ impl Store {
                       AND (v.answers_reply_at IS NOT NULL
                            OR t.answer IN ('addressed', 'rebuttal-accepted'))) AS "answers!: i64"
             FROM review_rounds r JOIN pr_review_posts o ON o.round_id = r.id
-            JOIN reviews rv ON rv.id = r.review_id
+            JOIN reviews rv ON rv.id = r.review_id JOIN pr_reviews p ON p.id = rv.pr_review_id
             ORDER BY r.finished_at DESC, r.id DESC
             "#
         )
@@ -1673,6 +1674,7 @@ impl Store {
                         verdict: r.verdict,
                         failure: r.failure,
                         finished_at: r.finished_at,
+                        current_binding: r.current_binding,
                         post_state: r.post_state,
                         post_error: r.post_error,
                         posted_at: r.posted_at,

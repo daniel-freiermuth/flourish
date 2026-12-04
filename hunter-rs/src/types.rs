@@ -761,6 +761,11 @@ pub struct PrReviewRoundOut {
     /// Why the round failed, or stopped partway.
     pub failure: Option<String>,
     pub finished_at: i64,
+    /// Whether the round belongs to the review's current binding. A
+    /// request that bound the review to the repo's new URL started it
+    /// afresh: an earlier binding's rounds reviewed the PR the old URL
+    /// named, and none of their issues are the review's any more.
+    pub current_binding: bool,
     /// Null when there is nothing to post (failed, or no issues and no
     /// verdict that changes what a thread shows); otherwise `pending`
     /// (awaiting a user), `approved` (posted on the PR review duty's next
