@@ -398,6 +398,49 @@ struct GlDiffRefs {
     head_sha: String,
 }
 
+/// One version of a GitLab MR (`merge_requests/:iid/versions`): the
+/// commits its diff was between, as [`GlDiffRefs`] names the current
+/// one's.
+#[derive(Debug, Deserialize)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "GitLab's own field names, deserialized as sent"
+)]
+struct GlVersion {
+    #[serde(default, deserialize_with = "nullable")]
+    base_commit_sha: String,
+    #[serde(default, deserialize_with = "nullable")]
+    start_commit_sha: String,
+    #[serde(default, deserialize_with = "nullable")]
+    head_commit_sha: String,
+}
+
+/// The shas a diff position names on MR `pr_number`'s (project `enc`,
+/// URL-encoded) version whose head is `head`, among its newest 100 (GitLab
+/// lists the newest first); `None` when none of them has that head.
+fn gitlab_version(
+    url: &str,
+    enc: &str,
+    pr_number: i64,
+    head: &str,
+) -> anyhow::Result<Option<GlDiffRefs>> {
+    let api = format!("projects/{enc}/merge_requests/{pr_number}/versions?per_page=100");
+    let (rc, out) = gitlab_api(url, &api, None, &[]);
+    if rc != 0 {
+        anyhow::bail!("glab api {api} failed (rc={rc}): {out}");
+    }
+    let versions: Vec<GlVersion> = serde_json::from_str(out.trim())
+        .map_err(|e| anyhow::anyhow!("glab api {api}: unparseable versions: {e}"))?;
+    Ok(versions
+        .into_iter()
+        .find(|v| v.head_commit_sha == head)
+        .map(|v| GlDiffRefs {
+            base_sha: v.base_commit_sha,
+            start_sha: v.start_commit_sha,
+            head_sha: v.head_commit_sha,
+        }))
+}
+
 /// What a review of somebody else's PR needs to know about it
 /// ([`Forge::view_pr_meta`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,6 +535,12 @@ pub const REVIEW_TEXT_MAX_CHARS: usize = 65_536;
 pub struct ReviewPost {
     /// The head the review read; the comments' lines number its diff.
     pub commit_id: String,
+    /// The comments were placed on the PR's diff at `commit_id` itself
+    /// (the clone's), not on the one the forge served for the PR, which
+    /// is of `commit_id` only while the PR has not moved on since: a
+    /// GitLab position, whose lines are taken from that diff, may then
+    /// name `commit_id`'s version.
+    pub placed_at_commit: bool,
     /// Markdown: the body's first lines.
     pub header: String,
     /// The issues no comment carries, each as the body shows it
@@ -630,12 +679,49 @@ impl std::fmt::Display for NothingPosted {
     }
 }
 
+/// The forge refused a [`Forge::post_review`] call as invalid
+/// ([`invalid_request`]): GitHub refuses a line its diff at the review's
+/// commit does not have, GitLab a position it cannot take. It acted on
+/// none of it and would refuse the same post again, unlike a rate limit
+/// or an auth failure, which a later post may get past. Carried as
+/// context beside [`NothingPosted`], so the caller can post it without
+/// its inline comments at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Invalid;
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the forge refused the review as invalid")
+    }
+}
+
 /// Whether a failed `gh api` or `glab api` call's output, `out`, is the
 /// forge refusing the request: both end an HTTP error's message with
 /// `(HTTP <status>)`, and a 4xx answers a request the forge did not act
 /// on. A timeout or a 5xx says nothing of what the forge did.
 fn refused_outright(out: &str) -> bool {
     out.contains("(HTTP 4")
+}
+
+/// Whether a call the forge refused outright ([`refused_outright`]) was
+/// refused as invalid: a 400 or a 422, never a 401, 403 or 429.
+fn invalid_request(out: &str) -> bool {
+    out.contains("(HTTP 400)") || out.contains("(HTTP 422)")
+}
+
+/// `e`, the error of a failed post call whose output is `out`, saying what
+/// the forge did: nothing when it refused the call outright
+/// ([`NothingPosted`]), as invalid among those ([`Invalid`]).
+fn post_refusal(e: anyhow::Error, out: &str) -> anyhow::Error {
+    if !refused_outright(out) {
+        return e;
+    }
+    let e = if invalid_request(out) {
+        e.context(Invalid)
+    } else {
+        e
+    };
+    e.context(NothingPosted)
 }
 
 /// The thread one of hunter's inline review comments opened, as
@@ -1426,10 +1512,14 @@ pub trait Forge: Send + Sync {
     fn pr_head_refspec(&self, pr_number: i64) -> String;
     /// Post `post` on PR `pr_number` as one COMMENT review, its body
     /// ([`ReviewPost::body`], within the forge's limit) marked as hunter's
-    /// own ([`mark_own`]). Where each comment goes was decided
-    /// by the caller from [`Self::pr_diff`]. A failed post may leave
-    /// drafts of hunter's on the PR, which the caller deletes
-    /// ([`Self::delete_own_drafts`]).
+    /// own ([`mark_own`]). Where each comment goes was decided by the
+    /// caller from the PR's diff at [`ReviewPost::commit_id`], which may be
+    /// one of its earlier heads: GitHub shows the comment on that commit's
+    /// diff, outdated where the lines changed since, and GitLab on the MR's
+    /// version with that head, the comments going into the body when it
+    /// has none. A failed post may leave drafts of hunter's on the PR,
+    /// which the caller deletes ([`Self::delete_own_drafts`]); one the
+    /// forge refused as invalid says so ([`Invalid`]).
     fn post_review(
         &self,
         url: &str,
@@ -2075,7 +2165,12 @@ fn gitlab_draft_note(
     let api = format!("projects/{enc}/merge_requests/{pr_number}/draft_notes");
     let (rc, out) = gitlab_api_json(url, &api, "POST", &body.to_string());
     if rc != 0 {
-        anyhow::bail!("glab api POST {api} failed (rc={rc}): {out}");
+        let e = anyhow::anyhow!("glab api POST {api} failed (rc={rc}): {out}");
+        return Err(if invalid_request(&out) {
+            e.context(Invalid)
+        } else {
+            e
+        });
     }
     let created: Created = serde_json::from_str(out.trim())
         .map_err(|e| anyhow::anyhow!("glab api POST {api}: unparseable draft note: {e}"))?;
@@ -2088,9 +2183,10 @@ fn gitlab_draft_note(
 /// marked as hunter's own ([`mark_own`]). Not `bulk_publish`: that
 /// publishes every draft the operator's login has on the MR, a review they
 /// started by hand included. Nothing is on the MR until the first publish:
-/// a failure before it, or its refusal, says so ([`NothingPosted`]). A
-/// failure part way leaves the inline notes published so far on the MR,
-/// and the error says which ([`PartlyPosted`]); the body goes last, so the
+/// a failure before it, or its refusal, says so ([`NothingPosted`], and
+/// [`Invalid`] for a refusal as invalid). A failure part way leaves the
+/// inline notes published so far on the MR, and the error says which
+/// ([`PartlyPosted`]); the body goes last, so the
 /// post fails before it is out. Every draft it did not publish is left for
 /// the caller to delete ([`Forge::delete_own_drafts`]), found by its mark
 /// like any other a post left, a daemon stopped between creating and
@@ -2139,11 +2235,7 @@ fn gitlab_publish_review(
         if rc != 0 {
             let e = anyhow::anyhow!("glab api PUT {api} failed (rc={rc}): {out}");
             if published == 0 {
-                return Err(if refused_outright(&out) {
-                    e.context(NothingPosted)
-                } else {
-                    e
-                });
+                return Err(post_refusal(e, &out));
             }
             inline.truncate(published);
             return Err(e.context(PartlyPosted { inline }));
@@ -3094,11 +3186,7 @@ impl Forge for GitHubForge {
         let (rc, out) = run_cmd_input(&argv, &payload.to_string(), 60);
         if rc != 0 {
             let e = anyhow::anyhow!("gh api POST {api} failed (rc={rc}): {out}");
-            return Err(if refused_outright(&out) {
-                e.context(NothingPosted)
-            } else {
-                e
-            });
+            return Err(post_refusal(e, &out));
         }
         let created: Created = serde_json::from_str(out.trim())
             .map_err(|e| anyhow::anyhow!("gh api POST {api}: unparseable review: {e}"))?;
@@ -3543,15 +3631,28 @@ impl Forge for GitLabForge {
         let mr: GlMergeRequest = serde_json::from_str(out.trim())
             .map_err(|e| before(anyhow::anyhow!("glab api {api}: unparseable MR: {e}")))?;
         let refs = mr.diff_refs.unwrap_or_default();
-        // A position names the MR's current version, which is not the one
-        // the review read once the author pushed again: its lines would
-        // land on whatever the new version has there.
+        // A position names a version of the MR, by its shas: the current
+        // one, or the earlier one whose head the review read once the
+        // author pushed again (GitLab keeps every version, and shows a note
+        // on an earlier one as on its outdated diff) -- when the comments'
+        // lines were taken from that head's own diff. Taken from the diff
+        // GitLab served, they are the current version's, which the MR may
+        // have moved past since; and positions on any other version's shas
+        // would land on whatever code it has at those lines. So without
+        // such a version every issue goes into the body.
+        let version = if refs.head_sha == post.commit_id {
+            Some(refs)
+        } else if post.placed_at_commit {
+            gitlab_version(url, &enc, pr_number, &post.commit_id).map_err(before)?
+        } else {
+            None
+        };
         let moved;
-        let post = if refs.head_sha == post.commit_id {
-            post
+        let (post, refs) = if let Some(refs) = version {
+            (post, refs)
         } else {
             moved = post.clone().without_inline();
-            &moved
+            (&moved, GlDiffRefs::default())
         };
         // A failure leaves the drafts it did not publish for the caller to
         // delete ([`Forge::delete_own_drafts`]).

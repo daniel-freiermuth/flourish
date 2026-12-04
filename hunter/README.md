@@ -745,8 +745,9 @@ approved.
 The admin lane's PR sync posts every approved round of an open review
 right after refreshing the reviews; a round recorded approved wakes it at
 once. Each issue whose line lies inside a
-hunk of the PR's diff (the reviewer's `side`: `RIGHT` numbers the head,
-`LEFT` the base, for removed code) becomes an inline comment; the rest —
+hunk of the PR's diff at the round's head (the reviewer's `side`: `RIGHT`
+numbers the head, `LEFT` the base, for removed code) becomes an inline
+comment; the rest —
 no file or line, or outside every hunk — go into the review's body under
 a header naming the round's `base..head`, and the body carries the
 `<!-- posted by hunter -->` mark. The body stays within 65,536 characters,
@@ -756,7 +757,8 @@ a line counts those left out, and the marks close it whatever was left
 out; an issue's text past half that limit is cut, saying so, inline
 too. GitHub gets one `pulls/N/reviews` call
 at the round's head commit; GitLab gets one draft note per inline issue
-(positioned on the MR's `diff_refs`) plus one for the body, each marked
+(positioned on the `diff_refs` of the MR's version with that head) plus
+one for the body, each marked
 and then published on its own, the body last (not `bulk_publish`, which
 would also publish the operator's own drafts on the MR). GitLab runs a line that
 begins with `/` and a command's name (`/merge`, `/approve`, ...) as a
@@ -777,15 +779,30 @@ round approved with the error, and the next sync reads the ids again
 without posting the review again; a comment the read does not find (it
 lists every one) was deleted, and its thread is recorded *gone*. A round
 counts as posted only once each of its inline comments has its id or is
-gone. A round whose head the PR has since moved past is posted with
-every issue in the body: its lines would land on other code; it names the
-PR's current head, since after a force-push the round's own is no commit
-of the PR and GitHub refuses it. So are the `LEFT` issues of a round
-whose base is not the merge-base it resolved (`merge_base_sha`: they
-number the head an earlier round reviewed, the PR's diff the merge-base;
-an earlier round that ended at the merge-base makes no difference), and
-every issue when the forge will not
-serve the diff (GitHub refuses one past its size limits). A review that
+gone. A round whose head the PR has since moved past (the author pushed
+again, or force-pushed) still goes out at that head: GitHub shows its
+comments on that commit's diff, outdated where the code changed since,
+and GitLab on the MR's version with that head, found among its newest
+100 (without one, every issue goes into the body); both take a review at
+a head a force-push replaced. The PR's diff at that head is the
+forge's own while the sync found the PR still there; otherwise, or when
+the forge will not serve it (GitHub refuses one past its size limits),
+it is the clone's diff of the head from the merge-base the round
+resolved (`merge_base_sha`), with git's default context, algorithm and
+rename detection whatever the config says. Only lines placed on that
+clone's diff go onto an earlier GitLab version: the forge's diff is of
+whatever head the MR has, so an MR that moved on after the sync gets
+every issue in the body. A review the forge refuses as invalid (a 400 or
+422) with inline comments — GitHub refuses a line its diff at that head
+does not have, should the clone's diff disagree with it — is posted
+again at once with every issue in the body, at the PR's current head,
+once the drafts the refused one left are deleted; any other refusal (a
+rate limit, an auth failure) fails the post, which a later sync retries
+inline. Every issue goes into
+the body when no diff is to be had, and the `LEFT` issues of a round
+whose base is not the merge-base it resolved (they number the head an
+earlier round reviewed, the PR's diff the merge-base; an earlier round
+that ended at the merge-base makes no difference). A review that
 went up but could not be recorded is recorded on the next sync rather than
 posted again. A GitLab post that failed after publishing some of its
 inline notes records those, and its retry posts only the rest (the

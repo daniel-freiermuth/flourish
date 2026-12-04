@@ -128,6 +128,9 @@ pub struct ApprovedRound {
     /// (`merge_base_sha`): its LEFT lines number that base, and the PR's
     /// diff, whose old side is the merge-base, has other code at them.
     pub incremental: bool,
+    /// The merge-base the round resolved (`merge_base_sha`), where it did:
+    /// the PR's diff at the round's head is the one from there.
+    pub merge_base: Option<String>,
 }
 
 /// What hunter has said in an issue's thread on the PR so far.
@@ -1058,7 +1061,7 @@ impl Store {
                       r.head_sha, o.forge_review_ref,
                       o.review_sent_at IS NOT NULL AS "review_sent!: bool",
                       r.base_sha IS NOT COALESCE(r.merge_base_sha, r.base_sha)
-                        AS "incremental!: bool"
+                        AS "incremental!: bool", r.merge_base_sha
                FROM pr_review_posts o
                JOIN review_rounds r ON r.id = o.round_id
                JOIN reviews rv ON rv.id = r.review_id
@@ -1081,6 +1084,7 @@ impl Store {
                 review_ref: r.forge_review_ref,
                 review_sent: r.review_sent,
                 incremental: r.incremental,
+                merge_base: r.merge_base_sha,
             })
             .collect())
     }

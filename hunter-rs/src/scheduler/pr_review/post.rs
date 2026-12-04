@@ -5,7 +5,8 @@
 //! passes held engages wait for (`crate::daemon::EngageWaits`).
 //!
 //! A round goes out as one COMMENT review under the operator's forge
-//! login: each issue whose line is in a hunk of the PR's diff
+//! login, at the head it reviewed even once the PR moved on: each issue
+//! whose line is in a hunk of the PR's diff at that head
 //! ([`place`](super::place)) as an inline comment, the rest in the body.
 //! The inline comments' forge ids are then read back from the PR: they
 //! are what each issue's thread is found by from then on. Then every
@@ -43,9 +44,11 @@
 //! ([`delete_left_drafts`]).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use super::EVENT;
 use super::place;
+use crate::clones::Unheld;
 use crate::config::Config;
 use crate::forge::{self, InlineComment, PostedReview, ReviewPost, Side};
 use crate::store::{
@@ -497,7 +500,7 @@ async fn post_marked(
         let _ = store.log_event("error", &msg, None, None).await;
         return None;
     }
-    match post_review(review, round, issues).await {
+    match post_review(store, review, round, issues).await {
         Ok(posted) => {
             if let Err(e) = store.clear_pr_review_drafts(review.id).await {
                 // The next sync finds none of hunter's left and clears it.
@@ -528,15 +531,26 @@ async fn post_marked(
 /// failed partway already put up inline: the header still counts them.
 /// The body carries the review's step mark ([`review_step`]), what
 /// [`send_review`] finds it by after a send whose call failed.
+///
+/// The issues' lines number the round's head, so the review names that
+/// commit and places them on the PR's diff there ([`round_diff`]), also
+/// once the PR moved on, by a push or a force-push: the forge shows a
+/// comment on that commit's diff, outdated where the code changed since
+/// (GitHub and GitLab both take a review at an earlier head of the PR,
+/// one a force-push replaced included). A review the forge refuses as
+/// invalid with inline comments ([`forge::Invalid`]) -- GitHub refuses a
+/// line its diff at that head does not have ("Line could not be
+/// resolved"), should the diff the issues were placed on disagree with it
+/// -- is posted again at once with every issue in the body, once the
+/// drafts the refused one left are deleted. Any other refusal (a rate
+/// limit, an auth failure) fails the post, which a later sync retries.
 async fn post_review(
+    store: &AdminStore,
     review: &PrReviewRow,
     round: &ApprovedRound,
     mut issues: Vec<PostableIssue>,
 ) -> anyhow::Result<PostedReview> {
-    // The issues' lines number the head the round read. Once the PR moved
-    // on, its diff is another one, and a line there is other code: the
-    // whole round goes into the body. `head_sha` is what the sync just
-    // read.
+    // `head_sha` is what the sync just read.
     let current = review.head_sha.as_deref() == Some(round.head_sha.as_str());
     let header = header(round, issues.len());
     let mark = forge::step_mark(&review_step(round.id));
@@ -546,40 +560,139 @@ async fn post_review(
         review.repo_url.clone(),
         review.pr_number,
     );
-    // A round that went all into the body is posted against the head the
-    // PR has now: after a force-push the round's own head is no commit of
-    // the PR any more, and GitHub refuses a review naming it.
-    let commit_id = match (&review.head_sha, current) {
-        (Some(now), false) => now.clone(),
-        _ => round.head_sha.clone(),
-    };
+    // A review all in the body is posted against the head the PR has now,
+    // which is a commit of the PR whatever was force-pushed.
+    let now = review
+        .head_sha
+        .clone()
+        .unwrap_or_else(|| round.head_sha.clone());
     // A round whose base is not the merge-base numbers its LEFT lines by
     // that base; the PR's diff numbers its old side from the merge-base,
     // so they go into the body.
     let left_inline = !round.incremental;
+    let placeable = issues
+        .iter()
+        .any(|i| i.file.is_some() && i.line.is_some() && (left_inline || !i.left));
+    // The clone the round fetched its head into.
+    let clone = if placeable {
+        store
+            .clone_ref(review.repo_id)
+            .await
+            .ok()
+            .map(|c| c.dir().to_owned())
+    } else {
+        None
+    };
+    let at = RoundHead {
+        current,
+        head: round.head_sha.clone(),
+        merge_base: round.merge_base.clone(),
+        clone,
+    };
     blocking(move || {
-        let placeable = issues
-            .iter()
-            .any(|i| i.file.is_some() && i.line.is_some() && (left_inline || !i.left));
-        // A diff the forge will not serve (GitHub refuses one past its size
-        // limits) leaves every issue for the body rather than failing the
-        // post for good.
-        let diff = if current && placeable {
-            fg.pr_diff(&url, n)
-                .inspect_err(|e| tracing::warn!("PR #{n}: no diff to place issues on: {e:#}"))
-                .ok()
+        let diff = if placeable {
+            round_diff(fg.as_ref(), (&url, n), &at)
         } else {
             None
         };
-        let post = compose(
-            (commit_id, header, mark),
+        let mut inline = compose(
+            (at.head.clone(), header.clone(), mark.clone()),
             &issues,
-            diff.as_deref(),
+            diff.as_ref().map(|d| d.text.as_str()),
             left_inline,
         );
-        fg.post_review(&url, n, &post)
+        inline.placed_at_commit = diff.is_some_and(|d| d.of_head);
+        if !inline.comments.is_empty() {
+            let refused = match fg.post_review(&url, n, &inline) {
+                Err(e) if e.downcast_ref::<forge::Invalid>().is_some() => e,
+                done => return done,
+            };
+            tracing::warn!(
+                "PR #{n}: the forge refused the review with its inline comments; \
+                 posting every issue in the body: {refused:#}"
+            );
+            if let Err(e) = fg.delete_own_drafts(&url, n) {
+                return Err(refused.context(format!("deleting the drafts it left: {e:#}")));
+            }
+            let again = |e: anyhow::Error| {
+                e.context(format!(
+                    "posting every issue in the body after the forge refused them inline \
+                     ({refused:#})"
+                ))
+            };
+            let body = compose((now, header, mark), &issues, None, left_inline);
+            return fg.post_review(&url, n, &body).map_err(again);
+        }
+        fg.post_review(
+            &url,
+            n,
+            &ReviewPost {
+                commit_id: now,
+                ..inline
+            },
+        )
     })
     .await
+}
+
+/// The head a round reviewed, for the diff its issues are placed on
+/// ([`round_diff`]).
+struct RoundHead {
+    /// The PR is still at it.
+    current: bool,
+    head: String,
+    merge_base: Option<String>,
+    /// The repo's clone, which the round fetched it into.
+    clone: Option<PathBuf>,
+}
+
+/// The diff a round's issues are placed on ([`round_diff`]).
+struct RoundDiff {
+    text: String,
+    /// It is the diff at the round's head itself (the clone's), not the
+    /// one the forge serves for the PR, which is at that head only while
+    /// the PR has not moved on since the sync read it.
+    of_head: bool,
+}
+
+/// The PR's diff at the round's head `at`, whose lines its issues number:
+/// the forge's own while the sync found the PR still at that head;
+/// otherwise -- or when the forge will not serve it (GitHub refuses one
+/// past its size limits) -- the clone's diff of that head from the
+/// merge-base the round resolved, which is the PR's diff there. `None`,
+/// putting every issue into the body, when neither is to be had.
+fn round_diff(fg: &dyn forge::Forge, (url, n): (&str, i64), at: &RoundHead) -> Option<RoundDiff> {
+    if at.current {
+        match fg.pr_diff(url, n) {
+            Ok(text) => {
+                return Some(RoundDiff {
+                    text,
+                    of_head: false,
+                });
+            }
+            Err(e) => tracing::warn!("PR #{n}: the forge serves no diff to place issues on: {e:#}"),
+        }
+    }
+    let (Some(clone), Some(merge_base)) = (&at.clone, &at.merge_base) else {
+        return None;
+    };
+    let (rc, out) = Unheld::Diff {
+        from: merge_base,
+        to: &at.head,
+    }
+    .run(clone, 120);
+    if rc != 0 {
+        tracing::warn!(
+            "PR #{n}: no diff of {merge_base}..{} in the clone to place issues on: {}",
+            at.head,
+            crate::util::tail(&out, 300)
+        );
+        return None;
+    }
+    Some(RoundDiff {
+        text: out,
+        of_head: true,
+    })
 }
 
 /// Read back the forge ids of round `round`'s inline comments that have
@@ -900,6 +1013,7 @@ fn compose(
 ) -> ReviewPost {
     let mut post = ReviewPost {
         commit_id,
+        placed_at_commit: false,
         header,
         unplaced: Vec::new(),
         mark,
