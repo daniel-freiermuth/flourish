@@ -4030,12 +4030,13 @@ async fn an_approved_round_posts_placeable_issues_inline_and_the_rest_in_the_bod
     assert_eq!(review_posts(&bins), 1);
 }
 
-/// A round whose head the PR has moved past is posted with every issue in
-/// the body: its lines number a diff the PR no longer has. It names the
-/// PR's current head: after a force-push the round's own is no commit of
-/// the PR, and GitHub refuses a review naming it.
+/// A round whose head the PR has moved past, and whose diff at that head
+/// the clone cannot give (no merge-base recorded, here), is posted with
+/// every issue in the body: its lines number a diff the forge serves no
+/// more. It names the PR's current head, a commit of the PR whatever was
+/// force-pushed.
 #[tokio::test]
-async fn a_round_the_pr_moved_past_is_posted_in_the_body() {
+async fn a_round_the_pr_moved_past_without_its_diff_is_posted_in_the_body() {
     let bins = FakeBins::acquire("prr-moved");
     let f = fixture("prr-moved").await;
     gh_posting(&bins, &f, false);
@@ -4063,6 +4064,190 @@ async fn a_round_the_pr_moved_past_is_posted_in_the_body() {
             .iter()
             .any(|c| c.get(1).is_some_and(|a| a == "pr")),
         "no diff is read for a round that cannot go inline"
+    );
+}
+
+/// The daemon's clone of the fixture's repo.
+fn clone_dir(f: &Fixture) -> PathBuf {
+    Store::repo_dir(&f.dir.path().join("repos"), f.rid)
+}
+
+/// The daemon's clone's `main` (the PR's merge-base) and `feature` (the
+/// PR's first head, adding `CHANGE.md` with one line).
+fn clone_revs(f: &Fixture) -> (String, String) {
+    let clone = clone_dir(f);
+    (rev(&clone, "main"), rev(&clone, "feature"))
+}
+
+/// A round the PR has moved past since (the author pushed again) still
+/// goes out inline, at the head it reviewed, where GitHub shows the
+/// comment on that commit's diff. Its issues are placed on the PR's diff
+/// at that head, which the forge serves no more: the clone's, from the
+/// merge-base the round resolved.
+#[tokio::test]
+async fn a_round_the_pr_moved_past_is_posted_inline_at_its_own_head() {
+    let bins = FakeBins::acquire("prr-moved-inline");
+    let f = fixture("prr-moved-inline").await;
+    gh_posting(&bins, &f, false);
+    let (base, head) = clone_revs(&f);
+    let id = request(&f, "newer", true).await;
+    f.store.set_pr_review_auto_post(id, true).await.unwrap();
+    record_round_over(
+        &f,
+        id,
+        (base.as_str(), head.as_str()),
+        Some(base.as_str()),
+        &[
+            issue("breaks the widget", Some("CHANGE.md"), Some(1)),
+            issue("far away", Some("CHANGE.md"), Some(2)),
+        ],
+    )
+    .await;
+
+    let admin = support::admin(&f.store);
+    hunter::scheduler::post_pr_reviews(admin.store(), &f.cfg, || false).await;
+    let sent = sent_review(&f);
+    assert_eq!(sent["commit_id"], json!(head));
+    let inline: Vec<(&Value, &Value)> = sent["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (&c["path"], &c["line"]))
+        .collect();
+    assert_eq!(inline, [(&json!("CHANGE.md"), &json!(1))], "{sent}");
+    assert!(
+        sent["body"].as_str().unwrap().contains("`CHANGE.md:2`"),
+        "{sent}"
+    );
+    assert!(
+        !bins
+            .calls_to("gh")
+            .iter()
+            .any(|c| c.get(1).is_some_and(|a| a == "pr")),
+        "the forge serves no diff of an earlier head"
+    );
+    let round = newest_round(&f).await;
+    assert_eq!(round.post_state.as_deref(), Some("posted"));
+    assert!(
+        round
+            .issues
+            .iter()
+            .any(|i| i.summary == "breaks the widget" && i.posted_inline),
+        "{round:?}"
+    );
+}
+
+/// A PR whose diff the forge will not serve (GitHub refuses one past its
+/// size limits) has its round's issues placed on the clone's diff of the
+/// head from the merge-base, rather than all put into the body.
+#[tokio::test]
+async fn a_round_whose_pr_diff_the_forge_refuses_is_placed_on_the_clones() {
+    let bins = FakeBins::acquire("prr-diff-refused");
+    let f = fixture("prr-diff-refused").await;
+    gh_posting(&bins, &f, false);
+    // Without its file, `pr diff` fails, as GitHub's 406 does.
+    std::fs::remove_file(f.dir.join("pr.diff")).unwrap();
+    let (base, head) = clone_revs(&f);
+    let id = request(&f, &head, true).await;
+    f.store.set_pr_review_auto_post(id, true).await.unwrap();
+    record_round_over(
+        &f,
+        id,
+        (base.as_str(), head.as_str()),
+        Some(base.as_str()),
+        &[issue("breaks the widget", Some("CHANGE.md"), Some(1))],
+    )
+    .await;
+
+    let admin = support::admin(&f.store);
+    hunter::scheduler::post_pr_reviews(admin.store(), &f.cfg, || false).await;
+    let sent = sent_review(&f);
+    assert_eq!(
+        (&sent["commit_id"], &sent["comments"][0]["line"]),
+        (&json!(head), &json!(1)),
+        "{sent}"
+    );
+    assert!(
+        bins.calls_to("gh")
+            .iter()
+            .any(|c| c.get(1).is_some_and(|a| a == "pr")),
+        "the forge's own diff is asked for first"
+    );
+}
+
+/// A review the forge refuses as invalid with inline comments -- GitHub
+/// refuses a line its diff at the round's head does not have, should the
+/// clone's diff disagree with it -- is posted again at once with every
+/// issue in the body, at the head the PR has now. A rate limit is no such
+/// refusal: the post fails, as any, and the next sync posts it inline.
+#[tokio::test]
+async fn a_review_refused_with_inline_comments_is_posted_again_in_the_body() {
+    let bins = FakeBins::acquire("prr-refused-inline");
+    let f = fixture("prr-refused-inline").await;
+    let posted = f.dir.join("posted.json");
+    let limited = f.dir.join("rate-limited");
+    bins.script(
+        "gh",
+        &format!(
+            "case \"$*\" in\n\
+             'api repos/acme/widget --jq .full_name') echo acme/widget;;\n\
+             'api user --jq .login') echo operator;;\n\
+             *'pulls/7/reviews?per_page=100'*) ;;\n\
+             *'pulls/7/reviews --input -'*) input=$(cat); case \"$input\" in\n\
+               *'\"comments\":[]'*) printf '%s' \"$input\" > '{}'; echo '{{\"id\":99}}';;\n\
+               *) if [ -e '{}' ]; then echo 'API rate limit exceeded; gh: (HTTP 429)' >&2; \
+                  else echo 'Line could not be resolved; gh: Unprocessable Entity (HTTP 422)' >&2; fi; \
+                  exit 1;;\n\
+             esac;;\n\
+             *) echo \"unexpected gh $*\" >&2; exit 1;;\n\
+             esac",
+            posted.display(),
+            limited.display()
+        ),
+    );
+    let (base, head) = clone_revs(&f);
+    let id = request(&f, "newer", true).await;
+    f.store.set_pr_review_auto_post(id, true).await.unwrap();
+    record_round_over(
+        &f,
+        id,
+        (base.as_str(), head.as_str()),
+        Some(base.as_str()),
+        &[issue("breaks the widget", Some("CHANGE.md"), Some(1))],
+    )
+    .await;
+
+    let admin = support::admin(&f.store);
+    std::fs::write(&limited, "").unwrap();
+    let posts = hunter::scheduler::post_pr_reviews(admin.store(), &f.cfg, || false).await;
+    assert_eq!(
+        (posts, review_posts(&bins)),
+        (0, 1),
+        "a rate limit fails the post"
+    );
+    assert!(!posted.exists(), "nothing went into the body");
+
+    std::fs::remove_file(&limited).unwrap();
+    let posts = hunter::scheduler::post_pr_reviews(admin.store(), &f.cfg, || false).await;
+    assert_eq!(
+        (posts, review_posts(&bins)),
+        (1, 3),
+        "refused inline, then posted in the body"
+    );
+    let sent = sent_review(&f);
+    assert_eq!(
+        (&sent["commit_id"], &sent["comments"]),
+        (&json!("newer"), &json!([])),
+        "{sent}"
+    );
+    assert!(
+        sent["body"].as_str().unwrap().contains("`CHANGE.md:1`"),
+        "{sent}"
+    );
+    let round = newest_round(&f).await;
+    assert_eq!(
+        (round.post_state.as_deref(), round.issues[0].posted_inline),
+        (Some("posted"), false)
     );
 }
 
@@ -4750,15 +4935,18 @@ async fn gitlab_review(f: &Fixture, head: &str) -> i64 {
         .id
 }
 
-/// `glab` for posting: the MR's `diff_refs` name `mr_head`, its diffs are
-/// [`PR_DIFF`]'s, and the login's draft notes on it are the files of
-/// [`LIVE_DRAFTS`], each named by its id and holding the draft as listed.
-/// A new draft's input is appended to `drafts.jsonl` too and answered with
-/// the next id; publishing or deleting one takes it away. Publishing fails
-/// for the draft `publish-fails` names (a 502) and for every draft (a 400)
-/// while `publish-refused` exists, and deleting for every draft while
-/// `delete-fails` does. The login is `operator`, GitLab user 41 (no
-/// default an id could fall back to).
+/// `glab` for posting: the MR's `diff_refs` name `mr_head`, its versions
+/// are `versions.json` (none without it), its diffs are [`PR_DIFF`]'s, and
+/// the login's draft notes on it are the files of [`LIVE_DRAFTS`], each
+/// named by its id and holding the draft as listed. A new draft's input is
+/// appended to `drafts.jsonl` too and answered with the next id;
+/// publishing or deleting one takes it away. Publishing fails for the
+/// draft `publish-fails` names (a 502) and for every draft (a 400) while
+/// `publish-refused` exists, and deleting for every draft while
+/// `delete-fails` does. While `refuse-positions` holds `create` (or
+/// `publish`), creating (or publishing) a positioned draft is refused (a
+/// 400). The login is `operator`, GitLab user 41 (no default an id could
+/// fall back to).
 fn glab_posting(bins: &FakeBins, f: &Fixture, mr_head: &str) {
     let drafts = f.dir.join("drafts.jsonl");
     let counter = f.dir.join("draft-id");
@@ -4783,13 +4971,21 @@ fn glab_posting(bins: &FakeBins, f: &Fixture, mr_head: &str) {
       echo 'HTTP 502: Bad Gateway' >&2; exit 1
     fi
     if [ -e '{refused}' ]; then echo 'glab: 400 Bad request (HTTP 400)' >&2; exit 1; fi
+    if [ "$(cat '{positions}' 2>/dev/null)" = publish ] \
+      && grep -q '"position"' '{live}'/"$(basename "$(dirname "$2")")"; then
+      echo 'glab: 400 Bad request (HTTP 400)' >&2; exit 1
+    fi
     rm '{live}'/"$(basename "$(dirname "$2")")" || exit 1; echo '{{}}';;
   */draft_notes/*)
     if [ -e '{delete_fails}' ]; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi
     rm '{live}'/"$(basename "$2")" || exit 1; echo;;
   */draft_notes)
     if [ "$4" = POST ]; then
-      body=$(cat); printf '%s\n' "$body" >> '{drafts}'
+      body=$(cat)
+      if [ "$(cat '{positions}' 2>/dev/null)" = create ] && printf '%s' "$body" | grep -q '"position"'; then
+        echo 'glab: 400 Bad request (HTTP 400)' >&2; exit 1
+      fi
+      printf '%s\n' "$body" >> '{drafts}'
       n=$(( $(cat '{counter}' 2>/dev/null || echo 0) + 1 )); echo $n > '{counter}'
       printf '{{"id":%s,%s' "$n" "${{body#?}}" > '{live}'/$n
       echo "{{\"id\":$n}}"
@@ -4801,6 +4997,7 @@ fn glab_posting(bins: &FakeBins, f: &Fixture, mr_head: &str) {
   */discussions/*/notes) echo '{{"id":900}}';;
   */discussions/*resolved=true) echo '{{}}';;
   */discussions\?*) cat '{discussions}' 2>/dev/null || echo '[]';;
+  */versions*) cat '{versions}' 2>/dev/null || echo '[]';;
   */diffs*) printf '%s\n' '{diffs}';;
   */merge_requests/7) printf '%s\n' '{mr}';;
   user) echo '{{"id":41,"username":"operator"}}';;
@@ -4810,6 +5007,8 @@ esac"#,
             counter = counter.display(),
             live = live.display(),
             discussions = discussions.display(),
+            versions = f.dir.join("versions.json").display(),
+            positions = f.dir.join("refuse-positions").display(),
             fails = f.dir.join("publish-fails").display(),
             refused = f.dir.join("publish-refused").display(),
             delete_fails = f.dir.join("delete-fails").display(),
@@ -4914,13 +5113,20 @@ async fn gitlab_posts_draft_notes_then_publishes_them() {
     assert!(round.issues.iter().any(|i| i.posted_inline));
 }
 
-/// GitLab positions name the MR's current version: when that is not the
-/// head the round read, every issue goes into the body.
+/// GitLab positions name a version of the MR. When the MR moved on after
+/// the sync read it, the diff GitLab served may be the new head's, so the
+/// lines placed on it are no position on the round's version, though that
+/// version is listed: every issue goes into the body.
 #[tokio::test]
 async fn gitlab_posts_only_the_body_when_the_mr_moved_on() {
     let bins = FakeBins::acquire("prr-gl-moved");
     let f = fixture("prr-gl-moved").await;
     glab_posting(&bins, &f, "newer");
+    let versions = json!([
+        { "head_commit_sha": "newer", "base_commit_sha": "B", "start_commit_sha": "S" },
+        { "head_commit_sha": "head", "base_commit_sha": "B", "start_commit_sha": "S" },
+    ]);
+    std::fs::write(f.dir.join("versions.json"), versions.to_string()).unwrap();
     let id = gitlab_review(&f, "head").await;
     record_round(
         &f,
@@ -4943,6 +5149,125 @@ async fn gitlab_posts_only_the_body_when_the_mr_moved_on() {
         "{body}"
     );
     assert!(!newest_round(&f).await.issues[0].posted_inline);
+}
+
+/// When the sync found the MR moved on since the round read it, the
+/// round's issues are placed on the clone's diff at the head it read, and
+/// their positions name the MR's version with that head, which GitLab
+/// shows the note on, outdated where the code changed since. Without such
+/// a version among the newest, every issue goes into the body.
+#[tokio::test]
+async fn gitlab_posts_a_moved_on_round_on_the_version_it_read() {
+    for listed in [true, false] {
+        let label = format!("prr-gl-version-{listed}");
+        let bins = FakeBins::acquire(&label);
+        let f = fixture(&label).await;
+        glab_posting(&bins, &f, "newer");
+        let id = gitlab_review(&f, "newer").await;
+        let repo_id = f.store.get_pr_review(id).await.unwrap().unwrap().repo_id;
+        let gl_clone = Store::repo_dir(&f.dir.path().join("gl-repos"), repo_id);
+        git(
+            f.dir.path(),
+            &[
+                "clone",
+                "-q",
+                clone_dir(&f).to_string_lossy().as_ref(),
+                gl_clone.to_string_lossy().as_ref(),
+            ],
+        );
+        let (base, head) = clone_revs(&f);
+        let mut versions = vec![
+            json!({ "head_commit_sha": "newer", "base_commit_sha": "B", "start_commit_sha": "S" }),
+        ];
+        if listed {
+            versions.push(
+                json!({ "head_commit_sha": head, "base_commit_sha": base, "start_commit_sha": base }),
+            );
+        }
+        std::fs::write(
+            f.dir.join("versions.json"),
+            Value::from(versions).to_string(),
+        )
+        .unwrap();
+        record_round_over(
+            &f,
+            id,
+            (base.as_str(), head.as_str()),
+            Some(base.as_str()),
+            &[issue("breaks the widget", Some("CHANGE.md"), Some(1))],
+        )
+        .await;
+
+        let admin = support::admin(&f.store);
+        let posted = hunter::scheduler::post_pr_reviews(admin.store(), &f.cfg, || false).await;
+        assert_eq!(posted, 1, "{listed}");
+        assert!(
+            !bins
+                .calls_to("glab")
+                .iter()
+                .any(|c| c[2].contains("/diffs")),
+            "{listed}: GitLab serves no diff of an earlier version"
+        );
+        let notes = drafts(&f);
+        if listed {
+            assert_eq!(
+                notes[0]["position"],
+                json!({
+                    "position_type": "text",
+                    "base_sha": base,
+                    "start_sha": base,
+                    "head_sha": head,
+                    "old_path": "CHANGE.md",
+                    "new_path": "CHANGE.md",
+                    "new_line": 1,
+                }),
+                "{notes:?}"
+            );
+        } else {
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(
+                notes[0].get("position").is_none()
+                    && notes[0]["note"].as_str().unwrap().contains("`CHANGE.md:1`"),
+                "{notes:?}"
+            );
+        }
+        assert_eq!(newest_round(&f).await.issues[0].posted_inline, listed);
+    }
+}
+
+/// A GitLab review whose positioned notes the MR refuses, when they are
+/// created or when they are published, is posted again at once with
+/// every issue in the body, the drafts the refused one left deleted.
+#[tokio::test]
+async fn gitlab_posts_a_review_refused_inline_again_in_the_body() {
+    for refused in ["create", "publish"] {
+        let label = format!("prr-gl-refused-{refused}");
+        let bins = FakeBins::acquire(&label);
+        let f = fixture(&label).await;
+        glab_posting(&bins, &f, "head");
+        std::fs::write(f.dir.join("refuse-positions"), refused).unwrap();
+        let id = gitlab_review(&f, "head").await;
+        record_round(
+            &f,
+            id,
+            ("base", "head"),
+            &[issue("breaks the widget", Some("CHANGE.md"), Some(2))],
+        )
+        .await;
+
+        let admin = support::admin(&f.store);
+        let posted = hunter::scheduler::post_pr_reviews(admin.store(), &f.cfg, || false).await;
+        assert_eq!(posted, 1, "{refused}");
+        let notes = drafts(&f);
+        let body = notes.last().unwrap();
+        assert!(
+            body.get("position").is_none()
+                && body["note"].as_str().unwrap().contains("`CHANGE.md:2`"),
+            "{refused}: {notes:?}"
+        );
+        assert_eq!(live_drafts(&f), Vec::<i64>::new(), "{refused}");
+        assert!(!newest_round(&f).await.issues[0].posted_inline, "{refused}");
+    }
 }
 
 /// The reviewer's text quotes the PR, and GitLab runs a line that begins
@@ -5016,6 +5341,7 @@ async fn a_self_hosted_gitlabs_review_is_posted_on_its_host() {
     glab_posting(&bins, &f, "head");
     let post = hunter::forge::ReviewPost {
         commit_id: "head".into(),
+        placed_at_commit: false,
         header: "b".into(),
         unplaced: Vec::new(),
         mark: String::new(),
@@ -6231,6 +6557,7 @@ async fn an_enterprise_repos_review_is_posted_and_read_on_its_host() {
 
     let post = hunter::forge::ReviewPost {
         commit_id: "h".into(),
+        placed_at_commit: false,
         header: "b".into(),
         unplaced: Vec::new(),
         mark: String::new(),
@@ -6310,6 +6637,7 @@ async fn a_sent_review_is_found_only_as_the_logins_review_of_its_step() {
     );
     let post = hunter::forge::ReviewPost {
         commit_id: "h".into(),
+        placed_at_commit: false,
         header: "b".into(),
         unplaced: Vec::new(),
         mark: String::new(),

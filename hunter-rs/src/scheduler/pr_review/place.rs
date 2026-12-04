@@ -2,8 +2,8 @@
 //! comment only on a line inside one of the diff's hunks: GitHub rejects
 //! the whole review otherwise, GitLab files the note against nothing. So
 //! an issue is posted inline only when its line is in a hunk of the PR's
-//! unified diff ([`Forge::pr_diff`](crate::forge::Forge::pr_diff)), and in
-//! the review's body otherwise.
+//! unified diff at the round's head (`post::round_diff`), and in the
+//! review's body otherwise.
 
 use crate::forge::Side;
 

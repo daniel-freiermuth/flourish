@@ -651,6 +651,14 @@ pub enum Unheld<'a> {
     /// remote, `<sha>\t<ref>`; empty when it has no such branch. It reads
     /// the remote only.
     RemoteHead { url: &'a str, branch: &'a str },
+    /// `diff <from> <to>` as a forge shows a PR's, whatever the config
+    /// says: three lines of context and hunks kept apart
+    /// (`-U3 --inter-hunk-context=0`), the default algorithm and indent
+    /// heuristic, renames found among every file (`-M -l0`: with no limit
+    /// git has no warning to print into the merged output), `a/` and `b/`
+    /// prefixes over the whole tree, and no external diff, textconv or
+    /// color.
+    Diff { from: &'a str, to: &'a str },
 }
 
 /// How an [`Unheld::Push`] may replace the remote branch.
@@ -733,6 +741,26 @@ impl Unheld<'_> {
             Self::RemoteHead { url, branch } => {
                 spec = format!("refs/heads/{branch}");
                 args.extend(["ls-remote", url, &spec]);
+            }
+            Self::Diff { from, to } => {
+                args.extend([
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-relative",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "-U3",
+                    "--inter-hunk-context=0",
+                    "--diff-algorithm=myers",
+                    "--indent-heuristic",
+                    "-M",
+                    "-l0",
+                    from,
+                    to,
+                    "--",
+                ]);
             }
         }
         run_git(dir, &args, timeout_s)

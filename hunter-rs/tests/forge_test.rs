@@ -439,6 +439,7 @@ fn web_host_is_where_the_forge_api_answers() {
 fn review_post(header: String, unplaced: Vec<String>) -> ReviewPost {
     ReviewPost {
         commit_id: "abc".into(),
+        placed_at_commit: false,
         header,
         unplaced,
         mark: step_mark("review of round 7"),
