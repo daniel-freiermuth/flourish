@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { clock, datetime, isHttpUrl, issuesAwaitingJudgment, ktok, reviewIssueStatusLabel, reviewStateLabel, roundPostTally, roundWait, ts } from "./format";
+import { clock, datetime, isHttpUrl, issuesAwaitingJudgment, ktok, openIssues, reviewIssueStatusLabel, reviewStateLabel, roundPostTally, roundWait, ts } from "./format";
 import type { PrReviewIssueOut, PrReviewOut, PrReviewRoundOut } from "./types";
 
 describe("reviewStateLabel", () => {
@@ -58,6 +58,36 @@ describe("issuesAwaitingJudgment", () => {
 
   it("counts none when every issue's news was judged", () => {
     expect(issuesAwaitingJudgment(review(round(false), round()))).toBe(0);
+  });
+});
+
+/** A review's open issues, whichever round reported them. */
+describe("openIssues", () => {
+  type Issue = Pick<PrReviewIssueOut, "id" | "status" | "blocking">;
+  const issue = (id: number, status: string, blocking = false): Issue => ({ id, status, blocking });
+  const reported = (id: number, issues: Issue[], extra: Partial<PrReviewRoundOut> = {}) =>
+    ({ id, current_binding: true, post_state: "posted", issues, ...extra }) as PrReviewRoundOut;
+  // Rounds newest first, each round's issues blocking first, as the API sends them.
+  const ids = (...rounds: PrReviewRoundOut[]) =>
+    openIssues({ rounds } as PrReviewOut).map(({ issue, round }) => [round.id, issue.id]);
+
+  it("lists an earlier round's open and reopened issues beside the newest round's, blocking first", () => {
+    expect(ids(
+      reported(2, [issue(20, "open")]),
+      reported(1, [issue(10, "open", true), issue(11, "addressed"), issue(12, "reopened"), issue(13, "rebutted")]),
+    )).toEqual([[1, 10], [2, 20], [1, 12]]);
+  });
+
+  it("lists a pending round's issues, which are open until it is decided", () => {
+    expect(ids(reported(1, [issue(10, "open")], { post_state: "pending" }))).toEqual([[1, 10]]);
+  });
+
+  it("leaves out a discarded round's issues and an earlier binding's", () => {
+    expect(ids(
+      reported(3, [issue(30, "open")], { post_state: "discarded" }),
+      reported(2, [issue(20, "open")]),
+      reported(1, [issue(10, "open")], { current_binding: false }),
+    )).toEqual([[2, 20]]);
   });
 });
 

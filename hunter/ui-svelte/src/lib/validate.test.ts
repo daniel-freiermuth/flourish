@@ -374,15 +374,16 @@ describe("isSummary repo work", () => {
 
 // ReviewsPage renders `{#each reviews as review (review.id)}`, per review
 // `{#each rounds as round (round.id)}`, per round slices both shas, keys
-// `issues` by `issue.id`, counts `resolutions` and picks its posting
-// controls by `post_state`, and per issue lists `replies` and counts
-// `hidden_replies`.
+// `issues` by `issue.id` (and a review's open issues of every round
+// together, picked by `status` and `current_binding`), counts
+// `resolutions` and picks its posting controls by `post_state`, and per
+// issue lists `replies` and counts `hidden_replies`.
 describe("isPrReviewList", () => {
   const issue = (extra: Record<string, unknown> = {}) => ({
     id: 1, summary: "x", status: "open", replies: [], hidden_replies: 0, awaits_judgment: false, ...extra,
   });
   const round = (extra: Record<string, unknown> = {}) => ({
-    id: 1, base_sha: "a".repeat(40), head_sha: "b".repeat(40), post_state: null, resolutions: 0, issues: [],
+    id: 1, base_sha: "a".repeat(40), head_sha: "b".repeat(40), current_binding: true, post_state: null, resolutions: 0, issues: [],
     ...extra,
   });
   const review = (id: unknown, rounds: unknown, due_at: unknown = null) => ({ id, rounds, due_at });
@@ -434,6 +435,19 @@ describe("isPrReviewList", () => {
     expect(isPrReviewList([review(1, [round({ issues: [issue(), issue()] })])])).toBe(false);
     expect(isPrReviewList([review(1, [round({ issues: [issue({ id: undefined })] })])])).toBe(false);
     expect(isPrReviewList([review(1, [round({ issues: [issue({ id: "1" })] })])])).toBe(false);
+  });
+
+  it("rejects issue ids repeated across a review's rounds, which its open issues are keyed by", () => {
+    expect(isPrReviewList([review(1, [round({ id: 2, issues: [issue({ id: 2 })] }), round({ issues: [issue()] })])]))
+      .toBe(true);
+    expect(isPrReviewList([review(1, [round({ id: 2, issues: [issue()] }), round({ issues: [issue()] })])]))
+      .toBe(false);
+  });
+
+  it("rejects a round or issue that cannot tell whether an issue is open", () => {
+    expect(isPrReviewList([review(1, [round({ current_binding: undefined })])])).toBe(false);
+    expect(isPrReviewList([review(1, [round({ current_binding: 1 })])])).toBe(false);
+    expect(isPrReviewList([review(1, [round({ issues: [issue({ status: null })] })])])).toBe(false);
   });
 
   it("rejects a round whose resolutions are missing or not a count", () => {

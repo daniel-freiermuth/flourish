@@ -1291,6 +1291,16 @@ async fn a_rebound_review_starts_afresh() {
     let old = store.earlier_pr_review_issues(id).await.unwrap()[0].id;
     posted_inline(&f, round, &[(old, "C1")]).await;
     assert_eq!(f.store.posted_pr_review_issues(id).await.unwrap().len(), 1);
+    let bound = || async {
+        f.store
+            .list_pr_review_rounds()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| (r.id, r.current_binding))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bound().await, [(round, true)]);
 
     let moved = "https://github.com/someone-else/widget";
     f.store
@@ -1313,6 +1323,9 @@ async fn a_rebound_review_starts_afresh() {
     );
     assert!(store.earlier_pr_review_issues(id).await.unwrap().is_empty());
     assert_eq!(f.store.posted_pr_review_issues(id).await.unwrap(), []);
+    // Still listed, but as the earlier URL's: none of its issues are the
+    // review's open ones.
+    assert_eq!(bound().await, [(round, false)]);
 
     store
         .record_pr_review_round((id, BINDING), None, ("aaa", "ccc"), None, NOTHING)

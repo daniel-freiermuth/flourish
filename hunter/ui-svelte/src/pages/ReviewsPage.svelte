@@ -2,9 +2,13 @@
   import { onDestroy, onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { POLL_MS, errorMessage, post, store } from "../lib/api.svelte";
-  import { clock, datetime, isHttpUrl, reviewIssueStatusLabel, reviewStateLabel, roundPostTally, roundWait } from "../lib/format";
+  import { needsSelector, restoreFilter, type Filter } from "../lib/filter.svelte";
+  import { readSelection, writeSelection } from "../lib/filterUrl";
+  import { clock, datetime, isHttpUrl, openIssues, reviewIssueStatusLabel, reviewStateLabel, roundPostTally, roundWait } from "../lib/format";
+  import { navigation } from "../lib/navigation.svelte";
   import { toast } from "../lib/toast.svelte";
-  import type { OpenPrOut, PrReviewOut, PrReviewRoundOut } from "../lib/types";
+  import type { OpenPrOut, PrReviewIssueOut, PrReviewOut, PrReviewRoundOut } from "../lib/types";
+  import MultiSelect from "../components/MultiSelect.svelte";
 
   // ── Review list: polled by this page only ─────────────────────────
   // Reviews are shown nowhere else, so the dashboard poll does not carry
@@ -68,6 +72,30 @@
   function short(sha: string | null): string {
     return sha ? sha.slice(0, 7) : "\u2013";
   }
+
+  // ── Repo filter and order ─────────────────────────────────────────
+  // The repo filter is in the URL, as on the findings pages: it survives
+  // polls, reloads and Back.
+
+  const reviewRepos = $derived([...new Set((reviews ?? []).map((r) => r.repo_name))].sort());
+  // The Filter last shown, which a toggle's own URL write keeps
+  // (`restoreFilter`). Not state: only the derived below reads it.
+  let shownRepoFilter: Filter | undefined;
+  function repoFilterFromUrl(): Filter {
+    return (shownRepoFilter = restoreFilter(shownRepoFilter, readSelection(navigation.route.params, "repo")));
+  }
+  const repoFilter = $derived(repoFilterFromUrl());
+
+  function selectRepos() {
+    navigation.updateParams((params) => writeSelection(params, "repo", repoFilter.selection));
+  }
+
+  const shownReviews = $derived((reviews ?? []).filter((r) => repoFilter.accepts(r.repo_name)));
+  // Open PRs first: what a review can still change. The rest (merged,
+  // closed, hunter's own) stays folded until asked for.
+  const openReviews = $derived(shownReviews.filter((r) => r.state === "open"));
+  const endedReviews = $derived(shownReviews.filter((r) => r.state !== "open"));
+  let endedOpen = $state(false);
 
   // ── Request form ──────────────────────────────────────────────────
 
@@ -225,7 +253,7 @@
   }
 </script>
 
-{#snippet roundView(review: PrReviewOut, round: PrReviewRoundOut)}
+{#snippet roundView(review: PrReviewOut, round: PrReviewRoundOut, open: ReadonlySet<number>)}
   {@const blocking = round.issues.filter((i) => i.blocking).length}
   <div class="round">
     <div class="round-head">
@@ -308,59 +336,258 @@
     {#if round.issues.length > 0}
       <ul class="issues">
         {#each round.issues as issue (issue.id)}
-          <li class="issue" class:blocking={issue.blocking} class:settled={issue.status === "addressed" || issue.status === "rebutted"}>
-            <div class="issue-head">
-              <span class="chip status-{issue.status}" title="As judged by this PR's later rounds">
-                {reviewIssueStatusLabel(issue.status)}
-              </span>
-              <span class="chip" class:chip-blocking={issue.blocking}>
-                {issue.blocking ? "blocking" : "non-blocking"}
-              </span>
-              {#if issue.severity}
-                <span class="chip sev-{issue.severity}">{issue.severity}</span>
-              {/if}
-              <span class="chip">{issue.kind}</span>
-              {#if issue.file}
-                <code class="location">{issue.file}{issue.line !== null ? `:${issue.line}` : ""}</code>
-              {/if}
-              {#if issue.posted_inline}
-                <span class="chip chip-inline" title="Posted as a comment on this line of the PR's diff">inline</span>
-              {/if}
-              {#if issue.resolved_on_forge}
-                <span class="chip chip-resolved" title="Hunter replied to this issue's thread on the PR and resolved it">resolved on forge</span>
-              {/if}
-            </div>
-            {#if issue.detail}
-              <details class="issue-detail">
-                <summary>{issue.summary}</summary>
-                <pre>{issue.detail}</pre>
-              </details>
-            {:else}
+          {#if open.has(issue.id)}
+            <!-- In full, thread and all, under the review's open issues:
+                 here it only marks what this round reported. -->
+            <li class="issue compact" class:blocking={issue.blocking} title="Still open: listed in full under Open">
+              <div class="issue-head">{@render issueChips(issue, false)}</div>
               <p class="issue-summary">{issue.summary}</p>
-            {/if}
-            {#if issue.verdict_note}
-              <p class="verdict-note" title="The latest round's judgement of this issue">{issue.verdict_note}</p>
-            {/if}
-            {#if issue.posted_inline && (issue.replies.length > 0 || issue.hidden_replies > 0)}
-              <ul class="replies">
-                {#each issue.replies as reply, i (i)}
-                  <li class="reply" class:own={reply.own}>
-                    <span class="reply-author">{reply.author}</span>
-                    <p class="reply-body">{reply.body}</p>
-                  </li>
-                {/each}
-                {#if issue.hidden_replies > 0}
-                  <!-- Screening dropped replies from authors who cannot
-                       vouch for the PR; their text never reaches the UI. -->
-                  <li class="reply-hidden dim" title="Replies from authors who are not pushers, review bots or the PR author">
-                    {issue.hidden_replies} hidden {issue.hidden_replies === 1 ? "reply" : "replies"}
-                  </li>
-                {/if}
-              </ul>
-            {/if}
-          </li>
+            </li>
+          {:else}
+            <li class="issue" class:blocking={issue.blocking} class:settled={issue.status === "addressed" || issue.status === "rebutted"}>
+              <div class="issue-head">{@render issueChips(issue, false)}</div>
+              {@render issueBody(issue)}
+            </li>
+          {/if}
         {/each}
       </ul>
+    {/if}
+  </div>
+{/snippet}
+
+<!-- Under Open every issue is open: only a reopen gets a status chip. -->
+{#snippet issueChips(issue: PrReviewIssueOut, listedOpen: boolean)}
+  {#if !listedOpen || issue.status !== "open"}
+    <span class="chip status-{issue.status}" title="As judged by this PR's later rounds">
+      {reviewIssueStatusLabel(issue.status)}
+    </span>
+  {/if}
+  <span class="chip" class:chip-blocking={issue.blocking}>
+    {issue.blocking ? "blocking" : "non-blocking"}
+  </span>
+  {#if issue.severity}
+    <span class="chip sev-{issue.severity}">{issue.severity}</span>
+  {/if}
+  <span class="chip">{issue.kind}</span>
+  {#if issue.file}
+    <code class="location">{issue.file}{issue.line !== null ? `:${issue.line}` : ""}</code>
+  {/if}
+  {#if issue.posted_inline}
+    <span class="chip chip-inline" title="Posted as a comment on this line of the PR's diff">inline</span>
+  {/if}
+  {#if issue.resolved_on_forge}
+    <span class="chip chip-resolved" title="Hunter replied to this issue's thread on the PR and resolved it">resolved on forge</span>
+  {/if}
+  {#if issue.awaits_judgment}
+    <span class="chip chip-news" title="A reply or a reopen in its thread that no round has judged yet">news to judge</span>
+  {/if}
+{/snippet}
+
+{#snippet issueBody(issue: PrReviewIssueOut)}
+  {#if issue.detail}
+    <details class="issue-detail">
+      <summary>{issue.summary}</summary>
+      <pre>{issue.detail}</pre>
+    </details>
+  {:else}
+    <p class="issue-summary">{issue.summary}</p>
+  {/if}
+  {#if issue.verdict_note}
+    <p class="verdict-note" title="The latest round's judgement of this issue">{issue.verdict_note}</p>
+  {/if}
+  {#if issue.posted_inline && (issue.replies.length > 0 || issue.hidden_replies > 0)}
+    <ul class="replies">
+      {#each issue.replies as reply, i (i)}
+        <li class="reply" class:own={reply.own}>
+          <span class="reply-author">{reply.author}</span>
+          <p class="reply-body">{reply.body}</p>
+        </li>
+      {/each}
+      {#if issue.hidden_replies > 0}
+        <!-- Screening dropped replies from authors who cannot
+             vouch for the PR; their text never reaches the UI. -->
+        <li class="reply-hidden dim" title="Replies from authors who are not pushers, review bots or the PR author">
+          {issue.hidden_replies} hidden {issue.hidden_replies === 1 ? "reply" : "replies"}
+        </li>
+      {/if}
+    </ul>
+  {/if}
+{/snippet}
+
+{#snippet reviewCard(review: PrReviewOut)}
+  {@const open = openIssues(review)}
+  {@const openIds = new Set(open.map((o) => o.issue.id))}
+  <div class="review-card">
+    <div class="review-header">
+      <div class="review-info">
+        <div class="name-row">
+          <span class="repo-name">{review.repo_name}</span>
+          {#if isHttpUrl(review.pr_url)}
+            <a href={review.pr_url} target="_blank" rel="noopener" class="pr-link">#{review.pr_number}</a>
+          {:else}
+            <span class="pr-link">#{review.pr_number}</span>
+          {/if}
+          <span class="title">{review.title}</span>
+        </div>
+        <div class="meta">
+          by {review.author}
+          {#if review.vouched_author !== null}
+            <span class="badge vouched" title="Vouched for: {review.vouched_author} cannot push to this repo">vouched</span>
+          {/if}
+          {#if review.cross_repo}
+            <span class="badge" title={review.head_owner ? `The head is in ${review.head_owner}'s fork` : "The head is in a fork"}>fork</span>
+          {/if}
+          {#if review.vouched_head_owner !== null}
+            <span class="badge vouched" title={`Vouched for the fork's owner: ${review.vouched_head_owner || "unnamed"} cannot push to this repo`}>fork vouched</span>
+          {/if}
+          <span class="meta-sep">·</span>
+          requested by {review.requested_by} {datetime(review.requested_at)}
+          <span class="meta-sep">·</span>
+          head <code>{short(review.head_sha)}</code>
+          <span class="meta-sep">·</span>
+          reviewed <code>{short(review.last_reviewed_sha)}</code>
+          {#if review.awaiting_since !== null}
+            <span class="meta-sep">·</span>
+            news to judge since {datetime(review.awaiting_since)}
+          {/if}
+        </div>
+        <div class="badge-row">
+          <span class="badge state-{review.state}">{reviewStateLabel(review.state)}</span>
+          {#if review.running_job_id !== null}
+            <span class="badge running">▶ reviewing · job #{review.running_job_id}</span>
+          {:else}
+            {@const wait = roundWait(review, Date.now())}
+            {#if wait}
+              <span class="badge accent" title={wait.title}>{wait.label}</span>
+            {/if}
+          {/if}
+          {#if review.held}
+            <span class="badge held">held</span>
+          {:else if review.failures > 0}
+            <span class="badge failing" title="Rounds in a row that failed or were stopped before they finished">unfinished {review.failures}×</span>
+          {/if}
+        </div>
+      </div>
+      <div class="review-actions">
+        <button
+          class="toggle-btn"
+          class:is-on={review.watch}
+          disabled={busy.has(review.id) || review.state !== "open"}
+          onclick={() => reviewWrite(
+            review, "/api/pr-review/watch", { id: review.id, watch: !review.watch },
+            review.watch ? "no longer watched" : "watched",
+          )}
+          aria-pressed={review.watch}
+          aria-label="Watch {review.repo_name} PR #{review.pr_number}"
+          title={review.watch
+            ? "Watched: every new head is reviewed. Click to stop."
+            : "Not watched: only the first head is reviewed. Click to review every new head."}
+        >
+          {review.watch ? "Watching" : "Watch"}
+        </button>
+        <button
+          class="toggle-btn"
+          class:is-on={review.auto_post}
+          disabled={busy.has(review.id) || review.state !== "open"}
+          onclick={() => reviewWrite(
+            review, "/api/pr-review/auto-post", { id: review.id, auto_post: !review.auto_post },
+            review.auto_post ? "rounds wait for approval" : "rounds are posted automatically",
+          )}
+          aria-pressed={review.auto_post}
+          aria-label="Auto-post {review.repo_name} PR #{review.pr_number}"
+          title={review.auto_post
+            ? "New rounds are posted to the PR without approval. Click to approve each one."
+            : "New rounds wait for your approval. Click to post them automatically."}
+        >
+          {review.auto_post ? "Auto-posting" : "Auto-post"}
+        </button>
+      </div>
+    </div>
+
+    {#if review.repo_moved}
+      <div class="failure-panel held">
+        <div class="failure-text">
+          <b>The repo's URL changed since this review was requested.</b>
+          PR #{review.pr_number} there may be another PR, so the review does nothing
+          until you request it again: the PR is then read at the new URL, its author
+          checked afresh, and the review starts over there, none of its rounds so far
+          counting.
+        </div>
+      </div>
+    {/if}
+    {#if review.fork_changed_hands}
+      <div class="failure-panel held">
+        <div class="failure-text">
+          <b>The PR's fork changed hands since this review was requested.</b>
+          Its head is now in {review.head_owner ? `${review.head_owner}'s fork` : "a fork whose owner the forge does not name"},
+          whose code nobody decided about running, so the review runs no round until you
+          request it again: the new owner is then checked afresh.
+        </div>
+      </div>
+    {/if}
+    {#if review.held || (review.failures > 0 && review.last_failure)}
+      <div class="failure-panel" class:held={review.held}>
+        <div class="failure-text">
+          {#if review.held}
+            <b>Held after {review.failures} unfinished rounds.</b>
+          {/if}
+          {review.last_failure ?? ""}
+        </div>
+        {#if review.held}
+          <button
+            class="retry-btn"
+            disabled={busy.has(review.id)}
+            onclick={() => reviewWrite(review, "/api/pr-review/retry", { id: review.id }, "retry queued")}
+            aria-label="Retry {review.repo_name} PR #{review.pr_number}"
+          >
+            Retry
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if open.length > 0}
+      {@const blocking = open.filter((o) => o.issue.blocking).length}
+      <!-- Every issue no round settled, whichever round reported it. -->
+      <div class="open-issues">
+        <div class="open-head">
+          <span class="open-title">Open</span>
+          <span class="issue-count" class:has-blocking={blocking > 0}>
+            {open.length} {open.length === 1 ? "issue" : "issues"}{blocking > 0 ? ` (${blocking} blocking)` : ""}
+          </span>
+        </div>
+        <ul class="issues">
+          {#each open as { issue, round } (issue.id)}
+            <li class="issue" class:blocking={issue.blocking}>
+              <div class="issue-head">
+                {@render issueChips(issue, true)}
+                <span class="found-in" title="The round that reported it">from <code>{roundLabel(round)}</code></span>
+                {#if round.post_state === "pending"}
+                  <span class="chip chip-unposted" title="Its round waits for your decision">{round.landed ? "partly posted" : "not posted"}</span>
+                {/if}
+              </div>
+              {@render issueBody(issue)}
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
+
+    <!-- Rounds arrive newest first: the latest is what the PR looks
+         like now, the rest is history. -->
+    {#if review.rounds[0]}
+      {@const earlier = review.rounds.slice(1)}
+      <div class="rounds">
+        {@render roundView(review, review.rounds[0], openIds)}
+        {#if earlier.length > 0}
+          <details class="earlier">
+            <summary>{earlier.length} earlier {earlier.length === 1 ? "round" : "rounds"}</summary>
+            {#each earlier as round (round.id)}
+              {@render roundView(review, round, openIds)}
+            {/each}
+          </details>
+        {/if}
+      </div>
     {/if}
   </div>
 {/snippet}
@@ -469,156 +696,40 @@
         <p class="empty-sub">Request a review of a PR above. A watched PR is reviewed again whenever new commits land.</p>
       </div>
     {:else}
-      <div class="review-list">
-        {#each reviews as review (review.id)}
-          <div class="review-card">
-            <div class="review-header">
-              <div class="review-info">
-                <div class="name-row">
-                  <span class="repo-name">{review.repo_name}</span>
-                  {#if isHttpUrl(review.pr_url)}
-                    <a href={review.pr_url} target="_blank" rel="noopener" class="pr-link">#{review.pr_number}</a>
-                  {:else}
-                    <span class="pr-link">#{review.pr_number}</span>
-                  {/if}
-                  <span class="title">{review.title}</span>
-                </div>
-                <div class="meta">
-                  by {review.author}
-                  {#if review.vouched_author !== null}
-                    <span class="badge vouched" title="Vouched for: {review.vouched_author} cannot push to this repo">vouched</span>
-                  {/if}
-                  {#if review.cross_repo}
-                    <span class="badge" title={review.head_owner ? `The head is in ${review.head_owner}'s fork` : "The head is in a fork"}>fork</span>
-                  {/if}
-                  {#if review.vouched_head_owner !== null}
-                    <span class="badge vouched" title={`Vouched for the fork's owner: ${review.vouched_head_owner || "unnamed"} cannot push to this repo`}>fork vouched</span>
-                  {/if}
-                  <span class="meta-sep">·</span>
-                  requested by {review.requested_by} {datetime(review.requested_at)}
-                  <span class="meta-sep">·</span>
-                  head <code>{short(review.head_sha)}</code>
-                  <span class="meta-sep">·</span>
-                  reviewed <code>{short(review.last_reviewed_sha)}</code>
-                  {#if review.awaiting_since !== null}
-                    <span class="meta-sep">·</span>
-                    news to judge since {datetime(review.awaiting_since)}
-                  {/if}
-                </div>
-                <div class="badge-row">
-                  <span class="badge state-{review.state}">{reviewStateLabel(review.state)}</span>
-                  {#if review.running_job_id !== null}
-                    <span class="badge running">▶ reviewing · job #{review.running_job_id}</span>
-                  {:else}
-                    {@const wait = roundWait(review, Date.now())}
-                    {#if wait}
-                      <span class="badge accent" title={wait.title}>{wait.label}</span>
-                    {/if}
-                  {/if}
-                  {#if review.held}
-                    <span class="badge held">held</span>
-                  {:else if review.failures > 0}
-                    <span class="badge failing" title="Rounds in a row that failed or were stopped before they finished">unfinished {review.failures}×</span>
-                  {/if}
-                </div>
-              </div>
-              <div class="review-actions">
-                <button
-                  class="toggle-btn"
-                  class:is-on={review.watch}
-                  disabled={busy.has(review.id) || review.state !== "open"}
-                  onclick={() => reviewWrite(
-                    review, "/api/pr-review/watch", { id: review.id, watch: !review.watch },
-                    review.watch ? "no longer watched" : "watched",
-                  )}
-                  aria-pressed={review.watch}
-                  aria-label="Watch {review.repo_name} PR #{review.pr_number}"
-                  title={review.watch
-                    ? "Watched: every new head is reviewed. Click to stop."
-                    : "Not watched: only the first head is reviewed. Click to review every new head."}
-                >
-                  {review.watch ? "Watching" : "Watch"}
-                </button>
-                <button
-                  class="toggle-btn"
-                  class:is-on={review.auto_post}
-                  disabled={busy.has(review.id) || review.state !== "open"}
-                  onclick={() => reviewWrite(
-                    review, "/api/pr-review/auto-post", { id: review.id, auto_post: !review.auto_post },
-                    review.auto_post ? "rounds wait for approval" : "rounds are posted automatically",
-                  )}
-                  aria-pressed={review.auto_post}
-                  aria-label="Auto-post {review.repo_name} PR #{review.pr_number}"
-                  title={review.auto_post
-                    ? "New rounds are posted to the PR without approval. Click to approve each one."
-                    : "New rounds wait for your approval. Click to post them automatically."}
-                >
-                  {review.auto_post ? "Auto-posting" : "Auto-post"}
-                </button>
-              </div>
-            </div>
-
-            {#if review.repo_moved}
-              <div class="failure-panel held">
-                <div class="failure-text">
-                  <b>The repo's URL changed since this review was requested.</b>
-                  PR #{review.pr_number} there may be another PR, so the review does nothing
-                  until you request it again: the PR is then read at the new URL, its author
-                  checked afresh, and the review starts over there, none of its rounds so far
-                  counting.
-                </div>
-              </div>
-            {/if}
-            {#if review.fork_changed_hands}
-              <div class="failure-panel held">
-                <div class="failure-text">
-                  <b>The PR's fork changed hands since this review was requested.</b>
-                  Its head is now in {review.head_owner ? `${review.head_owner}'s fork` : "a fork whose owner the forge does not name"},
-                  whose code nobody decided about running, so the review runs no round until you
-                  request it again: the new owner is then checked afresh.
-                </div>
-              </div>
-            {/if}
-            {#if review.held || (review.failures > 0 && review.last_failure)}
-              <div class="failure-panel" class:held={review.held}>
-                <div class="failure-text">
-                  {#if review.held}
-                    <b>Held after {review.failures} unfinished rounds.</b>
-                  {/if}
-                  {review.last_failure ?? ""}
-                </div>
-                {#if review.held}
-                  <button
-                    class="retry-btn"
-                    disabled={busy.has(review.id)}
-                    onclick={() => reviewWrite(review, "/api/pr-review/retry", { id: review.id }, "retry queued")}
-                    aria-label="Retry {review.repo_name} PR #{review.pr_number}"
-                  >
-                    Retry
-                  </button>
-                {/if}
-              </div>
-            {/if}
-
-            <!-- Rounds arrive newest first: the latest is what the PR looks
-                 like now, the rest is history. -->
-            {#if review.rounds[0]}
-              {@const earlier = review.rounds.slice(1)}
-              <div class="rounds">
-                {@render roundView(review, review.rounds[0])}
-                {#if earlier.length > 0}
-                  <details class="earlier">
-                    <summary>{earlier.length} earlier {earlier.length === 1 ? "round" : "rounds"}</summary>
-                    {#each earlier as round (round.id)}
-                      {@render roundView(review, round)}
-                    {/each}
-                  </details>
-                {/if}
-              </div>
-            {/if}
+      {#if needsSelector(reviewRepos, repoFilter)}
+        <div class="filter-bar">
+          <MultiSelect label="Repo" options={reviewRepos} filter={repoFilter} onChange={selectRepos} />
+        </div>
+      {/if}
+      {#if shownReviews.length === 0}
+        <p class="dim">No reviews in the chosen repos.</p>
+      {:else}
+        {#if openReviews.length === 0}
+          <p class="dim">No open reviews.</p>
+        {:else}
+          <div class="review-list">
+            {#each openReviews as review (review.id)}
+              {@render reviewCard(review)}
+            {/each}
           </div>
-        {/each}
-      </div>
+        {/if}
+        {#if endedReviews.length > 0}
+          <section class="ended">
+            <button class="section-toggle" aria-expanded={endedOpen} onclick={() => { endedOpen = !endedOpen; }}>
+              <span class="toggle-arrow">{endedOpen ? "▾" : "▸"}</span>
+              Merged or closed
+              <span class="section-count">{endedReviews.length}</span>
+            </button>
+            {#if endedOpen}
+              <div class="review-list">
+                {#each endedReviews as review (review.id)}
+                  {@render reviewCard(review)}
+                {/each}
+              </div>
+            {/if}
+          </section>
+        {/if}
+      {/if}
     {/if}
   </div>
 </div>
@@ -960,6 +1071,76 @@
   .retry-btn:hover:not(:disabled) { background: rgba(88, 166, 255, 0.2); }
   .retry-btn:disabled { opacity: 0.4; cursor: default; }
 
+  /* ── Filter and folded reviews ───────────────────────────────── */
+  .filter-bar {
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    font-size: 0.75rem;
+  }
+
+  .ended {
+    display: flex;
+    flex-direction: column;
+    gap: 0.625rem;
+  }
+
+  .section-toggle {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-dim);
+    padding: 0.375rem 0;
+    cursor: pointer;
+    background: none;
+    border: none;
+  }
+  .section-toggle:hover { color: var(--text); }
+
+  .toggle-arrow {
+    font-size: 0.625rem;
+    width: 0.75rem;
+  }
+
+  .section-count {
+    font-size: 0.625rem;
+    font-weight: 500;
+    color: rgba(136, 136, 136, 0.6);
+    background: rgba(255, 255, 255, 0.04);
+    padding: 0 0.3125rem;
+    border-radius: 99px;
+  }
+
+  /* ── Open issues ─────────────────────────────────────────────── */
+  .open-issues {
+    border-top: 1px solid var(--border);
+    padding: 0.625rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.375rem;
+  }
+
+  .open-head {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.75rem;
+  }
+  .open-title {
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .found-in {
+    font-size: 0.6875rem;
+    color: var(--text-dim);
+  }
+
   /* ── Rounds ──────────────────────────────────────────────────── */
   .rounds {
     border-top: 1px solid var(--border);
@@ -1020,6 +1201,13 @@
   .issue.blocking { border-left-color: var(--bad); }
   /* Settled issues stay listed for the record, but recede. */
   .issue.settled { border-left-color: var(--ok); opacity: 0.75; }
+  /* An open issue in its round: in full under Open, one line here. */
+  .issue.compact .issue-summary {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--text-dim);
+  }
 
   .issue-head {
     display: flex;
@@ -1059,6 +1247,10 @@
   }
   .chip.status-reopened {
     background: rgba(238, 85, 68, 0.12);
+    color: var(--sev-medium);
+  }
+  .chip.chip-news, .chip.chip-unposted {
+    background: rgba(255, 153, 0, 0.12);
     color: var(--sev-medium);
   }
 
