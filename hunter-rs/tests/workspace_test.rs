@@ -136,14 +136,13 @@ async fn relative_project_root_creates_tree_at_worker_cwd() {
     );
 }
 
-/// Engage trees of several chains on one PR in one clone: the first takes
-/// the PR branch, every later one, finding it checked out there, a private
-/// branch of its own at the same commit. None fails for want of a branch.
+/// Engage trees of several chains on one PR in one clone: each is a
+/// repository of its own, so each has the PR branch itself, at the PR's
+/// head. None fails for want of a branch, and none works on another name.
 #[tokio::test]
-async fn engage_trees_sharing_a_pr_branch_each_get_a_branch() {
+async fn engage_trees_sharing_a_pr_branch_each_get_the_branch() {
     let _bins = FakeBins::acquire("ws-pr-head-shared");
     let f = fixture("ws-pr-head-shared", "main").await;
-    let mut branches = Vec::new();
     for id in 1..=3 {
         let spec = TreeSpec::PrHead {
             head_ref: "feature".to_owned(),
@@ -155,14 +154,12 @@ async fn engage_trees_sharing_a_pr_branch_each_get_a_branch() {
             pinned,
             "chain {id}"
         );
-        branches.push(
-            git(&tree, &["symbolic-ref", "--short", "HEAD"])
-                .trim()
-                .to_owned(),
+        assert_eq!(
+            git(&tree, &["symbolic-ref", "--short", "HEAD"]).trim(),
+            "feature",
+            "chain {id}"
         );
     }
-    assert_eq!(branches[0], "feature");
-    assert_ne!(branches[1], branches[2], "{branches:?}");
 }
 
 async fn job_state(pool: &SqlitePool, id: i64) -> (String, Option<String>, Option<String>) {
@@ -200,6 +197,8 @@ struct Seen {
     resume_from: Option<PathBuf>,
     /// The tree's HEAD while the worker ran.
     head: String,
+    /// The tree's `origin/main` while the worker ran.
+    origin: String,
     prompt: String,
 }
 
@@ -268,6 +267,9 @@ impl Backend for StagedBackend {
             session: ws.session.clone(),
             resume_from: resume_from.map(Path::to_path_buf),
             head: git(&ws.tree, &["rev-parse", "HEAD"]).trim().to_owned(),
+            origin: git(&ws.tree, &["rev-parse", "origin/main"])
+                .trim()
+                .to_owned(),
         });
         Ok((self.stage)(ws, resume_from))
     }
@@ -410,6 +412,24 @@ async fn a_resume_runs_in_its_origins_tree_and_session_untouched() {
     );
 }
 
+/// A resumed attempt sees upstream as the clone has it now: the default
+/// branch fetched into the clone while the chain waited is its tree's
+/// `origin/main` (a worker rebasing onto it rebases onto the tip), while
+/// its `HEAD` stays where the chain left it.
+#[tokio::test]
+async fn a_resume_sees_the_default_branch_as_the_clone_has_it_now() {
+    let f = fixture("ws-resume-refresh", "main").await;
+
+    let (pinned, moved, cold, warm, _) = suspend_then_resume_a_hunt(&f).await;
+
+    assert_eq!(cold.origin, pinned);
+    assert_eq!(
+        warm.origin, moved,
+        "the resumed tree's origin/main is the new tip"
+    );
+    assert_eq!(warm.head, pinned);
+}
+
 // -- invariant 3: the hunt watermark is the pinned commit --------------------
 
 /// A chain that finishes after the default branch moved marks as hunted
@@ -470,6 +490,10 @@ async fn the_sweep_releases_only_finished_chains_and_ages_out_their_sessions() {
         .await
         .unwrap();
     assert!(ws.tree.is_dir(), "a checkpoint's tree is its resume");
+    assert!(
+        !git(&f.clone, &["for-each-ref", "refs/hunter/chains/10"]).is_empty(),
+        "and keeps its commit pinned in the clone"
+    );
 
     // The work item lets go of it: given up, superseded, or the repo's
     // work started over. The row stays `suspended`, as it ended.
@@ -480,9 +504,8 @@ async fn the_sweep_releases_only_finished_chains_and_ages_out_their_sessions() {
     assert_eq!(report.trees_released, 1);
     assert!(!ws.tree.exists(), "a finished chain's tree is released");
     assert!(
-        !git(&f.clone, &["worktree", "list", "--porcelain"])
-            .contains(ws.tree.to_string_lossy().as_ref()),
-        "and unregistered from the clone"
+        git(&f.clone, &["for-each-ref", "refs/hunter/chains/10"]).is_empty(),
+        "and its refs in the clone go with it"
     );
     assert!(
         ws.session.join("session.jsonl").is_file(),
@@ -511,6 +534,62 @@ async fn the_sweep_releases_only_finished_chains_and_ages_out_their_sessions() {
     assert!(
         f.clone.join(".git").is_dir(),
         "the clone itself is never touched"
+    );
+}
+
+/// A tree is the worker's, which may leave a directory nobody may enter:
+/// releasing it removes it all the same, with no git run in it.
+#[tokio::test]
+async fn the_sweep_releases_a_tree_its_worker_locked_up() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture("ws-locked-up", "main").await;
+    let now = hunter::util::now_ms();
+    let ws = made_workspace(&f, 10, "done", now - 1_000).await;
+    let locked = ws.tree.join("locked/deeper");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("file"), "x\n").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(
+        ws.tree.join("locked"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+
+    let report = workspace::sweep(&support::admin(&f.store), &f.cfg.work_root, now, None)
+        .await
+        .unwrap();
+
+    assert_eq!(report.trees_released, 1);
+    assert!(!ws.tree.exists(), "the locked-up tree is gone");
+}
+
+/// The refs of a chain whose tree is gone (a daemon that died between
+/// removing a tree and its refs) go with the sweep's next pass over the
+/// clone; those of a chain whose tree is there stay.
+#[tokio::test]
+async fn the_sweep_drops_the_refs_of_a_chain_whose_tree_is_gone() {
+    let f = fixture("ws-orphan-refs", "main").await;
+    let now = hunter::util::now_ms();
+    let kept = made_workspace(&f, 10, "suspended", now - 1_000).await;
+    support::point_repo_checkpoint(&f.pool, 1, "hunt", Some(10)).await;
+    let head = git(&f.clone, &["rev-parse", "origin/main"]);
+    git(
+        &f.clone,
+        &["update-ref", "refs/hunter/chains/99/pinned", head.trim()],
+    );
+
+    workspace::sweep(&support::admin(&f.store), &f.cfg.work_root, now, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        git(&f.clone, &["for-each-ref", "refs/hunter/chains/99"]),
+        ""
+    );
+    assert!(kept.tree.is_dir());
+    assert_ne!(
+        git(&f.clone, &["for-each-ref", "refs/hunter/chains/10"]),
+        ""
     );
 }
 
@@ -791,14 +870,12 @@ fn real_git() -> String {
 /// was released long ago, thousands of them on a daemon that has run a
 /// while. The sweep runs no git for those: what it runs per clone stays
 /// the same however many there are, while a chain that still has its
-/// tree is released as before, branch and all.
+/// tree is released as before, its refs in the clone and all.
 #[tokio::test]
 async fn the_sweep_runs_no_git_for_a_chain_whose_tree_is_gone() {
     let f = fixture("ws-sweep-treeless", "main").await;
     let now = hunter::util::now_ms();
     let ws = made_workspace(&f, 10, "done", now - 1_000).await;
-    let branch = workspace::tree_branch(&ws.tree);
-    git(&ws.tree, &["checkout", "-q", "-b", &branch]);
     let mut recent = Vec::new();
     let mut old = Vec::new();
     for id in 100..120 {
@@ -821,7 +898,7 @@ async fn the_sweep_runs_no_git_for_a_chain_whose_tree_is_gone() {
         calls.len()
     );
     for treeless in recent.iter().chain(&old) {
-        let name = workspace::tree_branch(&treeless.tree);
+        let name = format!("refs/hunter/chains/{}", treeless.origin_id);
         let root = treeless.root.to_string_lossy();
         assert!(
             !calls
@@ -849,21 +926,21 @@ async fn the_sweep_runs_no_git_for_a_chain_whose_tree_is_gone() {
             .contains(ws.tree.to_string_lossy().as_ref()),
         "and unregistered from the clone"
     );
-    assert!(
-        git(&f.clone, &["branch", "--list", &branch])
-            .trim()
-            .is_empty(),
-        "and its branch deleted"
+    assert_eq!(
+        git(&f.clone, &["for-each-ref", "refs/hunter/chains/10"]),
+        "",
+        "and its refs deleted"
     );
 }
 
 /// A tree removed by hand, or by a daemon killed between removing it and
-/// deleting its branch, leaves the chain's [`workspace::tree_branch`] in
-/// the clone. The sweep deletes it once per clone, also when the chain's
-/// whole workspace has aged out since, but never a live chain's.
+/// its refs, leaves the chain's refs in the clone, and a chain of before
+/// job repos maybe its private `hunter/tree-<origin>` branch. The sweep
+/// deletes both once per clone, also when the chain's whole workspace has
+/// aged out since, but never a live chain's.
 #[tokio::test]
-async fn the_sweep_deletes_the_branch_of_a_tree_gone_without_it() {
-    let f = fixture("ws-sweep-stray-branch", "main").await;
+async fn the_sweep_deletes_the_refs_of_a_tree_gone_without_them() {
+    let f = fixture("ws-sweep-stray-refs", "main").await;
     let now = hunter::util::now_ms();
     let done = made_workspace(&f, 30, "done", now - 1_000).await;
     let live = made_workspace(&f, 31, "suspended", now - 1_000).await;
@@ -871,8 +948,12 @@ async fn the_sweep_deletes_the_branch_of_a_tree_gone_without_it() {
     let aged = made_workspace(&f, 32, "done", now - 1_000).await;
     for ws in [&done, &live, &aged] {
         git(
-            &ws.tree,
-            &["checkout", "-q", "-b", &workspace::tree_branch(&ws.tree)],
+            &f.clone,
+            &[
+                "branch",
+                &format!("hunter/tree-{}", ws.origin_id),
+                "origin/main",
+            ],
         );
         std::fs::remove_dir_all(&ws.tree).unwrap();
     }
@@ -882,16 +963,26 @@ async fn the_sweep_deletes_the_branch_of_a_tree_gone_without_it() {
         .await
         .unwrap();
 
-    let left = git(&f.clone, &["branch", "--list", "hunter/tree-*"]);
+    let left = git(
+        &f.clone,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/hunter/",
+            "refs/heads/hunter/",
+        ],
+    );
     for gone in [&done, &aged] {
+        let id = gone.origin_id;
         assert!(
-            !left.contains(&workspace::tree_branch(&gone.tree)),
-            "a finished chain's stray branch goes: {left}"
+            !left.contains(&format!("refs/hunter/chains/{id}/"))
+                && !left.contains(&format!("hunter/tree-{id}")),
+            "a finished chain's stray refs go: {left}"
         );
     }
     assert!(
-        left.contains(&workspace::tree_branch(&live.tree)),
-        "a live chain's is kept: {left}"
+        left.contains("refs/hunter/chains/31/pinned") && left.contains("hunter/tree-31"),
+        "a live chain's are kept: {left}"
     );
 }
 
@@ -1493,51 +1584,301 @@ async fn a_fetch_works_in_a_clone_whose_config_is_locked() {
     assert_eq!(rc, 0, "the fetch failed on the locked config: {out}");
 }
 
-/// Under one repo's permit, git runs only in trees of that repo's clone. A
-/// chain's tree path names no clone, so a tree of another clone would be
-/// changed under a permit that does not cover it.
+/// A chain's tree is a repository of its own: it borrows the clone's
+/// objects, has `origin/<branch>` as the clone had it and the clone's
+/// upstream as its `origin` (no credential comes with it), and shares
+/// nothing else with the clone. What its worker does
+/// there -- commits, refs, config, a branch -- stays in the tree, and the
+/// clone keeps the chain's commit pinned.
 #[tokio::test]
-async fn a_hold_runs_git_only_in_trees_of_its_own_clone() {
-    let f = fixture("ws-git-in-foreign", "main").await;
-    let stranger = f.dir.subdir("stranger");
-    git(&stranger, &["init", "-q"]);
-    std::fs::write(stranger.join("README.md"), "not repo 1\n").unwrap();
-    git(&stranger, &["add", "-A"]);
-    git(&stranger, &["commit", "-q", "-m", "seed"]);
-    let foreign = f.dir.join("foreign-tree");
-    let own = f.dir.join("own-tree");
-    let (ft, ot) = (
-        foreign.to_string_lossy().into_owned(),
-        own.to_string_lossy().into_owned(),
+async fn a_tree_is_a_repository_of_its_own_borrowing_the_clones_objects() {
+    let f = fixture("ws-job-repo", "main").await;
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    let pinned = create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let tree = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7).tree;
+
+    assert!(tree.join(".git").is_dir(), "a repository, not a worktree");
+    assert!(!workspace::is_worktree(&tree));
+    assert_eq!(
+        std::fs::read_to_string(tree.join(".git/objects/info/alternates"))
+            .unwrap()
+            .trim(),
+        std::fs::canonicalize(f.clone.join(".git/objects"))
+            .unwrap()
+            .to_string_lossy(),
     );
-    git(
-        &stranger,
-        &["worktree", "add", "-q", "--detach", &ft, "HEAD"],
+    assert_eq!(
+        git(&tree, &["remote", "get-url", "origin"]),
+        git(&f.clone, &["remote", "get-url", "origin"]),
+        "the clone's upstream"
     );
-    git(
-        &f.clone,
-        &["worktree", "add", "-q", "--detach", &ot, "origin/main"],
+    assert_eq!(git(&tree, &["rev-parse", "origin/main"]).trim(), pinned);
+    assert_eq!(
+        git(&tree, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "fix/own"
+    );
+    assert_eq!(
+        git(&f.clone, &["rev-parse", "refs/hunter/chains/7/pinned"]).trim(),
+        pinned
     );
 
-    let (foreign_rc, own_rc) = permit(&f)
-        .await
-        .blocking(move |hold| {
-            (
-                hold.git_in(&foreign, &["checkout", "-q", "-B", "intruder"], 30)
-                    .0,
-                hold.git_in(&own, &["checkout", "-q", "-B", "mine"], 30).0,
-            )
-        })
-        .await
+    std::fs::write(tree.join("FIX.md"), "fixed\n").unwrap();
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-q", "-m", "fix"]);
+    git(&tree, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&tree, &["config", "core.hooksPath", "/nowhere"]);
+    let commit = git(&tree, &["rev-parse", "HEAD"]);
+
+    assert_eq!(
+        git(&f.clone, &["rev-parse", "origin/main"]).trim(),
+        pinned,
+        "the clone's refs are its own"
+    );
+    let in_clone = std::process::Command::new("git")
+        .args(["cat-file", "-e", commit.trim()])
+        .current_dir(&f.clone)
+        .status()
         .unwrap();
-
-    assert_ne!(foreign_rc, 0, "git ran in a tree of another clone");
+    assert!(!in_clone.success(), "the commit is the tree's alone");
+    assert!(!git(&f.clone, &["config", "--list", "--local"]).contains("hookspath"));
     assert!(
-        !git(&stranger, &["branch", "--list", "intruder"]).contains("intruder"),
-        "the other clone got a branch under repo 1's permit"
+        !git(&f.clone, &["branch", "--list", "fix/own"]).contains("fix/own"),
+        "and so is its branch"
     );
-    assert_eq!(own_rc, 0, "a tree of the held clone is refused");
-    assert!(git(&f.clone, &["branch", "--list", "mine"]).contains("mine"));
+}
+
+/// A job repo has its clone's object format, whatever the operator's
+/// own defaults say: a SHA-1 clone under an operator defaulting to
+/// SHA-256 (`init.defaultObjectFormat`, `GIT_DEFAULT_HASH`), and a SHA-256
+/// clone. The worker's commit in it is fetched into the clone either way.
+#[tokio::test]
+async fn a_job_repo_has_its_clones_object_format() {
+    for format in ["sha1", "sha256"] {
+        let label = format!("ws-object-format-{format}");
+        let bins = FakeBins::acquire(&label);
+        let f = fixture(&label, "main").await;
+        if format == "sha256" {
+            std::fs::remove_dir_all(&f.clone).unwrap();
+            let c = f.clone.to_string_lossy().into_owned();
+            git(f.dir.path(), &["init", "-q", "--object-format=sha256", &c]);
+            std::fs::write(f.clone.join("README.md"), "seed\n").unwrap();
+            git(&f.clone, &["add", "-A"]);
+            git(&f.clone, &["commit", "-q", "-m", "seed"]);
+            git(
+                &f.clone,
+                &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            );
+        }
+        let global = f.dir.join("operator.gitconfig");
+        std::fs::write(&global, "[init]\n\tdefaultObjectFormat = sha256\n").unwrap();
+        let _global = bins.env("GIT_CONFIG_GLOBAL", &global);
+        let _hash = bins.env("GIT_DEFAULT_HASH", std::path::Path::new("sha256"));
+        let spec = TreeSpec::Branch {
+            name: "fix/own".to_owned(),
+            at: "origin/main".to_owned(),
+        };
+
+        create(&f, &f.cfg.work_root, 7, spec)
+            .await
+            .unwrap_or_else(|e| panic!("{format}: {e}"));
+
+        let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+        assert_eq!(
+            git(&ws.tree, &["rev-parse", "--show-object-format"]).trim(),
+            format
+        );
+        std::fs::write(ws.tree.join("FIX.md"), "fixed\n").unwrap();
+        git(&ws.tree, &["add", "-A"]);
+        git(&ws.tree, &["commit", "-q", "-m", "fix"]);
+        let head = git(&ws.tree, &["rev-parse", "HEAD"]);
+        let repo = ws.job_repo();
+        let (rc, out) = permit(&f)
+            .await
+            .blocking(move |hold| hold.snapshot(&repo, 7, &[], 60))
+            .await
+            .unwrap();
+        assert_eq!(rc, 0, "{format}: {out}");
+        assert_eq!(
+            git(&f.clone, &["rev-parse", "refs/hunter/chains/7/HEAD"]),
+            head,
+            "{format}"
+        );
+    }
+}
+
+/// A submodule at a relative URL (`../sub.git`) resolves in the job repo
+/// as in the clone, against the upstream the clone fetches from, not
+/// against the job's own directory.
+#[tokio::test]
+async fn a_relative_submodule_resolves_against_the_clones_upstream() {
+    let f = fixture("ws-submodule", "main").await;
+    let sub = f.dir.join("sub.git");
+    let s = sub.to_string_lossy().into_owned();
+    git(f.dir.path(), &["init", "-q", "--bare", "-b", "main", &s]);
+    let seed = f.dir.join("sub-work");
+    let w = seed.to_string_lossy().into_owned();
+    git(f.dir.path(), &["clone", "-q", &s, &w]);
+    std::fs::write(seed.join("LIB.md"), "lib\n").unwrap();
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-q", "-m", "lib"]);
+    git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+    let file_ok = ["-c", "protocol.file.allow=always"];
+    let mut add = file_ok.to_vec();
+    add.extend(["submodule", "add", "-q", "../sub.git", "sub"]);
+    git(&f.clone, &add);
+    git(&f.clone, &["commit", "-q", "-m", "vendor sub"]);
+    git(&f.clone, &["push", "-q", "origin", "main"]);
+    git(&f.clone, &["fetch", "-q", "origin"]);
+    let spec = TreeSpec::Detached {
+        at: "origin/main".to_owned(),
+    };
+    create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let tree = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7).tree;
+
+    let mut update = file_ok.to_vec();
+    update.extend(["submodule", "update", "-q", "--init"]);
+    git(&tree, &update);
+
+    assert_eq!(
+        std::fs::read_to_string(tree.join("sub/LIB.md")).unwrap(),
+        "lib\n"
+    );
+}
+
+/// A repo row may name a checkout whose `.git` is a file (a linked
+/// worktree, a `--separate-git-dir` clone): the job repo borrows the
+/// objects git keeps for it, and a worker's commit in it is fetched into
+/// the clone and read there, its jailed git included.
+#[tokio::test]
+async fn a_clone_whose_git_dir_is_elsewhere_still_makes_job_repos() {
+    for layout in ["worktree", "separate"] {
+        let label = format!("ws-gitfile-{layout}");
+        let f = fixture(&label, "main").await;
+        let main = f.dir.join("main-checkout");
+        std::fs::rename(&f.clone, &main).unwrap();
+        let c = f.clone.to_string_lossy().into_owned();
+        if layout == "worktree" {
+            git(
+                &main,
+                &["worktree", "add", "-q", "--detach", &c, "origin/main"],
+            );
+        } else {
+            let origin = f.repo.origin.to_string_lossy().into_owned();
+            let gitdir = f.dir.join("elsewhere.git");
+            git(
+                f.dir.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--separate-git-dir",
+                    gitdir.to_string_lossy().as_ref(),
+                    &origin,
+                    &c,
+                ],
+            );
+        }
+        assert!(f.clone.join(".git").is_file(), "{layout}");
+        let spec = TreeSpec::Branch {
+            name: "fix/own".to_owned(),
+            at: "origin/main".to_owned(),
+        };
+        let pinned = create(&f, &f.cfg.work_root, 7, spec)
+            .await
+            .unwrap_or_else(|e| panic!("{layout}: {e}"));
+        let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+        std::fs::write(ws.tree.join("FIX.md"), "fixed\n").unwrap();
+        git(&ws.tree, &["add", "-A"]);
+        git(&ws.tree, &["commit", "-q", "-m", "fix"]);
+        let head = git(&ws.tree, &["rev-parse", "HEAD"]);
+        let repo = ws.job_repo();
+        let (jailed, (rc, out)) = permit(&f)
+            .await
+            .blocking(move |hold| (repo.head(30), hold.snapshot(&repo, 7, &[], 60)))
+            .await
+            .unwrap();
+
+        assert_eq!(jailed.as_deref(), Some(head.trim()), "{layout}: jailed git");
+        assert_eq!(rc, 0, "{layout}: {out}");
+        assert_eq!(
+            git(&f.clone, &["rev-parse", "refs/hunter/chains/7/HEAD"]),
+            head,
+            "{layout}"
+        );
+        assert_ne!(head.trim(), pinned, "{layout}");
+    }
+}
+
+/// What the daemon reads of a job repo it reads in the clone, once
+/// fetched there: the worker's `HEAD` and branches, and a commit asked
+/// for by id, under the chain's refs. A branch the worker deleted goes
+/// from there too, and a ref the worker made outside its branches (one
+/// of `refs/remotes/`) is not fetched. The serving side runs jailed, so
+/// the job repo's config runs nothing of the daemon's.
+#[tokio::test]
+async fn a_snapshot_fetches_the_job_repos_commits_into_the_clone() {
+    let f = fixture("ws-snapshot", "main").await;
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    let pinned = create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+    let tree = ws.tree.clone();
+    let commit = |name: &str| {
+        std::fs::write(tree.join(name), "x\n").unwrap();
+        git(&tree, &["add", "-A"]);
+        git(&tree, &["commit", "-q", "-m", name]);
+        git(&tree, &["rev-parse", "HEAD"]).trim().to_owned()
+    };
+    let first = commit("ONE.md");
+    git(&tree, &["branch", "doomed"]);
+    let second = commit("TWO.md");
+    git(&tree, &["update-ref", "refs/remotes/origin/main", &second]);
+    let snapshot = async |wants: Vec<String>| {
+        let repo = ws.job_repo();
+        permit(&f)
+            .await
+            .blocking(move |hold| {
+                let wants: Vec<&str> = wants.iter().map(String::as_str).collect();
+                hold.snapshot(&repo, 7, &wants, 60)
+            })
+            .await
+            .unwrap()
+    };
+    let fetched = |name: &str| {
+        git(
+            &f.clone,
+            &["rev-parse", &format!("refs/hunter/chains/7/{name}")],
+        )
+    };
+
+    let (rc, out) = snapshot(Vec::new()).await;
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(fetched("HEAD").trim(), second);
+    assert_eq!(fetched("heads/fix/own").trim(), second);
+    assert_eq!(fetched("heads/doomed").trim(), first);
+    assert_eq!(git(&f.clone, &["rev-parse", "origin/main"]).trim(), pinned);
+
+    git(&tree, &["reset", "-q", "--hard", &pinned]);
+    git(&tree, &["branch", "-D", "doomed"]);
+    let (rc, out) = snapshot(vec![second.clone()]).await;
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(fetched("HEAD").trim(), pinned);
+    assert_eq!(fetched(&format!("commits/{second}")).trim(), second);
+    assert!(
+        git(
+            &f.clone,
+            &["for-each-ref", "refs/hunter/chains/7/heads/doomed"]
+        )
+        .is_empty(),
+        "a deleted branch goes"
+    );
+
+    let (rc, _) = snapshot(vec!["HEAD:refs/heads/main".to_owned()]).await;
+    assert_eq!(rc, 128, "only a commit id is a want");
 }
 
 /// A `worktree add` under way looks exactly like the killed one above: a

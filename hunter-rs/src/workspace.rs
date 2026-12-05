@@ -4,8 +4,12 @@
 //! gets one directory, `<work_root>/jobs/<origin_id>/`, keyed by the id of
 //! the chain's FIRST job:
 //!
-//! - `tree/` is a git worktree of the repo's clone, created once at one
-//!   commit (recorded as `jobs.pinned_sha`) and never moved by the daemon.
+//! - `tree/` is the chain's own git repository ([`JobRepo`]), made once
+//!   at one commit (recorded as `jobs.pinned_sha`) and never moved by the
+//!   daemon. It borrows the clone's objects but shares nothing else with
+//!   it: the worker owns its config, hooks and refs, so the daemon runs
+//!   no git in it but jailed, and reads the worker's commits once fetched
+//!   into the clone (`crate::clones`).
 //! - `session/` is the omp `--session-dir`: the chain's transcript, which a
 //!   resumed attempt continues in place.
 //!
@@ -17,9 +21,9 @@
 //! had, where a cold attempt reclaimed a suspended job's tree by name.
 //!
 //! The clone under `repos/repo-<id>` is only an object store: it is
-//! fetched, never checked out, so no job can move HEAD under another.
-//! Every git command here that changes a clone runs under that clone's
-//! [`ClonePermit`] (`crate::clones`).
+//! fetched, never checked out, and no worker sees more of it than its
+//! objects, read-only. Every git command here that changes a clone runs
+//! under that clone's [`ClonePermit`] (`crate::clones`).
 //!
 //! Every removal here is gated on the job table and on the runners'
 //! [`TreeLease`]s. [`release_if_idle`] and [`sweep`] read the chain's
@@ -35,7 +39,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use crate::clones::{CloneHold, ClonePermit, ForeignChain, Lane, TreeLease, Unheld};
+use crate::clones::{
+    Checkout, CloneHold, ClonePermit, ForeignChain, JobRepo, Lane, TreeLease, Unheld,
+};
 use crate::domain::{FindingJobKind, JobKind, JobState};
 use crate::recovery::AdminAuthority;
 use crate::store::{ChainRef, ChainStatus, CloneLockError, CloneRef, Store};
@@ -55,6 +61,11 @@ const GIT_TIMEOUT_S: u64 = 60;
 /// of gigabytes of small files take minutes, not the seconds plumbing does.
 const CLEAN_TIMEOUT_S: u64 = 1800;
 
+/// Seconds allowed for fetching a job repo's commits into its clone
+/// ([`OpenWorkspace::snapshot`]): local, but a worker may have committed
+/// a lot.
+const SNAPSHOT_TIMEOUT_S: u64 = 300;
+
 /// One chain's workspace. Plain paths; nothing here exists until
 /// [`create`] makes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,11 +74,11 @@ pub struct Workspace {
     pub origin_id: i64,
     /// `<work_root>/jobs/<origin_id>`.
     pub root: PathBuf,
-    /// The git worktree the worker runs in.
+    /// The chain's job repository, which the worker runs in.
     pub tree: PathBuf,
     /// The omp session directory.
     pub session: PathBuf,
-    /// The repo clone `tree` is a worktree of.
+    /// The repo clone whose objects `tree` borrows.
     pub clone: PathBuf,
     /// Files outside `root` this run's worker writes, all in one
     /// directory (`<work_root>/out`): its sandbox shows it these and no
@@ -109,6 +120,11 @@ impl Workspace {
         let mut ws = self.clone();
         ws.outputs.push(output);
         ws
+    }
+
+    /// The chain's job repository ([`Self::tree`]), to run git in jailed.
+    pub fn job_repo(&self) -> JobRepo {
+        JobRepo::new(&self.tree, &self.clone)
     }
 
     /// Chain `origin_id`'s workspace in `clone`: how every function that
@@ -179,25 +195,24 @@ pub fn jobs_root(work_root: &Path) -> PathBuf {
 pub enum TreeSpec {
     /// Detached at a revision: hunt, recheck, harvest and the analysis kinds.
     Detached { at: String },
-    /// A new local branch at a revision: fix. The branch name is per
-    /// finding, so an older chain's leftover branch may still exist.
+    /// A new local branch at a revision: fix.
     Branch { name: String, at: String },
     /// A pull request's head, already fetched into `origin/<head_ref>`,
-    /// checked out as the local `head_ref`, or as the tree's private
-    /// [`tree_branch`] when another worktree holds `head_ref`: engage.
+    /// checked out as the local branch `head_ref`: engage. The job repo
+    /// is the chain's own, so no other tree can hold that branch.
     PrHead { head_ref: String },
 }
 
 /// `git worktree prune`, after unlocking every registration whose
-/// directory is gone.
+/// directory is gone. A clone's worktrees are its Renovate scan tree and
+/// what earlier layouts left: the chain trees of before job repos and the
+/// `wt/` trees, both removed as directories, whose registrations go here.
 ///
 /// Plain prune skips a locked worktree, and git locks each new one with
 /// reason `initializing` for the length of `worktree add`. A daemon killed
 /// mid-add (observed 2026-09-29: a restart during a checkout slowed by a
 /// full disk) leaves a registration that no prune removes and that keeps
-/// its branch checked out, so `branch -D` refuses the branch and every
-/// later `worktree add -b` of it fails with "a branch named ... already
-/// exists" -- 400 failed fix jobs, one per cycle, until unlocked by hand.
+/// its branch checked out.
 ///
 /// Unlocking is safe because a lock only protects a directory that may
 /// come back (removable media), and nothing does that to a clone here:
@@ -230,8 +245,8 @@ fn missing_worktrees(porcelain: &str) -> impl Iterator<Item = &str> {
 /// `housekeeping`, the housekeeping git would have run after it, both on
 /// the caller's blocking thread and so both inside the hold.
 ///
-/// Git ends a fetch -- and a commit, which workers make in their trees of
-/// this clone -- by starting `git maintenance run --auto --detach`: a
+/// Git ends a fetch (and a commit, a merge, a rebase) by starting
+/// `git maintenance run --auto --detach`: a
 /// process of its own that repacks, packs refs, expires reflogs and
 /// prunes worktrees in the clone after the command that started it has
 /// returned, so after the permit is let go. Under the next holder that
@@ -248,9 +263,9 @@ fn missing_worktrees(porcelain: &str) -> impl Iterator<Item = &str> {
 /// Per command, not written to the clone's config: a fetch must not fail
 /// because the config cannot be rewritten (a stale `config.lock` left by a
 /// killed `git config`), and a repo row may name the operator's own
-/// checkout, whose config is not ours to change. Worker commits, which
-/// pass no such flag, are covered in the daemon's own clones by their
-/// config ([`quiet_clones`], [`CloneHold::clone_from`]).
+/// checkout, whose config is not ours to change. Any other command of the
+/// daemon's in its own clones is covered by their config
+/// ([`quiet_clones`], [`CloneHold::clone_from`]).
 pub fn fetch(hold: &CloneHold, refs: &[&str], timeout_s: u64, housekeeping: bool) -> (i32, String) {
     let mut args = vec!["-c", "maintenance.auto=false", "fetch", "origin"];
     args.extend_from_slice(refs);
@@ -282,9 +297,9 @@ pub fn fetch(hold: &CloneHold, refs: &[&str], timeout_s: u64, housekeeping: bool
 }
 
 /// Turn off git's automatic maintenance in the held clone:
-/// `maintenance.auto`, written to the clone's own config, which its
-/// worktrees share, so a worker's commit in its tree starts none either.
-/// See [`fetch`] for why.
+/// `maintenance.auto`, written to the clone's own config, for every
+/// command run there without the flag [`fetch`] passes. See [`fetch`]
+/// for why.
 fn disable_auto_maintenance(hold: &CloneHold) -> (i32, String) {
     hold.git(&["config", "maintenance.auto", "false"], GIT_TIMEOUT_S)
 }
@@ -294,10 +309,10 @@ fn disable_auto_maintenance(hold: &CloneHold) -> (i32, String) {
 /// job.
 ///
 /// A clone made from now on gets the setting when it is made
-/// ([`CloneHold::clone_from`]). But a fix, and every resume, makes or
-/// reuses a tree without fetching: in a clone that predates the setting,
-/// a worker's commit would still start detached maintenance under the
-/// next holder.
+/// ([`CloneHold::clone_from`]). Workers no longer commit in a clone (a
+/// job repo is its own repository, `crate::clones::JobRepo`); this keeps
+/// any other git command of the daemon's there from starting detached
+/// maintenance under the next holder.
 ///
 /// Only the daemon's own clones (`<work_root>/repos/repo-<id>`): a repo
 /// row whose path names the operator's own checkout (kept by migration
@@ -339,7 +354,7 @@ fn own_clone(repos_dir: &Path, repo_id: i64, dir: &Path) -> bool {
         .is_ok_and(|own| std::fs::canonicalize(dir).is_ok_and(|dir| dir == own))
 }
 
-/// The commit `rev` names in `clone` (or one of its trees), or `None`.
+/// The commit `rev` names in `clone`, or `None`.
 pub fn resolve(clone: &Path, rev: &str) -> Option<String> {
     let (rc, out) = Unheld::Commit { rev }.run(clone, GIT_TIMEOUT_S);
     let sha = out.trim();
@@ -374,133 +389,61 @@ pub fn create(
         let _ = std::fs::remove_dir_all(&ws.root);
         return Err(format!("cannot create {}: {e}", ws.session.display()));
     }
-    let made = add_tree(permit, &ws.tree, spec);
+    let made = add_tree(permit, &ws.tree, origin_id, spec);
     if made.is_err() {
-        release_tree(Some(permit), &ws.tree);
+        release_tree(Some(permit), &ws.tree, origin_id);
         let _ = std::fs::remove_dir_all(&ws.root);
     }
     made
 }
 
-fn add_tree(permit: &CloneHold, tree: &Path, spec: &TreeSpec) -> Result<String, String> {
-    let t = tree.to_string_lossy();
-    let failed = |what: &str, out: &str| format!("{what} failed: {}", crate::util::tail(out, 300));
+/// Whether `tree` is a worktree of a clone, as chain trees were before
+/// job repos ([`JobRepo`]): its `.git` a file naming a git directory
+/// elsewhere, not a directory of its own.
+pub fn is_worktree(tree: &Path) -> bool {
+    std::fs::symlink_metadata(tree.join(".git")).is_ok_and(|meta| meta.is_file())
+}
+
+fn add_tree(
+    permit: &CloneHold,
+    tree: &Path,
+    origin_id: i64,
+    spec: &TreeSpec,
+) -> Result<String, String> {
     let commit = |rev: &str| {
         resolve(permit.clone_dir(), rev)
             .ok_or_else(|| format!("{rev} does not resolve to a commit"))
     };
-    let git = |args: &[&str]| permit.git(args, GIT_TIMEOUT_S);
-    match spec {
-        TreeSpec::Detached { at } => {
-            let at = commit(at)?;
-            let (rc, out) = git(&["worktree", "add", "--detach", &t, &at]);
-            if rc != 0 {
-                return Err(failed("worktree add", &out));
-            }
-            Ok(at)
-        }
-        TreeSpec::Branch { name, at } => {
-            let at = commit(at)?;
-            let add = || git(&["worktree", "add", "-b", name, &t, &at]);
-            let (rc, _) = add();
-            if rc == 0 {
-                return Ok(at);
-            }
-            // A finished chain of this finding can leave its branch behind
-            // with its tree gone, and `worktree add -b` then fails with "a
-            // branch named ... already exists" on every later attempt -- a
-            // retry loop no amount of waiting resolves (observed
-            // 2026-09-15, broken only by a restart). The branch belongs to
-            // this finding, and any chain still using it was superseded or
-            // given up and had its tree released before this one was made, so
-            // reclaiming the name is safe: a finding whose branch reached a
-            // PR is `pr_open` and never re-enters `fix`. A tree half-made
-            // by the failed attempt is removed first, or the retry's add
-            // would fail on the directory instead.
-            let _ = std::fs::remove_dir_all(tree);
-            prune_worktrees(permit);
-            git(&["branch", "-D", name]);
-            let (rc, out) = add();
-            if rc != 0 {
-                return Err(failed("worktree add", &out));
-            }
-            Ok(at)
-        }
-        TreeSpec::PrHead { head_ref } => {
-            let remote = format!("origin/{head_ref}");
-            let sha = commit(&remote)?;
-            let (rc, out) = git(&["worktree", "add", "--detach", &t, &sha]);
-            if rc != 0 {
-                return Err(failed("worktree add", &out));
-            }
-            // The tree gets a branch of its own, which the worker changes
-            // and the engage pushes: the local `head_ref`, tracking the
-            // remote, or, when another worktree of the clone has that
-            // checked out (a superseded chain, the operator's checkout),
-            // the tree's private [`tree_branch`] at the same commit. Never
-            // a detached `HEAD`, which a worker cannot rewrite the PR from.
-            let (rc, _) =
-                permit.git_in(tree, &["checkout", "-B", head_ref, &remote], GIT_TIMEOUT_S);
-            if rc != 0 {
-                let own = tree_branch(tree);
-                let (rc, out) = permit.git_in(tree, &["checkout", "-B", &own, &sha], GIT_TIMEOUT_S);
-                if rc != 0 {
-                    return Err(failed("checkout of the tree's branch", &out));
-                }
-            }
-            Ok(sha)
-        }
-    }
+    let (at, branch) = match spec {
+        TreeSpec::Detached { at } => (commit(at)?, None),
+        TreeSpec::Branch { name, at } => (commit(at)?, Some(name.as_str())),
+        // Never a detached `HEAD`, which a worker cannot rewrite the PR
+        // from: the branch the engage pushes is the PR's own name.
+        TreeSpec::PrHead { head_ref } => (
+            commit(&format!("origin/{head_ref}"))?,
+            Some(head_ref.as_str()),
+        ),
+    };
+    let checkout = match branch {
+        None => Checkout::Detached { at: &at },
+        Some(name) => Checkout::Branch { name, at: &at },
+    };
+    permit.make_job_repo(tree, origin_id, &checkout, GIT_TIMEOUT_S)?;
+    Ok(at)
 }
 
-/// What every [`tree_branch`] is named: this, then its chain's origin id.
-const TREE_BRANCH_PREFIX: &str = "hunter/tree-";
-
-/// The private branch an engage tree works on when the PR branch is
-/// checked out elsewhere: `hunter/tree-<origin_id>`, one per chain, so no
-/// other tree ever holds it. Deleted with the tree ([`release_tree`]), or,
-/// when the tree went without it, by the sweep's step (d).
-pub fn tree_branch(tree: &Path) -> String {
-    let chain = tree
-        .parent()
-        .and_then(Path::file_name)
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    format!("{TREE_BRANCH_PREFIX}{chain}")
-}
-
-/// The chains whose [`tree_branch`] is still in the held clone while
-/// their tree under `work_root` is gone: a tree removed by hand, or by a
-/// daemon killed between removing it and deleting the branch. One git
-/// call, however many chains the clone ever had.
-fn stray_tree_branches(hold: &CloneHold, work_root: &Path) -> Vec<i64> {
-    let prefix = format!("refs/heads/{TREE_BRANCH_PREFIX}");
-    let (rc, out) = hold.git(
-        &["for-each-ref", "--format=%(refname)", "refs/heads/hunter/"],
-        GIT_TIMEOUT_S,
-    );
-    if rc != 0 {
-        return Vec::new();
-    }
-    out.lines()
-        .filter_map(|r| r.strip_prefix(prefix.as_str())?.parse::<i64>().ok())
-        .filter(|id| {
-            !Workspace::in_clone(work_root, hold.clone_ref(), *id)
-                .tree
-                .exists()
-        })
-        .collect()
-}
-
-/// Remove a chain's tree from its clone. Never touches `session/`.
+/// Remove chain `origin_id`'s tree and its refs in its clone. Never
+/// touches `session/`.
 ///
 /// Private on purpose: this does no state check, so the only ways to reach
 /// it are [`release_if_idle`] and [`sweep`], which do, and [`create`]
-/// undoing its own work. A missing tree is not an error; a tree git will
-/// not remove (a clone that is gone, a corrupt registration) is deleted
-/// outright and its registration pruned, since the chain is finished
-/// either way. `clone` is `None` for a chain whose repo is gone: there is
-/// no registration left to remove, only the directory.
-fn release_tree(clone: Option<&CloneHold>, tree: &Path) {
+/// undoing its own work. A missing tree is not an error. No git runs in
+/// the tree, which is the worker's: it is deleted as a directory, one a
+/// worker made unreadable included ([`crate::sandbox::remove_layer`]),
+/// and a tree of an earlier layout, a worktree of the clone, has its
+/// registration pruned by the sweep. `clone` is `None` for a chain whose
+/// repo is gone: there are no refs left to delete, only the directory.
+fn release_tree(clone: Option<&CloneHold>, tree: &Path, origin_id: i64) {
     // The chain's `/tmp` goes with its tree: each run clears it, and a run
     // cut short by a dead daemon leaves it to this.
     if let Some(root) = tree.parent()
@@ -511,23 +454,19 @@ fn release_tree(clone: Option<&CloneHold>, tree: &Path) {
             crate::sandbox::scratch_dir(root).display()
         );
     }
-    // Git only when the clone is really there: `git -C <missing>` fails,
-    // and nothing would be left to prune.
-    let clone = clone.filter(|p| p.clone_dir().is_dir());
-    if tree.exists() {
-        if let Some(p) = clone {
-            let t = tree.to_string_lossy();
-            p.git(&["worktree", "remove", "--force", &t], GIT_TIMEOUT_S);
-        }
-        if tree.exists() {
-            let _ = std::fs::remove_dir_all(tree);
-        }
+    if let Err(e) = crate::sandbox::remove_layer(tree) {
+        tracing::warn!("removing the tree {}: {e}", tree.display());
     }
-    if let Some(p) = clone {
-        prune_worktrees(p);
-        // The tree's private branch, if it had one: no other tree holds
-        // it, and a missing branch is no error.
-        p.git(&["branch", "-D", &tree_branch(tree)], GIT_TIMEOUT_S);
+    // Git only when the clone is really there: `git -C <missing>` fails.
+    if let Some(p) = clone.filter(|p| p.clone_dir().is_dir()) {
+        let (rc, out) = p.forget_chain(origin_id, GIT_TIMEOUT_S);
+        if rc != 0 {
+            tracing::warn!(
+                "deleting chain {origin_id}'s refs in {}: {}",
+                p.clone_dir().display(),
+                crate::util::tail(&out, 300)
+            );
+        }
     }
 }
 
@@ -568,9 +507,9 @@ async fn release_unless_live(
     if leased || store.chain_status(ws.origin_id).await?.live > 0 {
         return Ok(false);
     }
-    let tree = ws.tree.clone();
+    let (tree, origin_id) = (ws.tree.clone(), ws.origin_id);
     permit
-        .blocking(move |hold| release_tree(Some(hold), &tree))
+        .blocking(move |hold| release_tree(Some(hold), &tree, origin_id))
         .await?;
     Ok(true)
 }
@@ -582,7 +521,7 @@ async fn release_unless_live(
 /// the lease and leaves the tree to the sweep.
 pub struct OpenWorkspace {
     ws: Workspace,
-    clone: CloneRef,
+    clone_ref: CloneRef,
     lease: TreeLease,
 }
 
@@ -598,7 +537,7 @@ impl OpenWorkspace {
     ) -> Result<Self, ForeignChain> {
         Ok(Self {
             lease: permit.lease(chain)?,
-            clone: permit.clone_ref().clone(),
+            clone_ref: permit.clone_ref().clone(),
             ws: Workspace::in_clone(work_root, permit.clone_ref(), chain.origin_id()),
         })
     }
@@ -610,8 +549,39 @@ impl OpenWorkspace {
     /// reach it through this value again, nor close it twice.
     pub async fn close(self, lane: &mut Lane) -> anyhow::Result<bool> {
         let store = lane.store().clone();
-        let permit = lane.lock(&self.clone).await;
+        let permit = lane.lock(&self.clone_ref).await;
         release_unless_live(&store, &permit, &self.ws, self.lease.shared()).await
+    }
+
+    /// Fetch what the worker left in the job repo into the clone
+    /// ([`CloneHold::snapshot`]), under the clone's permit taken in the
+    /// runner's `lane`, with the commits `wants` names by id. After it,
+    /// [`Self::fetched`] names in the clone what the worker committed, to
+    /// read and push from there. An error says what git said.
+    pub async fn snapshot(&self, lane: &mut Lane, wants: &[String]) -> Result<(), String> {
+        let permit = lane.lock(&self.clone_ref).await;
+        let (repo, origin_id, wants) = (self.ws.job_repo(), self.ws.origin_id, wants.to_vec());
+        let (rc, out) = permit
+            .blocking(move |hold| {
+                let wants: Vec<&str> = wants.iter().map(String::as_str).collect();
+                hold.snapshot(&repo, origin_id, &wants, SNAPSHOT_TIMEOUT_S)
+            })
+            .await
+            .unwrap_or_else(|e| (127, e.to_string()));
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "fetching the job repo's commits failed: {}",
+                crate::util::tail(&out, 300)
+            ))
+        }
+    }
+
+    /// The ref in the clone of what [`Self::snapshot`] last fetched as
+    /// `name`: `HEAD`, `heads/<branch>`.
+    pub fn fetched(&self, name: &str) -> String {
+        crate::clones::chain_ref(self.ws.origin_id, name)
     }
 }
 
@@ -785,12 +755,17 @@ pub struct SweepReport {
 ///     previous layout: removed once older than [`SESSION_RETENTION_MS`],
 ///     aged by the finish time of the jobs that recorded a transcript in
 ///     it, else by its mtime. Never one a live job recorded.
-/// (d) `git worktree prune` on every repo clone, so a tree removed by hand
-///     or by a killed `worktree add` does not keep its branch checked out,
-///     then `branch -D` of every [`tree_branch`] left in it whose tree is
-///     gone and whose chain has no live attempt and no lease. Every clone
-///     means every repo row's, including one flagged deleted: its clone
-///     stays on disk until it is reaped.
+/// (d) On every repo clone: `git worktree prune`, so a tree removed by
+///     hand, by a killed `worktree add` or as a directory (a chain tree or
+///     `wt/` tree of an earlier layout) does not keep its registration;
+///     then the refs of every chain ([`crate::clones::chain_ref`], and a
+///     private `hunter/tree-<n>` branch an engage chain of before job
+///     repos left) whose tree is gone and that has no live attempt and
+///     no lease: a tree removed by hand, or by a daemon killed between
+///     removing it and its refs, whose refs would keep the chain's
+///     commits in the clone for good. One git call per clone, however
+///     many chains it had. Every clone means every repo row's, including
+///     one flagged deleted: its clone stays on disk until it is reaped.
 /// (e) `<work_root>/scan/*`: leftovers of an interrupted Renovate scan. A
 ///     live scan holds its repo's permit, so one is never removed.
 /// (f) Each clone's build caches, capped at `caches`' bytes; skipped
@@ -870,7 +845,7 @@ async fn sweep_in(
 /// of the thousands of directories under `jobs/`: the rest lost their tree
 /// to a release, which unregistered it and deleted its branch with it. A
 /// tree that went any other way (by hand, or a daemon killed mid-release)
-/// leaves a registration and maybe a [`tree_branch`] behind, and step (d)
+/// leaves a registration and its chain's refs behind, and step (d)
 /// clears those once per clone instead of once per chain. A tree-less
 /// workspace inside retention is not even locked for: nothing about it
 /// changes.
@@ -920,10 +895,12 @@ async fn sweep_chains(
         }
         let release = move |hold: Option<&CloneHold>| {
             if had_tree {
-                release_tree(hold, &ws.tree);
+                release_tree(hold, &ws.tree, ws.origin_id);
             }
-            if expired {
-                let _ = std::fs::remove_dir_all(&ws.root);
+            // Following no symlink a worker left, and into directories it
+            // made unreadable (`crate::sandbox::remove_layer`).
+            if expired && let Err(e) = crate::sandbox::remove_layer(&ws.root) {
+                tracing::warn!("sweep: removing {}: {e}", ws.root.display());
             }
         };
         match &permit {
@@ -1050,8 +1027,7 @@ async fn sweep_legacy_sessions(
 /// clone held, as its clone is only known to git, and only once every
 /// clone is free ([`Lane::try_lock_every`]). A scan tree a running scan
 /// leases is kept: the lease is taken under the same permit, and so is
-/// every chain lease, which keeps a stray [`tree_branch`] of a chain in
-/// use.
+/// every chain lease, which keeps the refs of a chain in use.
 async fn prune_clones_and_scans(
     lane: &mut Lane,
     work_root: &Path,
@@ -1091,7 +1067,7 @@ async fn prune_clones_and_scans(
                     return (None, Vec::new());
                 }
                 prune_worktrees(hold);
-                let strays = stray_tree_branches(hold, &root);
+                let strays = stray_chains(hold, &root);
                 (
                     cap.and_then(|cap| clear_build_caches(hold, cap, own, &layer)),
                     strays,
@@ -1107,15 +1083,22 @@ async fn prune_clones_and_scans(
             if store.clones().chain_leases(origin_id) == 0
                 && store.chain_status(origin_id).await?.live == 0
             {
-                idle.push(format!("{TREE_BRANCH_PREFIX}{origin_id}"));
+                idle.push(origin_id);
             }
         }
         if !idle.is_empty() {
             permit
                 .blocking(move |hold| {
-                    let mut args = vec!["branch", "-D"];
-                    args.extend(idle.iter().map(String::as_str));
-                    hold.git(&args, GIT_TIMEOUT_S);
+                    for origin_id in idle {
+                        let (rc, out) = hold.forget_chain(origin_id, GIT_TIMEOUT_S);
+                        if rc != 0 {
+                            tracing::warn!(
+                                "sweep: deleting chain {origin_id}'s refs in {}: {}",
+                                hold.clone_dir().display(),
+                                crate::util::tail(&out, 300)
+                            );
+                        }
+                    }
                 })
                 .await?;
         }
@@ -1264,26 +1247,35 @@ fn legacy_wt_name(kind: JobKind, finding_id: Option<i64>) -> Option<String> {
     finding_id.map(|fid| format!("{prefix}{fid}"))
 }
 
-/// Remove a worktree whose owning clone is not known: ask it for its
-/// clone, let git unregister it there if `held` holds that clone, and
-/// delete whatever is left -- including a half-removed leftover with no
-/// `.git` entry at all.
-///
-/// The clone could be any repo's, so the caller holds every one it knows.
-/// One it does not hold (a clone no repo row names) is never changed: the
-/// directory still goes, and its registration is left for git to drop as
+/// Remove a tree of an earlier layout whose owning clone is not known (a
+/// `wt/` tree, a scan tree of a repo no longer listed) as a directory --
+/// no git runs in it -- and prune the registration it leaves in each
+/// clone `held` holds. The clone could be any repo's, so the caller holds
+/// every one it knows. One it does not hold (a clone no repo row names)
+/// is never changed: its registration is left for git to drop as
 /// prunable from a clone whose permit someone holds.
 fn remove_legacy_tree(held: &[CloneHold], path: &Path) {
-    let p = path.to_string_lossy();
-    if path.join(".git").exists()
-        && let Some(clone) = crate::clones::clone_of_tree(path)
-        && let Some(hold) = held.iter().find(|h| h.is_clone(&clone))
-    {
-        hold.git(&["worktree", "remove", "--force", &p], GIT_TIMEOUT_S);
+    if let Err(e) = crate::sandbox::remove_layer(path) {
+        tracing::warn!("sweep: removing {}: {e}", path.display());
     }
-    if path.exists() {
-        let _ = std::fs::remove_dir_all(path);
+    for hold in held.iter().filter(|h| h.clone_dir().is_dir()) {
+        prune_worktrees(hold);
     }
+}
+
+/// The chains with refs in the held clone ([`CloneHold::chains`]) whose
+/// tree under `work_root` is gone (step d of [`sweep`]); whether one is
+/// still live or leased is the caller's to judge before it deletes them.
+fn stray_chains(hold: &CloneHold, work_root: &Path) -> Vec<i64> {
+    hold.chains(GIT_TIMEOUT_S)
+        .into_iter()
+        .flatten()
+        .filter(|&id| {
+            !Workspace::in_clone(work_root, hold.clone_ref(), id)
+                .tree
+                .exists()
+        })
+        .collect()
 }
 
 fn child_dirs(dir: &Path) -> Vec<PathBuf> {

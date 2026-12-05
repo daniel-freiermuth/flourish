@@ -886,6 +886,8 @@ pub struct Command {
     ignores_term: bool,
     /// Its cgroup, once made before the spawn ([`Self::cgroup`]).
     cgroup: Option<Cgroup>,
+    /// Descriptors the program inherits ([`Self::inherit_fd`]).
+    inherited: Vec<std::os::fd::RawFd>,
 }
 
 /// `program`, to be started in a cgroup of its own, in the current unit,
@@ -910,6 +912,7 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         dies_with_spawner: false,
         ignores_term: false,
         cgroup: None,
+        inherited: Vec::new(),
     }
 }
 
@@ -963,6 +966,16 @@ impl Command {
     /// which it cannot ignore.
     pub fn ignore_term(&mut self) -> &mut Self {
         self.ignores_term = true;
+        self
+    }
+
+    /// Let the program inherit `fd`, under its own number, which the
+    /// caller keeps open until the spawn: its `FD_CLOEXEC` is cleared in
+    /// the child alone, so no other process the daemon starts meanwhile
+    /// gets it (bwrap's `--bind-fd`, `crate::sandbox`).
+    pub fn inherit_fd(&mut self, fd: std::os::fd::BorrowedFd<'_>) -> &mut Self {
+        use std::os::fd::AsRawFd as _;
+        self.inherited.push(fd.as_raw_fd());
         self
     }
 
@@ -1060,15 +1073,25 @@ impl Command {
         let spawner = self.dies_with_spawner.then(nix::unistd::getpid);
         let ignores_term = self.ignores_term;
         let death = death_signal(ignores_term);
+        let inherited = std::mem::take(&mut self.inherited);
         // SAFETY: what runs here runs between fork and exec, where only
         // async-signal-safe calls are allowed: `enter` makes three,
         // open(2), write(2) and close(2), on a path made before the fork,
         // the ignore one, sigaction(2), `die_with` two, prctl(2) and
-        // getppid(2), and none allocates.
+        // getppid(2), the inherited ones fcntl(2), and none allocates.
         #[allow(unsafe_code)]
         unsafe {
             self.cmd.pre_exec(move || {
                 enter(&procs)?;
+                for &fd in &inherited {
+                    // The caller keeps `fd` open until the spawn
+                    // (`inherit_fd`), and this is the forked child's copy.
+                    let fd = std::os::fd::BorrowedFd::borrow_raw(fd);
+                    nix::fcntl::fcntl(
+                        fd,
+                        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+                    )?;
+                }
                 if ignores_term {
                     signal::signal(Signal::SIGTERM, signal::SigHandler::SigIgn)?;
                 }

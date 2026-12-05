@@ -304,9 +304,7 @@ pub(super) async fn publishes_as_reviewed(record: &StepRecord, ws: &Workspace) -
     let Some(saved) = record.verdict.as_ref() else {
         return false;
     };
-    record.step == Step::Publish
-        && record.rewrite.is_none()
-        && covers(saved, &tree_state(&ws.tree).await)
+    record.step == Step::Publish && record.rewrite.is_none() && covers(saved, &tree_state(ws).await)
 }
 
 /// A reviewed tree to put back to ([`undo`]), and the fixer's description:
@@ -650,7 +648,7 @@ impl Rounds<'_> {
         if !follow_ups.is_empty() {
             let _ = write!(report, "\n\n{}", follow_ups_note(follow_ups));
         }
-        if let Err(e) = std::fs::write(start.ws.tree.join(BLOCKED_REPORT), &report) {
+        if let Err(e) = write_tree_file(&start.ws.tree, BLOCKED_REPORT, report.as_bytes()) {
             tracing::warn!("fix #{}: holding on the review: {e}", start.finding.id);
             return false;
         }
@@ -949,7 +947,7 @@ pub(super) async fn review_fix(
             // fix was under review: no reviewer runs, and the fix ships as
             // it stands, with what the review came to.
             Step::Review(_) if cfg.review_max_rounds == 0 => Flow::Finish(Ending::default()),
-            Step::Review(round) => next_round(&rounds, lane, &mut job, round).await,
+            Step::Review(round) => next_round(&rounds, &mut job, round).await,
             Step::Answer(round) => {
                 let released = after_hold.take();
                 answer(&rounds, &mut job, (round, owed.take()), released).await
@@ -958,7 +956,7 @@ pub(super) async fn review_fix(
             Step::Publish => publish(&rounds, &mut job).await,
         };
         let flow = match flow {
-            Flow::Finish(ending) => finish(&rounds, lane, &mut job, ending).await,
+            Flow::Finish(ending) => finish(&rounds, &mut job, ending).await,
             flow => flow,
         };
         match flow {
@@ -979,7 +977,9 @@ fn has_report(start: &FixStart) -> bool {
 /// both declines.
 fn remove_reports(tree: &Path) {
     for report in [BLOCKED_REPORT, "NOT-A-BUG.md", "DECLINED.md"] {
-        let _ = std::fs::remove_file(tree.join(report));
+        // Beneath the workspace root, never through a symlinked tree
+        // (`crate::worker_files`).
+        let _ = crate::worker_files::remove(tree.parent().unwrap_or(tree), &tree.join(report));
     }
 }
 
@@ -995,7 +995,7 @@ fn remove_reports(tree: &Path) {
 /// kept to publish.
 async fn implemented(rounds: &Rounds<'_>, job: &mut Reviewed) -> Flow {
     let start = rounds.start;
-    let now = tree_state(&start.ws.tree).await;
+    let now = tree_state(&start.ws).await;
     if job
         .record
         .verdict
@@ -1042,7 +1042,7 @@ async fn implemented(rounds: &Rounds<'_>, job: &mut Reviewed) -> Flow {
 /// kept at this step ([`Reviewed::failure`]): the loop reads what is open
 /// from the record, so its issues would reach no fixer. The retry runs the
 /// round again.
-async fn next_round(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed, round: u32) -> Flow {
+async fn next_round(rounds: &Rounds<'_>, job: &mut Reviewed, round: u32) -> Flow {
     let start = rounds.start;
     let Some((earlier, settled, shown)) = before_round(rounds, job).await else {
         return Flow::End;
@@ -1064,7 +1064,7 @@ async fn next_round(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed, ro
         }
     };
     let (run, head, verdict, raised_follow_ups) =
-        review_round(rounds, lane, job, shown, (cap, wall), (&earlier, &settled)).await;
+        review_round(rounds, job, shown, (cap, wall), (&earlier, &settled)).await;
     if let Some(run) = &run {
         add_spend(&mut job.rr, run);
     }
@@ -1243,7 +1243,7 @@ async fn record_round(
     // Answers still waiting in the file (their record failed) were to the
     // rounds before this one, which was reviewed without them: kept, they
     // would be recorded as answers to this round.
-    let _ = std::fs::remove_file(start.ws.root.join(ANSWERS_FILE));
+    let _ = crate::worker_files::remove_beside(&start.ws.root.join(ANSWERS_FILE));
     Ok(())
 }
 
@@ -1295,12 +1295,7 @@ async fn read_verdicts(rounds: &Rounds<'_>, shown: u32, earlier: &[ChainIssue]) 
 /// as that reviewer left it, covers no tree: it ships in this attempt, and
 /// any later one puts the tree back and reviews it again in a new pass. A
 /// review whose record cannot be read ships without its summary, logged.
-async fn finish(
-    rounds: &Rounds<'_>,
-    lane: &mut Lane,
-    job: &mut Reviewed,
-    mut ending: Ending,
-) -> Flow {
+async fn finish(rounds: &Rounds<'_>, job: &mut Reviewed, mut ending: Ending) -> Flow {
     let start = rounds.start;
     match rounds.review().await {
         Ok(review) => with_summary(&mut ending, review_summary(&review)),
@@ -1314,7 +1309,7 @@ async fn finish(
         return Flow::End;
     }
     let fid = start.finding.id;
-    let cleaned = match clean_tree(lane, start).await {
+    let cleaned = match clean_tree(start).await {
         Ok(cleaned) if cleaned.is_empty() => None,
         Ok(cleaned) => Some(format!(
             "#{fid} the tree was cleaned before shipping: {}",
@@ -1325,7 +1320,7 @@ async fn finish(
     if let Some(message) = cleaned {
         let _ = fix_event(rounds.store(), "review", fid, start.job, message).await;
     }
-    let tree = tree_state(&start.ws.tree).await;
+    let tree = tree_state(&start.ws).await;
     job.record.verdict = Some(Saved {
         note: ending.note,
         tree,
@@ -1349,7 +1344,7 @@ async fn finish(
 /// by hand while the job waited to be curated), is reviewed again
 /// ([`review_again`]).
 async fn curation(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed) -> Flow {
-    let now = tree_state(&rounds.start.ws.tree).await;
+    let now = tree_state(&rounds.start.ws).await;
     let Some(saved) = job
         .record
         .verdict
@@ -1364,7 +1359,7 @@ async fn curation(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed) -> F
     };
     match curate(rounds, lane, job, &mut ending).await {
         Curated::Accepted => {
-            let tree = tree_state(&rounds.start.ws.tree).await;
+            let tree = tree_state(&rounds.start.ws).await;
             job.record.verdict = Some(Saved {
                 note: ending.note,
                 tree,
@@ -1396,7 +1391,7 @@ async fn curation(rounds: &Rounds<'_>, lane: &mut Lane, job: &mut Reviewed) -> F
 /// the verdict) is reviewed again ([`review_again`]); with the review off,
 /// that ships it as it stands, with what the review came to ([`finish`]).
 async fn publish(rounds: &Rounds<'_>, job: &mut Reviewed) -> Flow {
-    let now = tree_state(&rounds.start.ws.tree).await;
+    let now = tree_state(&rounds.start.ws).await;
     match &job.record.verdict {
         Some(saved) if covers(saved, &now) => {
             job.ending = Some(Ending {
@@ -1515,8 +1510,8 @@ async fn curated_head(
     };
     let tree = &start.ws.tree;
     let curating = ReviewedTree {
-        before: tree_state(tree).await,
-        description: std::fs::read(tree.join(DESCRIPTION)).unwrap_or_default(),
+        before: tree_state(&start.ws).await,
+        description: read_tree_file(tree, DESCRIPTION).unwrap_or_default(),
     };
     let (Some(reviewed), Ok((cap, wall))) =
         (curating.before.head.clone(), rounds.allowance(&job.rr))
@@ -1545,7 +1540,7 @@ async fn curated_head(
             Some(Path::new(&session)),
         )
         .await;
-    let after = tree_state(tree).await;
+    let after = tree_state(&start.ws).await;
     let capped = run
         .as_ref()
         .is_ok_and(|rr| rr.killed_reason.as_deref() == Some("cap"));
@@ -1555,7 +1550,7 @@ async fn curated_head(
         Ok(rr) => {
             add_spend(&mut job.rr, rr);
             if job_state(rr) == FinishedState::Done {
-                curated(start, &curating.before, &after, &reviewed).await
+                curated(lane, start, &curating.before, &after, &reviewed).await
             } else {
                 Err(format!("the curation {}", run_failure(rr)))
             }
@@ -1568,7 +1563,7 @@ async fn curated_head(
             Curated::Accepted
         }
         Err(why) => {
-            let undone = undo(lane, start, &curating.before, &curating.description).await;
+            let undone = undo(start, &curating.before, &curating.description).await;
             if undone.is_ok() {
                 job.record.rewrite = None;
             }
@@ -1598,20 +1593,25 @@ async fn curated_head(
 }
 
 /// How many commits `start`'s branch has on top of its pinned commit, if
-/// git can say.
+/// git can say: the job repo's word (its jail), which decides whether a
+/// curation is due, not what ships.
 async fn commit_count(start: &FixStart) -> Option<usize> {
-    let range = format!("{}..HEAD", start.pinned);
-    let tree = start.ws.tree.clone();
-    let (rc, commits) =
-        crate::child::spawn_blocking(move || Unheld::Commits { range: &range }.run(&tree, 30))
-            .await
-            .ok()?;
-    (rc == 0).then(|| commits.lines().filter(|l| !l.trim().is_empty()).count())
+    let (repo, pinned) = (start.ws.job_repo(), start.pinned.clone());
+    crate::child::spawn_blocking(move || repo.commits_on(&pinned, 30))
+        .await
+        .ok()?
 }
 
 /// Whether a curation that ended the tree as `after` (from `before`, at
 /// the `reviewed` commit) may ship: the commit count it left, or why not.
+///
+/// Judged in the clone, on the job repo's commits fetched there
+/// ([`OpenWorkspace::snapshot`]): what the curated tree is, and whether
+/// it descends from the pinned commit, are the real objects', whatever
+/// the job repo's config, attributes or replace refs would have git say
+/// there. The reviewed commit is fetched with it, by id.
 async fn curated(
+    lane: &mut Lane,
     start: &FixStart,
     before: &TreeState,
     after: &TreeState,
@@ -1626,23 +1626,28 @@ async fn curated(
     {
         return Err("the worktree changed besides its history".to_owned());
     }
-    let (tree, reviewed, pinned) = (
-        start.ws.tree.clone(),
+    start.ws.snapshot(lane, &[reviewed.to_owned()]).await?;
+    let (clone, reviewed, pinned) = (
+        start.ws.clone.clone(),
         reviewed.to_owned(),
         start.pinned.clone(),
     );
-    let (same, descends) = crate::child::spawn_blocking(move || {
+    let head = start.ws.fetched("HEAD");
+    let (same, descends, commits) = crate::child::spawn_blocking(move || {
         let same = Unheld::SameTree {
             from: &reviewed,
-            to: "HEAD",
+            to: &head,
         }
-        .run(&tree, 60);
+        .run(&clone, 60);
         let descends = Unheld::IsAncestor {
             ancestor: &pinned,
-            rev: "HEAD",
+            rev: &head,
         }
-        .run(&tree, 30);
-        (same.0 == 0, descends.0 == 0)
+        .run(&clone, 30);
+        let range = format!("{pinned}..{head}");
+        let (rc, commits) = Unheld::Commits { range: &range }.run(&clone, 30);
+        let commits = (rc == 0).then(|| commits.lines().filter(|l| !l.trim().is_empty()).count());
+        (same.0 == 0, descends.0 == 0, commits)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1652,7 +1657,7 @@ async fn curated(
     if !descends {
         return Err("the curated history does not descend from the pinned commit".to_owned());
     }
-    match commit_count(start).await {
+    match commits {
         Some(0) | None => Err("no commits are left on the branch".to_owned()),
         Some(n) => Ok(n),
     }
@@ -1713,7 +1718,6 @@ pub(super) const TREE_NOT_RESTORED: &str = "reviewed tree not restored";
 /// ends. Anywhere else a report is the agent's that changed the tree, and
 /// goes with its changes.
 pub(super) async fn put_back(
-    lane: &mut Lane,
     store: &JobStore,
     start: &FixStart,
     record: &mut StepRecord,
@@ -1722,14 +1726,13 @@ pub(super) async fn put_back(
         return Ok(());
     };
     let commit = shown.before.head.clone().unwrap_or_default();
-    let unrecorded = start.ws.tree.join(BLOCKED_REPORT);
     let report = record
         .holding()
-        .then(|| std::fs::read(&unrecorded).ok())
+        .then(|| read_tree_file(&start.ws.tree, BLOCKED_REPORT).ok())
         .flatten();
-    let undone = undo(lane, start, &shown.before, &shown.description).await;
+    let undone = undo(start, &shown.before, &shown.description).await;
     if let Some(report) = report {
-        std::fs::write(&unrecorded, report)
+        write_tree_file(&start.ws.tree, BLOCKED_REPORT, &report)
             .map_err(|e| format!("keeping the review's unrecorded {BLOCKED_REPORT}: {e}"))?;
     }
     undone.map_err(|e| format!("putting the tree back to the reviewed commit {commit}: {e}"))?;
@@ -1962,7 +1965,7 @@ async fn no_answer(
 /// shown: `Err` says why it cannot be told so.
 async fn reviewed_head(rounds: &Rounds<'_>) -> Result<(), String> {
     let reviewed = rounds.review().await?.head;
-    let head = tree_state(&rounds.start.ws.tree).await.head;
+    let head = tree_state(&rounds.start.ws).await.head;
     match (reviewed, head) {
         (Some(reviewed), Some(head)) if reviewed == head => Ok(()),
         (_, None) => Err("its HEAD could not be read".to_owned()),
@@ -1993,7 +1996,7 @@ async fn record_answers(store: &JobStore, start: &FixStart) -> Result<(), String
     let fid = start.finding.id;
     let (message, recorded) = match parse_answers(&path) {
         Err(why) => {
-            let _ = std::fs::remove_file(&path);
+            let _ = crate::worker_files::remove_beside(&path);
             (
                 format!("#{fid} the fixer's answers were not read: {why}"),
                 Ok(()),
@@ -2009,7 +2012,7 @@ async fn record_answers(store: &JobStore, start: &FixStart) -> Result<(), String
                 .await
             {
                 Ok(n) => {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = crate::worker_files::remove_beside(&path);
                     let mut message = format!("#{fid} the fixer answered {n} review issue(s)");
                     if !dropped.is_empty() {
                         let ids: Vec<String> = dropped.iter().map(i64::to_string).collect();
@@ -2060,15 +2063,11 @@ async fn sent_answers(
 /// `ship_pr` would say for nothing to ship, or that its commits could not
 /// be listed. Nothing unreviewed ships while the review is on.
 pub(super) async fn unshippable(start: &FixStart) -> String {
-    let range = format!("{}..HEAD", start.pinned);
-    let tree = start.ws.tree.clone();
-    let (rc, commits) =
-        crate::child::spawn_blocking(move || Unheld::Commits { range: &range }.run(&tree, 30))
-            .await
-            .unwrap_or((127, String::new()));
-    match rc {
-        0 if commits.trim().is_empty() => "no commits".to_owned(),
-        0 if !start.ws.tree.join(DESCRIPTION).exists() => format!("no {DESCRIPTION}"),
+    match commit_count(start).await {
+        Some(0) => "no commits".to_owned(),
+        Some(_) if read_tree_file(&start.ws.tree, DESCRIPTION).is_err() => {
+            format!("no {DESCRIPTION}")
+        }
         _ => "the review could not list the change's commits (git failed)".to_owned(),
     }
 }
@@ -2079,19 +2078,13 @@ pub(super) async fn unshippable(start: &FixStart) -> String {
 async fn ready_to_ship(start: &FixStart, rr: &RunResult) -> bool {
     let tree = &start.ws.tree;
     if job_state(rr) != FinishedState::Done
-        || !tree.join("PR-DESCRIPTION.md").exists()
+        || read_tree_file(tree, DESCRIPTION).is_err()
         || tree.join(BLOCKED_REPORT).exists()
         || tree.join(decline_report(start.finding.kind)).exists()
     {
         return false;
     }
-    let range = format!("{}..HEAD", start.pinned);
-    let tree = tree.clone();
-    let (rc, commits) =
-        crate::child::spawn_blocking(move || Unheld::Commits { range: &range }.run(&tree, 30))
-            .await
-            .unwrap_or((127, String::new()));
-    rc == 0 && !commits.trim().is_empty()
+    commit_count(start).await.is_some_and(|n| n > 0)
 }
 
 /// Remove the files round `round`'s reviewer writes (its issues and its
@@ -2103,7 +2096,7 @@ fn fresh_outputs(start: &FixStart, round: u32) -> PathBuf {
         .review_session(start.job, round)
         .with_extension("json");
     for stale in [&out, &verdicts_path(start, round)] {
-        let _ = std::fs::remove_file(stale);
+        let _ = crate::worker_files::remove_beside(stale);
     }
     out
 }
@@ -2135,7 +2128,6 @@ fn fresh_outputs(start: &FixStart, round: u32) -> PathBuf {
 /// verdict of none does not, since it was reached on a tree it changed.
 async fn review_round(
     rounds: &Rounds<'_>,
-    lane: &mut Lane,
     job: &mut Reviewed,
     label: u32,
     (cap, wall): (Option<i64>, i64),
@@ -2157,11 +2149,11 @@ async fn review_round(
     let out = fresh_outputs(start, label);
     // The fixer's description, put back if the reviewer touches it: it is
     // the PR body, and untracked, so no commit protects it.
-    let description = std::fs::read(start.ws.tree.join(DESCRIPTION)).unwrap_or_default();
+    let description = read_tree_file(&start.ws.tree, DESCRIPTION).unwrap_or_default();
     let prompt = match reviewer_prompt(rounds, label, &description, (earlier, settled)) {
         Ok(prompt) => prompt,
         Err(e) => {
-            let head = tree_state(&start.ws.tree).await.head;
+            let head = tree_state(&start.ws).await.head;
             let why = format!("no reviewer prompt: {e}");
             return (None, head, fail(why), Vec::new());
         }
@@ -2170,7 +2162,7 @@ async fn review_round(
     // whatever it leaves besides is its own. What the clean cannot remove
     // stays, part of the tree the reviewer is held to, as before there
     // was a clean: a leftover never costs the fix its review.
-    match clean_tree(lane, start).await {
+    match clean_tree(start).await {
         Ok(cleaned) if cleaned.is_empty() => {}
         Ok(cleaned) => {
             let message = format!(
@@ -2184,7 +2176,7 @@ async fn review_round(
             log_round(rounds.store(), start, label, &message).await;
         }
     }
-    let before = tree_state(&start.ws.tree).await;
+    let before = tree_state(&start.ws).await;
     // A detached `HEAD` (no branch) is a state like any other; only a
     // commit or status git could not report leaves nothing to compare.
     if !before.readable() {
@@ -2210,7 +2202,7 @@ async fn review_round(
         .backend
         .run(&ws, &prompt, cap, wall, JobClass::Fix, None)
         .await;
-    let after = tree_state(&start.ws.tree).await;
+    let after = tree_state(&start.ws).await;
     job.record.rewrite = None;
     let rr = match run {
         Ok(rr) => rr,
@@ -2238,8 +2230,7 @@ async fn review_round(
         Err(why) => (Err(why), Vec::new()),
     };
     if shown.before != after
-        && let Some(verdict) =
-            undo_reviewer(rounds, lane, label, &shown, &after, &mut written).await
+        && let Some(verdict) = undo_reviewer(rounds, label, &shown, &after, &mut written).await
     {
         if matches!(verdict, RoundVerdict::Failed { head: Some(_), .. }) {
             job.record.rewrite = Some(shown);
@@ -2379,7 +2370,6 @@ fn issues_json(issues: &[ChainIssue]) -> serde_json::Result<String> {
 /// issues.
 async fn undo_reviewer(
     rounds: &Rounds<'_>,
-    lane: &mut Lane,
     label: u32,
     shown: &ReviewedTree,
     after: &TreeState,
@@ -2388,8 +2378,8 @@ async fn undo_reviewer(
     const CHANGED: &str = "the reviewer changed the worktree";
     let start = rounds.start;
     // Read before the undo reverts them.
-    let left = uncommitted_only(&start.ws.tree, &shown.before, after).await;
-    let undone = undo(lane, start, &shown.before, &shown.description).await;
+    let left = uncommitted_only(&start.ws, &shown.before, after).await;
+    let undone = undo(start, &shown.before, &shown.description).await;
     let mut issues = || written.as_mut().map_or_default(std::mem::take);
     match (undone, left) {
         (Ok(()), Some(left)) => {
@@ -2485,23 +2475,23 @@ const UNREADABLE: &str = "the worktree's state could not be read (git failed)";
 /// clean removes it and the reset a staged one), as do ignored files
 /// (build caches, dependencies). What went, as `git status --porcelain`
 /// listed it; an error says why the round cannot be reviewed.
-async fn clean_tree(lane: &mut Lane, start: &FixStart) -> Result<Vec<String>, String> {
+async fn clean_tree(start: &FixStart) -> Result<Vec<String>, String> {
     let tree = &start.ws.tree;
-    let listed = uncommitted(tree).await?;
+    let listed = uncommitted(&start.ws).await?;
     if listed.is_empty() {
         return Ok(listed);
     }
-    let description = std::fs::read(tree.join(DESCRIPTION)).ok();
+    let description = read_tree_file(tree, DESCRIPTION).ok();
     let reset = vec![
         "reset".to_owned(),
         "--hard".to_owned(),
         "--quiet".to_owned(),
     ];
-    let mut failed = git_ops(lane, start, cleaning(reset)).await;
+    let mut failed = git_ops(start, cleaning(reset)).await;
     if let Err(e) = write_description(tree, description.as_deref()) {
         failed.push(e);
     } else {
-        let left = uncommitted(tree).await?;
+        let left = uncommitted(&start.ws).await?;
         if left.is_empty() {
             return Ok(listed);
         }
@@ -2513,12 +2503,13 @@ async fn clean_tree(lane: &mut Lane, start: &FixStart) -> Result<Vec<String>, St
     ))
 }
 
-/// What `git status --porcelain` lists in `tree` besides the fixer's
-/// description: uncommitted changes and untracked files that are not
-/// ignored. [`UNREADABLE`] when git cannot say.
-async fn uncommitted(tree: &Path) -> Result<Vec<String>, String> {
-    let tree = tree.to_owned();
-    let (rc, out) = crate::child::spawn_blocking(move || Unheld::Status.run(&tree, 60))
+/// What `git status --porcelain` lists in `ws`'s job repo (asked in its
+/// jail) besides the fixer's description: uncommitted changes and
+/// untracked files that are not ignored. [`UNREADABLE`] when git cannot
+/// say.
+async fn uncommitted(ws: &Workspace) -> Result<Vec<String>, String> {
+    let repo = ws.job_repo();
+    let (rc, out) = crate::child::spawn_blocking(move || repo.status(60))
         .await
         .unwrap_or((127, String::new()));
     if rc != 0 {
@@ -2535,7 +2526,7 @@ async fn uncommitted(tree: &Path) -> Result<Vec<String>, String> {
 /// and [`undo`] reverts the rest. `None` when it changed more, or git
 /// cannot say.
 async fn uncommitted_only(
-    tree: &Path,
+    ws: &Workspace,
     before: &TreeState,
     after: &TreeState,
 ) -> Option<Vec<String>> {
@@ -2544,7 +2535,7 @@ async fn uncommitted_only(
     if !kept {
         return None;
     }
-    uncommitted(tree).await.ok()
+    uncommitted(ws).await.ok()
 }
 
 /// The lines of `git status --porcelain` output but the description's
@@ -2591,27 +2582,36 @@ fn cleaned_note(cleaned: &[String]) -> String {
     parts.join("; ")
 }
 
-/// Run the git commands `ops` in `start`'s tree, every one of them, under
-/// the clone's permit: what failed, each with the first line git said.
-async fn git_ops(lane: &mut Lane, start: &FixStart, ops: Vec<Vec<String>>) -> Vec<String> {
-    let permit = match lane.lock_clone(start.repo.id).await {
-        Ok(permit) => permit,
-        Err(e) => return vec![format!("locking the clone: {e}")],
-    };
-    let at = start.ws.tree.clone();
-    let failed = permit
-        .blocking(move |hold| {
-            let failed = ops.iter().filter_map(|op| {
-                let args: Vec<&str> = op.iter().map(String::as_str).collect();
-                let (rc, out) = hold.git_in(&at, &args, 60);
-                let said = out.lines().find(|line| !line.trim().is_empty());
-                let what = args.first().copied().unwrap_or_default();
-                (rc != 0).then(|| format!("{what} failed: {}", said.unwrap_or_default()))
-            });
-            failed.collect()
-        })
-        .await;
-    failed.unwrap_or_else(|e| vec![e.to_string()])
+/// Run the git commands `ops` in `start`'s job repo, every one of them,
+/// in its jail ([`crate::clones::JobRepo::change`]): what failed, each
+/// with the first line git said. The repo is the worker's, not the
+/// clone's, so no permit is needed: nothing here reaches a clone.
+async fn git_ops(start: &FixStart, ops: Vec<Vec<String>>) -> Vec<String> {
+    let repo = start.ws.job_repo();
+    crate::child::spawn_blocking(move || {
+        let failed = ops.iter().filter_map(|op| {
+            let args: Vec<&str> = op.iter().map(String::as_str).collect();
+            let (rc, out) = repo.change(&args, 60);
+            let said = out.lines().find(|line| !line.trim().is_empty());
+            let what = args.first().copied().unwrap_or_default();
+            (rc != 0).then(|| format!("{what} failed: {}", said.unwrap_or_default()))
+        });
+        failed.collect()
+    })
+    .await
+    .unwrap_or_else(|e| vec![e.to_string()])
+}
+
+/// The worker's file `name` in its tree `tree`, read beneath the
+/// workspace root without following a symlink (`crate::worker_files`).
+fn read_tree_file(tree: &Path, name: &str) -> std::io::Result<Vec<u8>> {
+    crate::worker_files::read(tree.parent().unwrap_or(tree), &tree.join(name))
+}
+
+/// Write `bytes` to the file `name` in the tree `tree`, never through a
+/// symlink (`crate::worker_files`).
+fn write_tree_file(tree: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    crate::worker_files::write(tree.parent().unwrap_or(tree), &tree.join(name), bytes)
 }
 
 /// Write the fixer's `description` back into `tree`, unless there was none.
@@ -2619,7 +2619,7 @@ fn write_description(tree: &Path, description: Option<&[u8]>) -> Result<(), Stri
     let Some(description) = description else {
         return Ok(());
     };
-    std::fs::write(tree.join(DESCRIPTION), description)
+    write_tree_file(tree, DESCRIPTION, description)
         .map_err(|e| format!("restoring {DESCRIPTION}: {e}"))
 }
 
@@ -2633,29 +2633,19 @@ fn write_description(tree: &Path, description: Option<&[u8]>) -> Result<(), Stri
 /// fixer may work on a branch of its own, and what ships is the commit),
 /// delete the
 /// untracked files that are not ignored, and do the same in every
-/// checked-out submodule ([`cleaning`]), all under the clone's permit,
-/// then write the fixer's `description` back (the checkout removes it when
-/// it was committed or staged). Ignored files stay. Undone or not is
-/// judged by the tree ([`unrestored`]) once the description is back; an
-/// error says what git could not do and what is still not back.
-async fn undo(
-    lane: &mut Lane,
-    start: &FixStart,
-    before: &TreeState,
-    description: &[u8],
-) -> Result<(), String> {
+/// checked-out submodule ([`cleaning`]), all in the job repo's jail
+/// ([`git_ops`]), then write the fixer's `description` back (the
+/// checkout removes it when it was committed or staged). Ignored files
+/// stay. Undone or not is judged by the tree ([`unrestored`]) once the
+/// description is back; an error says what git could not do and what is
+/// still not back.
+async fn undo(start: &FixStart, before: &TreeState, description: &[u8]) -> Result<(), String> {
     let tree = &start.ws.tree;
-    if let Ok(permit) = lane.lock_clone(start.repo.id).await {
-        let at = tree.clone();
-        let _ = permit
-            .blocking(move |hold| {
-                for op in ["rebase", "cherry-pick", "merge", "am"] {
-                    // Nothing in progress is fine.
-                    let _ = hold.git_in(&at, &[op, "--abort"], 60);
-                }
-            })
-            .await;
-    }
+    let aborts = ["rebase", "cherry-pick", "merge", "am"]
+        .map(|op| vec![op.to_owned(), "--abort".to_owned()])
+        .to_vec();
+    // Nothing in progress is fine: what they say is not read.
+    let _ = git_ops(start, aborts).await;
     remove_reports(tree);
     let head = before.head.clone().ok_or("no commit to go back to")?;
     let mut checkout = vec!["checkout".to_owned(), "--force".to_owned()];
@@ -2667,13 +2657,13 @@ async fn undo(
         None => checkout.push("--detach".to_owned()),
     }
     checkout.push(head);
-    let mut failed = git_ops(lane, start, cleaning(checkout)).await;
+    let mut failed = git_ops(start, cleaning(checkout)).await;
     let description = before.description.as_ref().map(|_| description);
     write_description(tree, description).map_err(|e| {
         failed.push(e);
         failed.join("; ")
     })?;
-    let Some(left) = unrestored(before, &tree_state(tree).await) else {
+    let Some(left) = unrestored(before, &tree_state(&start.ws).await) else {
         return Ok(());
     };
     failed.push(left);
@@ -2737,7 +2727,7 @@ async fn answer_review(
         Some(hold) => format!("{}\n\n{prompt}", released(hold)),
         None => prompt,
     };
-    let _ = std::fs::remove_file(start.ws.root.join(ANSWERS_FILE));
+    let _ = crate::worker_files::remove_beside(&start.ws.root.join(ANSWERS_FILE));
     rounds
         .backend
         .run(
@@ -2809,20 +2799,24 @@ impl TreeState {
     }
 }
 
-pub(super) async fn tree_state(tree: &Path) -> TreeState {
-    let tree: PathBuf = tree.to_owned();
+/// What `ws`'s job repo is like now, asked of git in its jail
+/// ([`crate::clones::JobRepo`]): the worker's word, for telling a
+/// reviewer's or a curator's changes from the tree it was shown, never
+/// for what ships.
+pub(super) async fn tree_state(ws: &Workspace) -> TreeState {
+    let (repo, tree) = (ws.job_repo(), ws.tree.clone());
     crate::child::spawn_blocking(move || {
         let ok = |(rc, out): (i32, String)| (rc == 0).then(|| out.trim().to_owned());
         TreeState {
-            head: ok(Unheld::Commit { rev: "HEAD" }.run(&tree, 30)),
-            branch: ok(Unheld::HeadRef.run(&tree, 30)),
+            head: repo.head(30),
+            branch: ok(repo.head_ref(30)),
             // Only the end is trimmed: a porcelain line's first column is
             // its index state, a blank for an unstaged edit (` M path`).
             status: {
-                let (rc, out) = Unheld::Status.run(&tree, 60);
+                let (rc, out) = repo.status(60);
                 (rc == 0).then(|| out.trim_end().to_owned())
             },
-            description: std::fs::read(tree.join("PR-DESCRIPTION.md"))
+            description: read_tree_file(&tree, DESCRIPTION)
                 .ok()
                 .map(|bytes| Sha256::digest(bytes).to_vec()),
         }
@@ -2843,7 +2837,8 @@ pub(super) async fn tree_state(tree: &Path) -> TreeState {
 /// taken as blocking (a slip in severity must not let a defect ship), and
 /// anything else is counted and dropped, never taking the others with it.
 pub(super) fn parse_review(out: &Path) -> Result<(Vec<ReportedIssue>, usize), String> {
-    let bytes = std::fs::read(out).map_err(|e| format!("no review file: {e}"))?;
+    let bytes =
+        crate::worker_files::read_beside(out).map_err(|e| format!("no review file: {e}"))?;
     let entries: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
         .map_err(|e| format!("the review file is not an array: {e}"))?;
     let total = entries.len();
@@ -2922,7 +2917,9 @@ pub(super) fn parse_verdicts<J: Judged>(
     path: &Path,
     earlier: &[J],
 ) -> Result<Vec<Verdict>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("no verdict file: {e}"))?;
+    let text = crate::worker_files::read_beside(path)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+        .map_err(|e| format!("no verdict file: {e}"))?;
     let entries: Vec<serde_json::Value> =
         serde_json::from_str(&text).map_err(|e| format!("unparseable verdict file: {e}"))?;
     let mut named: HashSet<i64> = HashSet::new();
@@ -2971,7 +2968,8 @@ const ANSWER_CAP_CHARS: usize = 2000;
 /// sent is for [`sent_answers`] to check. `Err` when the file is not a JSON
 /// array.
 fn parse_answers(path: &Path) -> Result<Vec<(i64, IssueAnswer)>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("no answers file: {e}"))?;
+    let bytes =
+        crate::worker_files::read_beside(path).map_err(|e| format!("no answers file: {e}"))?;
     let entries: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
         .map_err(|e| format!("the answers file is not an array: {e}"))?;
     let text = |entry: &serde_json::Value, key: &str| {

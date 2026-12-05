@@ -508,16 +508,17 @@ after any of them it can never usefully be continued:
   attempt's row stays as it ended.
 - **Working directory gone.** Every kind runs in its chain's own
   workspace, `<work_root>/jobs/<origin_id>/`, and the transcript is full
-  of absolute paths into it — `tree/`, the git worktree of the repo's
-  clone, and `session/`, the transcript itself. A checkpoint is only
-  resumable while all three of these still hold: `tree/` is there, its
-  session file lies inside the chain's `session/`, and the row records
-  the commit the tree was pinned to. Failing any of them is permanent —
-  a row from before per-chain workspaces fails by construction, its
-  transcript and tree being in the old layout and its row carrying no
-  pinned commit — so selection gives the checkpoint up when it reaches
-  it (the work item drops its pointer; the row stays as it ended) and
-  moves on to the next candidate the same cycle.
+  of absolute paths into it — `tree/`, the chain's own git repository,
+  and `session/`, the transcript itself. A checkpoint is only
+  resumable while all three of these still hold: `tree/` is there (and
+  is such a repository, not a worktree of the clone as trees were
+  before), its session file lies inside the chain's `session/`, and the
+  row records the commit the tree was pinned to. Failing any of them is
+  permanent — a row from before per-chain workspaces fails by
+  construction, its transcript and tree being in the old layout and its
+  row carrying no pinned commit — so selection gives the checkpoint up
+  when it reaches it (the work item drops its pointer; the row stays as
+  it ended) and moves on to the next candidate the same cycle.
 - **Finding moved on.** A finding's work exists only while the finding
   is in that kind's tier (fix: `queued`/`fixing`, recheck: `rechecking`,
   engage: `pr_open`, harvest: `merged`/`closed` and not yet harvested).
@@ -1491,6 +1492,34 @@ Upgrading to the worker sandbox: install bubblewrap (0.11 or later),
 allow unprivileged user namespaces, and name exact models in
 `config.json` (§ Configuration: `models`) before you restart the daemon.
 
+Upgrading to job repositories (each chain's `tree/` its own git
+repository instead of a worktree of the clone): a checkpoint whose tree
+is still a worktree — every chain suspended, held or kept to publish by
+the daemon before this version — is given up when selection reaches it
+(event `resume <kind> <repo>: job N given up, its tree … is a worktree of
+the clone, from before job repos`). Its uncommitted and unpushed work and
+its transcript's context are lost; the work item starts afresh, with a
+new tree, as after any other give-up of a checkpoint. It counts as no
+failure of the work item (no failure streak, no hold), for findings and
+repo-level kinds alike. Nothing already pushed or opened as a PR is
+affected. To lose
+nothing, let the checkpoints finish (or publish) before you deploy. To see
+which they are, with the daemon stopped:
+
+```sh
+sqlite3 -readonly data/hunter.db "
+  SELECT 'finding', fw.finding_id, fw.kind, j.id, j.state
+    FROM finding_work fw JOIN jobs j ON j.id = fw.checkpoint_job_id
+  UNION ALL
+  SELECT 'repo', rw.repo_id, rw.kind, j.id, j.state
+    FROM repo_work rw JOIN jobs j ON j.id = rw.checkpoint_job_id;"
+for t in data/jobs/*/tree; do [ -f "$t/.git" ] && echo "$t"; done
+```
+
+The first lists every checkpoint (work item, id, kind, job, state); the
+second every chain tree that is still a worktree (`jobs/<origin>/`, the
+chain's first job). Trees of finished chains go with the sweep as before.
+
 Upgrading across migration 022 (`verdict_anchors`): suppressions that
 existed before it have no anchor and stay unconditional until a new verdict
 replaces them. To anchor them, insert `verdict_anchors` rows only after the
@@ -1540,9 +1569,23 @@ namespace: its lifetime is its cgroup's, as above. What it sees:
   `jobs/<id>/tmp/`, made empty for each run and removed when the run
   ends, however it ends, and with the tree (no symlink in it followed); its
   own files of `<workRoot>/out/` and no other (moved into
-  `jobs/<id>/out/` for the run and back after it); the clone's
-  `target/` (or the `CARGO_TARGET_DIR` you exported); and the clone's
-  `.git`, which its worktree commits into.
+  `jobs/<id>/out/` for the run and back after it); and the clone's
+  `target/` (or the `CARGO_TARGET_DIR` you exported). The tree is the
+  chain's own git repository, `.git` and all: it borrows the clone's
+  objects, which the worker sees read-only, and has none of the clone's
+  refs, config or hooks; its `origin` is the clone's upstream URL, with
+  none of your credentials to push or fetch a private one with. Nothing
+  else of the clone's `.git` is there.
+- the daemon runs no git of its own in a worker's repository, whose
+  config and hooks are the worker's: what the worker committed is
+  fetched into the clone (the repository serving it from a jail with no
+  network and nothing else of yours) and read and pushed from there, and
+  what only its work tree knows (its status, a reviewer's changes to
+  undo) is asked of git in that same jail. Every file the daemon reads
+  or writes in the workspace (reports, review outputs, its own markers)
+  is opened without following a symlink anywhere below the workspace,
+  and only as a regular file, so a worker cannot have it post or
+  overwrite a file of yours through a link.
 - `$HOME`, at your home's path, is not your home but the repo's home
   layer `<workRoot>/homes/repo-<id>/home`: empty at first, and what a
   worker writes there stays for the repo's next worker, and only its.
