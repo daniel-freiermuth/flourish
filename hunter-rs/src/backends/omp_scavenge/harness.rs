@@ -49,12 +49,26 @@ use crate::workspace::Workspace;
 /// Typed so that a change to omp's schema is an error rather than a
 /// silent zero: a meter that reads a renamed or restringified usage
 /// field as 0 keeps counting calls at no cost, which disarms the cap and
-/// records the run as free. Unknown fields are ignored; records without
-/// a `message` (session headers, model changes, …) are not calls.
+/// records the run as free. Unknown fields are ignored; records with
+/// neither a `message` nor a `usage` (session headers, model changes, …)
+/// are not calls.
+///
+/// A call is one of two records. The conversation's own turns are
+/// assistant `message`s with their `usage`. omp's side calls -- the
+/// effort judgment of `auto` thinking (`purpose: "auto-thinking"`), the
+/// title fork, a remote compaction, a cache warm, a task's completion
+/// probe, a judge batch, and so on -- write no message but a
+/// `{"type":"model_usage","purpose":…,"usage":{…}}` record with the same
+/// usage fields at the top level, and they are spend like any turn
+/// (measured: 9 464 such records in the operator's omp 18-19
+/// transcripts, subagents' included, every one with `input`, `output`
+/// and `cacheWrite`; no other record carries usage outside a message).
 #[derive(Deserialize)]
 struct LedgerRecord {
     #[serde(default)]
     message: Option<LedgerMessage>,
+    #[serde(default)]
+    usage: Option<LedgerUsage>,
 }
 
 /// Only an assistant message is a call; every other role is skipped
@@ -82,12 +96,13 @@ struct LedgerUsage {
 }
 
 /// Sum "new" tokens (input + output + cacheWrite) and call count from a
-/// session JSONL file.
+/// session JSONL file: every assistant message's usage and every side
+/// call's (`model_usage`, [`LedgerRecord`]).
 ///
 /// The one thing tolerated is a torn final line — omp is mid-write and
 /// the newline has not landed yet. Everything else is an error: a file
 /// that cannot be opened or read, a line that is not JSON anywhere
-/// before the end, or an assistant usage record missing a token field.
+/// before the end, or a usage record missing a token field.
 /// Reporting 0 for any of those would tell the cap watchdog the worker
 /// is spending nothing.
 pub fn ledger_usage(session_file: &Path) -> anyhow::Result<(i64, i64)> {
@@ -118,7 +133,11 @@ pub fn ledger_usage(session_file: &Path) -> anyhow::Result<(i64, i64)> {
                     .with_context(|| format!("ledger {} line {lineno}", session_file.display()));
             }
         };
-        if let Some(LedgerMessage::Assistant { usage: Some(u) }) = rec.message {
+        let usage = match rec.message {
+            Some(LedgerMessage::Assistant { usage }) => usage,
+            _ => rec.usage,
+        };
+        if let Some(u) = usage {
             calls += 1;
             tokens += u.input + u.output + u.cache_write;
         }
@@ -353,13 +372,202 @@ fn resume_unavailable(session_file: &Path, why: &str) -> RunResult {
 /// the key it presents there: the daemon's auth gateway and one run's
 /// token ([`super::gateway::ClientToken::worker_auth`]).
 pub struct WorkerAuth<'a> {
-    /// The variable naming the provider's endpoint (`ANTHROPIC_BASE_URL`).
-    pub base_url_env: &'static str,
-    pub base_url: String,
-    /// Passed as `--api-key`, never through the environment: omp prefers
-    /// a stored login over an environment key, and a runtime flag over
-    /// both.
-    pub api_key: &'a str,
+    /// The worker's omp `models.yml`: the provider's models through the
+    /// gateway, the key read from the variable `key_env`. Shown
+    /// read-only in the run's omp agent directory ([`agent_dir_of`]).
+    pub models_yml: String,
+    /// The variable that carries `key`, named in `models_yml`.
+    pub key_env: &'static str,
+    /// In the worker's environment only, never on its command line
+    /// (`/proc/<pid>/cmdline` is every user's to read).
+    pub key: &'a str,
+    /// A variable naming the gateway as the provider's endpoint, and its
+    /// value: `ANTHROPIC_BASE_URL` for Anthropic, none for the others.
+    pub base_url_env: Option<(&'static str, String)>,
+}
+
+/// The omp settings every worker runs with (`worker-config.yml`, module
+/// docs there); the run's model roles are added to them
+/// ([`worker_config`]) and the whole is passed as `--config`.
+pub const WORKER_CONFIG: &str = include_str!("worker-config.yml");
+
+/// omp 19.4.2's chat model roles a worker runs on its job's model: the
+/// conversation, its subagents (`task`), planning, review (`advisor`),
+/// image reading (`vision`) and the `slow` role.
+const MAIN_ROLES: &[&str] = &["default", "slow", "vision", "plan", "task", "advisor"];
+
+/// omp 19.4.2's roles for lightweight work, on `models.smol` (the job's
+/// model without one): commit messages, titles (`tiny`), memory
+/// condensation, and `judge`, which also takes a chat model and decides
+/// `auto` thinking's effort per turn.
+const SMOL_ROLES: &[&str] = &["smol", "commit", "tiny", "memory", "judge"];
+
+/// omp 19.4.2's model-kind roles, which need a model of their own kind
+/// (image generation, search, speech in and out): pinned to `null`, the
+/// overlay's tombstone, so a repo's config cannot name one and omp's own
+/// default applies.
+const KIND_ROLES: &[&str] = &["image", "web", "speech", "dictation"];
+
+/// The worker's `--config`: [`WORKER_CONFIG`] and every role of omp's
+/// `modelRoles` pinned, `model` the job's and `smol` the lightweight one
+/// (`models.smol`, else `model`). Pinned because the overlay outranks the
+/// repo's `.omp/config.yml` and the home layer's `config.yml`, either of
+/// which could otherwise send the worker's subagents (`task`), its
+/// effort judgment (`judge`) or any other role to a model hunter did not
+/// choose -- measured against omp 19.4.2 (`omp config get modelRoles`):
+/// a project `modelRoles.task` shows through without the pins and not
+/// with them. A role without a model is `null`: omp's default, not the
+/// repo's. A custom role a repo's config names stays the repo's.
+pub fn worker_config(model: Option<&str>, smol: Option<&str>) -> String {
+    let quoted = |m: Option<&str>| {
+        m.map_or_else(
+            || "null".to_owned(),
+            |m| serde_json::Value::from(m).to_string(),
+        )
+    };
+    let smol = smol.or(model);
+    let mut config = WORKER_CONFIG.to_owned();
+    config.push_str("\n# Added per run (harness::worker_config).\nmodelRoles:\n");
+    for (roles, value) in [
+        (MAIN_ROLES, quoted(model)),
+        (SMOL_ROLES, quoted(smol)),
+        (KIND_ROLES, quoted(None)),
+    ] {
+        for role in roles {
+            use std::fmt::Write as _;
+            let _ = writeln!(config, "  {role}: {value}");
+        }
+    }
+    config
+}
+
+/// Variables that override what the worker's config pins, each pinned to
+/// the same value, since omp fills an unset one from a `.env` (see the
+/// pins in [`run_worker`]): a setting bound to a variable (omp 19.4.2's
+/// `register({ env })`) takes the variable over every config layer.
+/// `PI_AUTO_QA` is `dev.autoqa`'s; `"0"`, like any non-empty value but a
+/// truthy one, reads as false (measured: `.env` `PI_AUTO_QA=1` turned
+/// `dev.autoqa` on through the `--config` overlay, pinned to `0` it
+/// stayed off; a `.env` `OMP_AUTO_QA` is its twin and loses the same
+/// way). No other setting [`WORKER_CONFIG`] pins is bound to one.
+pub const SETTING_ENV_PINS: &[(&str, &str)] = &[("PI_AUTO_QA", "0")];
+
+/// In the work root: the daemon's copies of the files a worker's omp is
+/// shown read-only ([`worker_file`]), outside everything a sandbox shows
+/// writable, so no worker can change what the next one is handed.
+const WORKER_OMP_DIR: &str = "worker-omp";
+
+/// Where a worker sees its `--config`: a fixed path on the sandbox's own
+/// `/run`, not the work root's, which may lie under `$HOME`.
+const CONFIG_IN_SANDBOX: &str = "/run/hunter/omp-config.yml";
+
+/// omp's config root under `$HOME` (`PI_CONFIG_DIR`): its native modules
+/// (`sandbox::CACHES`), logs and caches, in the repo's home layer.
+const CONFIG_ROOT: &str = ".omp";
+
+/// The run's omp agent directory (`PI_CODING_AGENT_DIR`): where omp reads
+/// `models.yml`, `config.yml`, `AGENTS.md`, `RULES.md`, rules, agents,
+/// hooks and extensions from, and keeps `agent.db` -- one per session,
+/// `<chain root>/agent-<session dir>` (`agent-session` for the chain's
+/// own, `agent-review-<job>-<round>` for a reviewer's), not in the
+/// repo's persistent home layer: what one worker leaves there would be
+/// loaded by the repo's every later worker (measured against omp 19.4.2:
+/// `AGENTS.md`, `RULES.md`, `APPEND_SYSTEM.md`, a rule, an agent and an
+/// extension in the agent directory all reached the next run's prompt or
+/// ran; with the agent directory elsewhere, none of the same files in
+/// the home layer's `~/.omp/agent` did, nor `~/.claude`, `~/.codex` or
+/// `~/.gemini` there, even with a repo config enabling those sources).
+/// Directly in the chain root, which the sandbox shows at its own path
+/// and no worker can move (it is a mount point there), so only the
+/// directory itself is the worker's to tamper with ([`agent_dir`]).
+fn agent_dir_of(ws: &Workspace) -> PathBuf {
+    let session = ws
+        .session
+        .file_name()
+        .map_or_else(|| "session".into(), |n| n.to_string_lossy().into_owned());
+    ws.root.join(format!("agent-{session}"))
+}
+
+/// The run's agent directory ([`agent_dir_of`]), made ready: kept as it
+/// is for a resume, so the continued session finds the omp state it had;
+/// made empty for a cold run, so nothing an earlier run of the chain (a
+/// fixer before its reviewer, say) left there is loaded; and in either
+/// case a real directory -- whatever a worker put in its place (a file,
+/// a symlink to somewhere of the operator's) is removed as itself
+/// (`sandbox::remove_layer`, which follows no symlink).
+fn agent_dir(ws: &Workspace, resume: bool) -> io::Result<PathBuf> {
+    let dir = agent_dir_of(ws);
+    let real = fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir());
+    if !resume || !real {
+        crate::sandbox::remove_layer(&dir)?;
+    }
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// `<work_root>/worker-omp/<name>` with `content`, replaced atomically
+/// (every run rewrites it, and a sandbox started meanwhile must see a
+/// whole file); 0600 in a 0700 directory: it is the daemon's.
+fn worker_file(work_root: &Path, name: &str, content: &str) -> io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = work_root.join(WORKER_OMP_DIR);
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let path = dir.join(name);
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(content.as_bytes()))
+        .and_then(|()| fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.map(|()| path)
+}
+
+/// The worker's sandbox for `ws` and the bwrap command running omp in it,
+/// with its omp agent directory made ready ([`agent_dir`]) and omp's
+/// worker files shown read-only: the run's [`worker_config`] at
+/// [`CONFIG_IN_SANDBOX`], and with `auth` its `models.yml` in the agent
+/// directory, where the worker can neither change nor replace it.
+fn worker_sandbox(
+    cfg: &Config,
+    ws: &Workspace,
+    build_cache: &Path,
+    model: Option<&str>,
+    resume: bool,
+    auth: Option<&WorkerAuth<'_>>,
+) -> io::Result<(crate::sandbox::Sandbox, crate::child::Command, PathBuf)> {
+    let mut sandbox = crate::sandbox::Sandbox::for_worker(
+        &cfg.work_root,
+        ws,
+        build_cache,
+        &cfg.sandbox_extra_paths,
+        &cfg.omp_bin,
+    )?;
+    let agent = agent_dir(ws, resume)?;
+    let config = worker_file(
+        &cfg.work_root,
+        "config.yml",
+        &worker_config(model, cfg.model_smol.as_deref()),
+    )?;
+    sandbox.ro_file(&config, Path::new(CONFIG_IN_SANDBOX))?;
+    if let Some(auth) = auth {
+        let models = worker_file(&cfg.work_root, "models.yml", &auth.models_yml)?;
+        sandbox.ro_file(&models, &agent.join("models.yml"))?;
+    }
+    let cmd = sandbox.command()?;
+    Ok((sandbox, cmd, agent))
 }
 
 // ---------------------------------------------------------------------------
@@ -385,10 +593,14 @@ pub struct WorkerAuth<'a> {
 /// outright (`killed_reason = "resume-unavailable"`) rather than quietly
 /// downgraded to a cold run.
 ///
-/// `auth` routes the worker through the daemon's auth gateway: the
-/// endpoint variable is set and the token passed as `--api-key`. `None`
-/// leaves the worker on omp's own credentials (a provider with no gateway
-/// route).
+/// Every worker runs with [`worker_config`] for `model` (`--config`,
+/// read-only in its sandbox) and an omp agent directory of its session's
+/// own ([`agent_dir`]: kept for a resume, empty for a cold run). `auth`
+/// routes it through the daemon's auth gateway: omp's
+/// `models.yml` in its agent directory, read-only, sends the provider's
+/// models to the gateway, and the token is in the variable it names --
+/// never on the command line. `None` (tests only) gives the worker no
+/// credentials: its sandbox holds no login.
 ///
 /// `leash` is cut by the caller that stops waiting for this run: the
 /// worker is killed then, not left running for no one.
@@ -526,31 +738,23 @@ pub fn run_worker(
     // The worker runs in its sandbox (`crate::sandbox`), which this keeps
     // prepared -- its home layer claimed, its outputs staged -- until the
     // run is over: declared before the worker, so dropped after it.
-    let sandbox = match crate::sandbox::Sandbox::for_worker(
-        &cfg.work_root,
-        ws,
-        &build_cache,
-        &cfg.sandbox_extra_paths,
-        &cfg.omp_bin,
-    )
-    .and_then(|sandbox| sandbox.command().map(|cmd| (sandbox, cmd)))
-    {
-        Ok(made) => made,
-        Err(e) => {
-            return RunResult {
-                exit_code: Some(127),
-                killed_reason: None,
-                tokens_new: 0,
-                calls: 0,
-                session_file: None,
-                // No worker ran, as for the other failures before the spawn.
-                duration_s: 0.0,
-                stdout_tail: format!("spawn error: {e}"),
-                usage_delta: None,
-            };
-        }
-    };
-    let (_sandbox, mut cmd) = sandbox;
+    let (_sandbox, mut cmd, agent) =
+        match worker_sandbox(cfg, ws, &build_cache, model, resume_from.is_some(), auth) {
+            Ok(made) => made,
+            Err(e) => {
+                return RunResult {
+                    exit_code: Some(127),
+                    killed_reason: None,
+                    tokens_new: 0,
+                    calls: 0,
+                    session_file: None,
+                    // No worker ran, as for the other failures before the spawn.
+                    duration_s: 0.0,
+                    stdout_tail: format!("spawn error: {e}"),
+                    usage_delta: None,
+                };
+            }
+        };
     // A daemon killed outright stops the spender at least: bwrap, and
     // with it omp, gets SIGKILL. This thread spawns it and returns only
     // after waiting for it (every way out of the loop below ends with
@@ -561,6 +765,7 @@ pub fn run_worker(
     cmd.die_with_spawner();
     cmd.arg("-p").arg(prompt);
     cmd.arg(format!("--session-dir={}", run_dir.display()));
+    cmd.arg(format!("--config={CONFIG_IN_SANDBOX}"));
     if let Some(sf) = resume_from {
         // Measured against omp v18.2.6 on 2026-09-24, because the obvious
         // reading of these two flags is that they conflict and they do
@@ -595,25 +800,76 @@ pub fn run_worker(
     if let Some(smol) = &cfg.model_smol {
         cmd.arg(format!("--smol={smol}"));
     }
-    if let Some(auth) = auth {
-        cmd.arg("--api-key").arg(auth.api_key);
-    }
 
-    // Build a minimal env so the worker doesn't inherit the full daemon env
-    // (especially ANTHROPIC_ API keys/tokens). The gateway's endpoint is
-    // the one provider variable a worker gets, and only through `auth`.
-    // `HOME` and the temporary directory are the sandbox's, set inside
-    // it; there is no ssh agent and no runtime directory to name.
+    // Build a minimal env: the allowlist below and hunter's own variables,
+    // nothing else of the daemon's. In particular no `OMP_*`: the
+    // daemon's `OMP_AUTH_BROKER_URL`/`_TOKEN` would make the worker's omp
+    // a client of the operator's broker, whose snapshot holds every login
+    // -- around the run's gateway token -- and the provider keys
+    // (`ANTHROPIC_*`, ...) the same. The gateway's endpoint and the run's
+    // token are the provider variables a worker gets, and only through
+    // `auth`. `HOME` and the temporary directory are the sandbox's, set
+    // inside it; there is no ssh agent and no runtime directory to name.
     let allowlist: &[&str] = &["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM"];
-    let allowed_prefixes: &[&str] = &["OMP_"];
     cmd.env_clear();
     for (k, v) in std::env::vars() {
-        if allowlist.contains(&k.as_str()) || allowed_prefixes.iter().any(|p| k.starts_with(p)) {
+        if allowlist.contains(&k.as_str()) {
             cmd.env(&k, &v);
         }
     }
+    // Where omp reads its settings and `models.yml`, each pinned to what
+    // the sandbox shows. omp fills every variable that is unset or empty
+    // from `.env` files -- the tree's (the repo's own), and `~/.env` and
+    // `~/.omp/.env` in the repo's home layer (any earlier worker's), and
+    // `.env` in the agent directory -- where an `OMP_*` key stands for its
+    // `PI_*` twin; a set variable is never overridden. Measured against omp
+    // 19.4.2 (`omp config path`, `omp models`): a `.env` setting
+    // `PI_CODING_AGENT_DIR` or `OMP_CODING_AGENT_DIR` moved the agent
+    // directory and its `models.yml` with it, `PI_CONFIG_DIR`/
+    // `OMP_CONFIG_DIR` the config root, and `PI_CONFIG_FILES` added a
+    // settings overlay; pinned, none did. The profile is chosen before any
+    // `.env` is read (`OMP_PROFILE` in one changed nothing); pinned all the
+    // same. `XDG_*` never reaches a worker, and from a `.env` did not move
+    // the agent directory.
+    //
+    // `OMP_AUTH_BROKER_URL` cannot be pinned away: an empty value is one
+    // a `.env` fills, and any other turns broker mode on (measured: `" "`,
+    // `none`, `0`, `false` each made omp wait for a broker at that "URL").
+    // A `.env` naming a broker reaches none of the operator's logins: no
+    // broker token is anywhere a worker sees (the operator's
+    // `~/.omp/auth-broker.token` is not shown, and no variable carries
+    // it), and without one omp refuses to start, before any connection
+    // (measured: `.env` `OMP_AUTH_BROKER_URL` at a listener, zero
+    // connections, "no bearer token is available"). The repo's own broker
+    // and token would only lend the worker the repo author's logins.
+    cmd.env("PI_CODING_AGENT_DIR", &agent);
+    cmd.env("PI_CONFIG_DIR", CONFIG_ROOT);
+    cmd.env("PI_CONFIG_FILES", CONFIG_IN_SANDBOX);
+    cmd.env("OMP_PROFILE", "default");
+    // What the worker's config pins, where a variable would override it
+    // ([`SETTING_ENV_PINS`], and the role variables omp applies over
+    // every config layer: `PI_SMOL_MODEL`, `PI_SLOW_MODEL`,
+    // `PI_PLAN_MODEL`). A role without a model has no value to pin; its
+    // `null` in the config is omp's default, which a `.env` variable could
+    // still set.
+    for (key, value) in SETTING_ENV_PINS {
+        cmd.env(key, value);
+    }
+    let smol = cfg.model_smol.as_deref().or(model);
+    for (key, value) in [
+        ("PI_SMOL_MODEL", smol),
+        ("PI_SLOW_MODEL", model),
+        ("PI_PLAN_MODEL", model),
+    ] {
+        if let Some(value) = value {
+            cmd.env(key, value);
+        }
+    }
     if let Some(auth) = auth {
-        cmd.env(auth.base_url_env, &auth.base_url);
+        if let Some((var, url)) = &auth.base_url_env {
+            cmd.env(var, url);
+        }
+        cmd.env(auth.key_env, auth.key);
     }
     cmd.env("CARGO_TARGET_DIR", &build_cache);
     // Explicitly null, never inherited: omp reads a piped stdin as extra

@@ -12,17 +12,27 @@
 //! 10 s and refuses a token that is gone with a 401 on its next request,
 //! so a token is good for its own run and never past its job.
 //!
-//! A worker reaches the gateway through `ANTHROPIC_BASE_URL` and the omp
-//! flag `--api-key <token>` (measured against omp 18.12.3). The flag is
-//! what makes it stick: omp prefers a runtime `--api-key` over a stored
-//! OAuth login, but a stored login over an `ANTHROPIC_API_KEY` in the
-//! environment, so the variable alone would quietly keep using the
-//! operator's credentials. A refused token fails the worker's calls; it
-//! does not fall back to the local login for the provider.
+//! A worker reaches the gateway through omp's `pi-native` transport: its
+//! agent directory's `models.yml` (written by the daemon, read-only in
+//! the sandbox; [`WORKER_MODELS`]) sends every model of the configured
+//! provider (`backend.llmProvider`: `anthropic`, `openai-codex` or
+//! `github-copilot`) to the gateway's URL and names the variable
+//! [`KEY_ENV`] as the key, and the token is that variable's value. So it
+//! is in the worker's environment only, never on its command line, which
+//! every user of the host can read in `/proc/<pid>/cmdline`. A
+//! `models.yml` key outranks a stored login (and the sandbox holds none:
+//! its home is the repo's layer), so the variable is not quietly passed
+//! over. For Anthropic `ANTHROPIC_BASE_URL` names the gateway as well,
+//! for any Anthropic request omp sends outside the provider's transport.
+//! A refused token fails the worker's calls; it does not fall back to a
+//! local login, of which the sandbox has none. The token is granted the
+//! configured provider's models only ([`AuthGateway::issue`]).
 //!
-//! Anthropic only. No route through the gateway has been verified for
-//! `openai-codex` or `github-copilot`, so for those the daemon runs
-//! neither child and their workers use the local login as before.
+//! The gateway forwards a pi-native request through omp's own provider
+//! logic with the broker's credential for that provider, so it serves
+//! every provider the broker holds a login for (measured against omp
+//! 19.4.2: `anthropic` and `github-copilot`, each a sandboxed worker
+//! call answered and metered, and refused once the token was withdrawn).
 //!
 //! When the broker or the gateway does not answer, no job that would run
 //! a worker starts: the scheduler holds it as it holds a job the budget
@@ -56,15 +66,31 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use super::harness::WorkerAuth;
+use super::provider::LlmProvider;
 use crate::backend::AUTH_UNAVAILABLE;
 use crate::config::Config;
 use crate::types::RunResult;
 
 /// The variable that points an Anthropic worker at the gateway.
-const BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
+const ANTHROPIC_BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
 
-/// The models a worker's token is granted: its provider's, all of them.
-const GRANT: &str = "anthropic/*";
+/// The variable that carries a worker's token, named as the key in its
+/// `models.yml` ([`WORKER_MODELS`]).
+pub const KEY_ENV: &str = "HUNTER_GATEWAY_TOKEN";
+
+/// A worker's omp `models.yml`, `{provider}` the configured provider's
+/// omp id and `{url}` the gateway's: every model of that provider through
+/// `omp auth-gateway` (`transport: pi-native`, its `POST /v1/pi/stream`),
+/// with the token in [`KEY_ENV`]. omp reads a provider's `apiKey` as the
+/// name of a variable first, and the literal text only when that is unset
+/// or empty; the harness always sets it.
+const WORKER_MODELS: &str = "\
+providers:
+  {provider}:
+    transport: pi-native
+    baseUrl: {url}
+    apiKey: {key_env}
+";
 
 /// How long a run waits for the gateway to admit its token. The gateway
 /// re-reads its clients file every 10 s, so twice that is a gateway that
@@ -98,6 +124,9 @@ const TAIL_LINES: usize = 20;
 /// The daemon's view of its auth gateway: where the broker and the
 /// gateway listen, and the clients file with every live run's token.
 pub struct AuthGateway {
+    /// The provider whose models a worker's token is granted
+    /// (`<provider>/*`) and its `models.yml` routes here.
+    provider: LlmProvider,
     broker_port: u16,
     gateway_port: u16,
     clients: PathBuf,
@@ -118,6 +147,7 @@ pub struct AuthGateway {
 impl AuthGateway {
     pub fn new(cfg: &Config) -> Self {
         Self {
+            provider: cfg.llm_provider,
             broker_port: cfg.auth_gateway.broker_port,
             gateway_port: cfg.auth_gateway.gateway_port,
             clients: Self::clients_file(&cfg.work_root),
@@ -186,12 +216,15 @@ impl AuthGateway {
     /// secrets, but nobody else has business reading who runs.
     fn write(&self, issued: &BTreeMap<String, String>) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
+        // Every run's token is granted its provider's models, all of
+        // them, and no other provider's.
+        let grant = format!("{}/*", self.provider.name());
         let clients: serde_json::Map<String, serde_json::Value> = issued
             .iter()
             .map(|(name, digest)| {
                 (
                     name.clone(),
-                    serde_json::json!({ "tokenSha256": digest, "models": [GRANT] }),
+                    serde_json::json!({ "tokenSha256": digest, "models": [grant] }),
                 )
             })
             .collect();
@@ -309,10 +342,17 @@ pub struct ClientToken {
 impl ClientToken {
     /// How a worker presents this token ([`super::harness::run_worker`]).
     pub fn worker_auth(&self) -> WorkerAuth<'_> {
+        let base_url = self.gateway.base_url();
+        let provider = self.gateway.provider;
         WorkerAuth {
-            base_url_env: BASE_URL_ENV,
-            base_url: self.gateway.base_url(),
-            api_key: &self.token,
+            models_yml: WORKER_MODELS
+                .replace("{provider}", provider.name())
+                .replace("{url}", &base_url)
+                .replace("{key_env}", KEY_ENV),
+            key_env: KEY_ENV,
+            key: &self.token,
+            base_url_env: (provider == LlmProvider::Anthropic)
+                .then_some((ANTHROPIC_BASE_URL_ENV, base_url)),
         }
     }
 

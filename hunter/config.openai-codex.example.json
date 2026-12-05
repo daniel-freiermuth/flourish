@@ -8,7 +8,8 @@
   "budget": { "deny5hAbove": 0.85, "staleAfterS": 300 },
   "serve": { "port": 8377 },
   "feedback": { "bots": [] },
-  "models": { "default": "gpt-5.6-sol", "smol": "gpt-5.6-luna", "hunt": null, "fix": null },
+  "models": { "default": "openai-codex/gpt-5.6-sol", "smol": "openai-codex/gpt-5.6-luna", "hunt": null, "fix": null },
   "backend": { "type": "omp-scavenge", "llmProvider": "openai-codex" },
+  "authGateway": { "brokerPort": 8765, "gatewayPort": 4000 },
   "sandbox": { "extraPaths": ["~/.local/share/uv"] }
 }

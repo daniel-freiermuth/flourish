@@ -46,10 +46,11 @@
 //!   An entry or an executable's file not shown is warned about at
 //!   startup ([`unshown_path_entries`], [`unshown_path_executables`]);
 //! - read-only: the daemon's ssh wrapper directory
-//!   (`child::install_ssh_wrapper`), and
+//!   (`child::install_ssh_wrapper`),
 //!   `~/.gitconfig`, which the daemon writes for each run
 //!   ([`worker_gitconfig`]): the operator's commit identity and no other
-//!   setting of theirs.
+//!   setting of theirs, and the files the caller adds
+//!   ([`Sandbox::ro_file`]: omp's worker config).
 //!
 //! **Home.** `$HOME` is `<work_root>/homes/repo-<id>/home` ([`home_layer`],
 //! keyed by the repo, whatever its clone's path): empty at first, and
@@ -66,8 +67,10 @@
 //! `credentials.toml`), only its `bin`, `registry`, `git` and advisory
 //! databases; of `~/.omp` only `natives/`, the native modules and
 //! grammars omp extracts on first start (a hundred megabytes a repo,
-//! otherwise), and no config, login or session. omp's own agent
-//! directory is the layer's `~/.omp`: its defaults, no operator settings.
+//! otherwise), and no config, login or session. omp's agent directory
+//! is not in the layer but in the chain's workspace, one per session
+//! (`backends::omp_scavenge::harness`): what one worker leaves there
+//! never reaches another chain's.
 //! Everything in the layer counts toward the repo's `repoCacheCapGiB`
 //! and goes with the clone's untracked files when over it
 //! (`workspace::sweep` step f).
@@ -339,7 +342,11 @@ const SYSTEM_DIRS: &[&str] = &["/usr", "/etc", "/opt"];
 /// tokens, the session's keyrings and browser profiles. Neither a `PATH`
 /// entry nor a `sandbox.extraPaths` entry inside one of these, or holding
 /// one, is shown ([`credential_overlap`]). `~/.omp` but its `natives/`
-/// (one of [`CACHES`]).
+/// (one of [`CACHES`]). What a worker's `~/.omp` holds besides is the
+/// repo's layer, never the operator's directory; the daemon's own omp
+/// settings and gateway `models.yml` ([`Sandbox::ro_file`]) are files it
+/// writes for the worker in `<work_root>/worker-omp/`, not the
+/// operator's, so no credential of theirs.
 pub const CREDENTIALS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -906,6 +913,10 @@ pub struct Sandbox {
     args: Args,
     /// The file the program resolves to, which the sandbox runs.
     program: PathBuf,
+    /// The repo's home layer and where the sandbox shows it, for
+    /// [`make_way`] of what [`Self::ro_file`] adds.
+    base: PathBuf,
+    home: PathBuf,
     _scratch: Scratch,
     _staged: Option<Staged>,
     _claim: Claim,
@@ -1027,10 +1038,24 @@ impl Sandbox {
         Ok(Self {
             args,
             program,
+            base,
+            home,
             _scratch: scratch,
             _staged: staged,
             _claim: claim,
         })
+    }
+
+    /// Show the daemon's file `src` read-only at `dest`, over whatever
+    /// is there, for every [`Self::command`] made after this. The file is
+    /// a mount point in the sandbox: the worker can neither change, remove
+    /// nor replace it. A `dest` that does not exist is made by bwrap, in
+    /// whatever writable directory shows there; one in the home layer is
+    /// made way for as every other destination is ([`make_way`]), so a
+    /// worker that moved its parent away breaks no later run.
+    pub fn ro_file(&mut self, src: &Path, dest: &Path) -> io::Result<()> {
+        self.args.bind("--ro-bind", src, dest);
+        make_way(&self.base, &self.home, dest)
     }
 
     /// The program, to run in this sandbox: a [`crate::child::Command`]

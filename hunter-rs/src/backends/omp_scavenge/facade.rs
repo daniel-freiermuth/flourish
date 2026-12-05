@@ -28,10 +28,10 @@ pub struct OmpScavengeBackend {
     /// `keep_fresh`'s `omp usage` subprocess seam.
     pub prober: Arc<dyn Prober>,
     /// The daemon's auth gateway, which every worker run reaches its
-    /// provider through with a token of its own; `None` leaves workers on
-    /// omp's local login (a provider with no gateway route, and tests that
-    /// are not about it). Daemon-side omp calls (`keep_fresh`'s probes)
-    /// never use it: they are the daemon's, not a worker's.
+    /// provider through with a token of its own (the daemon always has
+    /// one); `None` only in tests that are not about it, whose workers
+    /// then get no credentials. Daemon-side omp calls (`keep_fresh`'s
+    /// probes) never use it: they are the daemon's, not a worker's.
     pub gateway: Option<Arc<AuthGateway>>,
 }
 

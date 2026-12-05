@@ -411,8 +411,9 @@ Known limits of the gate:
 - A network that reaches the forge and provider only through a proxy
   never accepts a direct connection: set `network.gate: false` there.
 
-**Worker credentials.** With `backend.llmProvider: anthropic` no worker
-uses your stored login. The daemon runs `omp auth-broker serve` (the only
+**Worker credentials.** No worker uses your stored login, whichever
+`backend.llmProvider` you run. The daemon runs `omp auth-broker serve`
+(the only
 process that holds the OAuth refresh tokens) and `omp auth-gateway serve`
 in front of it as its own children, on the loopback ports
 `authGateway.brokerPort` and `authGateway.gatewayPort`; it restarts them
@@ -420,9 +421,19 @@ when they exit and stops them only after the job lane has finished its
 last worker. Every worker run gets a token of its own: 32 random bytes,
 whose SHA-256 the daemon lists in `<workRoot>/gateway/clients.json` (0600,
 emptied at every daemon start) for as long as the run lasts and removes
-when it ends, however it ends. The worker gets `ANTHROPIC_BASE_URL`
-pointing at the gateway and the token as `--api-key`; it keeps your omp
-profile otherwise. Before a picked job is dispatched (after the network
+when it ends, however it ends, and granted the configured provider's
+models (`<provider>/*`) only. The worker's omp gets a `models.yml`
+(read-only in its sandbox) that sends every model of that provider
+(`anthropic`, `openai-codex` or `github-copilot`) to the gateway with
+omp's `pi-native` transport and names the variable
+`HUNTER_GATEWAY_TOKEN` as its key; the token is that variable's value,
+in the worker's environment only, never on its command line (which every
+user of the host can read). An Anthropic worker also gets
+`ANTHROPIC_BASE_URL` pointing at the gateway. The broker serves the
+logins in your omp (`omp login <provider>`); the gateway forwards a
+worker's calls with the one for its provider, so a provider you are not
+logged in to fails every worker call. Before a picked job is
+dispatched (after the network
 gate), the cycle asks the broker and the gateway for their health; while
 either does not answer, the job is held like a budget denial: a `deny`
 event with the reason (`auth: broker on 127.0.0.1:8765 unreachable ...`),
@@ -434,9 +445,10 @@ started and the cycle is held the same way. A continuation that only
 publishes runs no worker and is not held. Workers never fall back to the
 local login. Inside a fix job, its reviewers, answers and curation are
 runs of their own: a token refused there ends that run as failed, as any
-other run that cannot start does. `openai-codex` and `github-copilot` have
-no verified route through the gateway yet: for them the daemon runs
-neither child and their workers use the local login as before.
+other run that cannot start does. Verified live (omp 19.4.2) for
+`anthropic` and `github-copilot`; `openai-codex` takes the same route
+(the gateway forwards every provider it holds a login for) but was not
+run against a Codex login.
 
 The broker and gateway count as up only while the daemon's own children
 run on their ports: a port another process holds (a second daemon with
@@ -1288,11 +1300,11 @@ quota source for one installation.
   daemon warns at startup about a name that looks short. `default`
   applies to all workers; `smol` is for lightweight helper tasks; `hunt`/
   `fix` override per job family; `null` inherits `default`. The pre-PR
-  reviewer runs with the `fix` model. With `backend.llmProvider:
-  anthropic` a model is required: `default`, or both `hunt` and `fix`.
-  Workers reach Anthropic through the auth gateway with `--api-key`,
-  which omp accepts only together with `--model`, so the daemon refuses
-  to load a config that leaves either family without one.
+  reviewer runs with the `fix` model. A model is required, whichever
+  the provider: `default`, or both `hunt` and `fix`. Workers have no
+  model settings of their own (§ Worker sandbox): `--model` is how they
+  are told theirs, so the daemon refuses to load a config that leaves
+  either family without one.
 - `review.maxRounds` (default 7) — how many times a finished fix is
   reviewed before it ships; issues still open after the last round hold
   the fix for you (§ Finding lifecycle). `0` ships unreviewed; a fix
@@ -1306,16 +1318,15 @@ quota source for one installation.
   Each reviewer and each answer gets its own `fix.maxWallS`; the loop as
   a whole is bounded by the rounds and the token grant, and a stopping
   daemon starts none of its runs.
-- `backend.llmProvider` selects the OMP quota source: `anthropic` (default),
-  `openai-codex`, or `github-copilot`. Only `anthropic` starts for now:
-  sandboxed workers have no omp login of their own and reach their
-  provider only through hunter's auth gateway, which serves Anthropic so
-  far; the daemon refuses the other two at startup until the gateway
-  serves them. It must match the provider selected
-  by `models`. The Copilot template uses provider-qualified model names
-  to avoid fuzzy matching a model from another provider. Authenticate
-  with `omp login github-copilot`; inspect quota with
-  `omp usage --provider github-copilot`.
+- `backend.llmProvider` selects the OMP quota source and the provider
+  workers reach through the auth gateway (**Worker credentials**):
+  `anthropic` (default), `openai-codex`, or `github-copilot`. It must
+  match the provider selected by `models`, and the models must be ones
+  that provider serves your account: the Codex and Copilot templates use
+  provider-qualified names so no model of another provider is matched,
+  and Copilot's list depends on your plan (`omp models github-copilot`).
+  Authenticate with `omp login github-copilot` (or `openai-codex`);
+  inspect quota with `omp usage --provider github-copilot`.
 - Copilot meters premium **requests**, while hunter's worker watchdog
   meters **tokens**. Monthly token capacity is an estimate from completed
   calendar-month spend; without history it uses the existing long-window
@@ -1526,8 +1537,10 @@ namespace: its lifetime is its cgroup's, as above. What it sees:
 
 - read-only: `/usr`, `/etc`, `/opt`, `/sys`, the `/bin` and `/lib*`
   links; its own `/proc` mount and a minimal `/dev`. `/run` is empty but
-  for the `resolv.conf` `/etc` links to, so `/run/user/<uid>` with your
-  session's ssh and gpg agents and bus is not there. `/sys/fs/cgroup`
+  for the `resolv.conf` `/etc` links to and hunter's omp settings
+  (`/run/hunter/omp-config.yml`, from `<workRoot>/worker-omp/`), so
+  `/run/user/<uid>` with your session's ssh and gpg agents and bus is
+  not there. `/sys/fs/cgroup`
   shows only the worker's own cgroup (`<unit>/<n>-bwrap`), read-write at
   its own path: a worker may make cgroups below it and move its own
   processes there, so hunter's own test suite
@@ -1626,16 +1639,49 @@ runs (config, hooks, refs), as it could before the sandbox; closing that
 is the change to standalone job repositories, in which the daemon runs no
 git in a worker's repository.
 
-omp runs with an agent directory of its own (`~/.omp` in the layer),
-not yours: your `config.yml`, `models.yml`, logins and sessions are not
-there. It runs on omp's defaults: no learned memories or skills, its
-default tools, and omp's default thinking level (high) rather than
-yours (until hunter ships a worker config of its own), which costs more
-tokens than `auto`. Model names must be exact (§ Configuration).
+omp runs with an agent directory of its own, not yours (your
+`config.yml`, `models.yml`, logins and sessions are not there), and not
+in the repo's home layer either: one per session, in the chain's
+workspace (`<workRoot>/jobs/<id>/agent-session`, and
+`agent-review-<job>-<round>` for a pre-PR reviewer). omp loads
+`AGENTS.md`, rules, agents and extensions from it, so it is made empty
+for every cold run and kept only for a resume of that session; what a
+worker leaves there never reaches the repo's next chain, and whatever a
+worker puts in its place (a symlink, say) is removed before the next
+run. It runs with hunter's committed worker settings
+(`hunter-rs/src/backends/omp_scavenge/worker-config.yml`, compiled into
+the daemon, handed as `--config` and read-only): thinking `auto` as you
+work (omp's own default is `high`, which costs more tokens), no
+`autoResume`, and no autolearn, memory, skills or tool-issue reports,
+so nothing a worker learns outlives its job. Every model role omp knows
+is pinned there too: `default`, `slow`, `vision`, `plan`, `task` (its
+subagents) and `advisor` to the job's model; `smol`, `commit`, `tiny`,
+`memory` and `judge` (which picks `auto` thinking's effort) to
+`models.smol`, else the job's model; `image`, `web`, `speech` and
+`dictation`, which need models of their own kind, to omp's default.
+Being an overlay, these settings win over the agent directory's
+`config.yml` and the repo's own `.omp/config.yml` (a repo may still add
+custom roles and set what hunter does not pin). Its tools are omp's
+defaults (read, bash, edit, eval, glob, grep, task, wait, todo,
+web_search, write; yours add `learn` and `manage_skill`). The model is
+whatever `models` names, passed as `--model`/`--smol`, so names must be
+exact (§ Configuration). With the auth gateway its `models.yml` is the
+daemon's too (**Worker credentials** above).
 
 Inside, `HOME` is the layer, `TMPDIR`/`TMP`/`TEMP` are `/tmp`,
 `SSH_AUTH_SOCK` and every `XDG_*` are gone, and
 `GIT_SSH_COMMAND` is `ssh -F /dev/null` (or the layer's own
 `~/.ssh/config`): in the user namespace root's files read as nobody's,
 and ssh refuses a system config it cannot trust.
+`PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `PI_CONFIG_FILES` and
+`OMP_PROFILE` are set to the sandbox's own, and so is every variable
+that would override a pinned setting (`PI_AUTO_QA=0`, and
+`PI_SMOL_MODEL`, `PI_SLOW_MODEL`, `PI_PLAN_MODEL` to their roles'
+models): omp fills unset variables from `.env` files (the repo's, and
+ones a worker leaves in its home layer), and those would otherwise move
+where it reads its settings and the gateway's `models.yml`, or turn a
+pinned setting back. Of the daemon's own environment a worker
+gets `PATH`, `USER`, `LOGNAME`, `LANG`, `LC_ALL` and `TERM` and nothing
+else, no `OMP_*` either: an `OMP_AUTH_BROKER_URL` and its token there
+would hand the worker your broker's logins.
 

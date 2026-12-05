@@ -35,7 +35,7 @@
 //! pass since startup, and an engage that met a PR the forge has ended and
 //! the database has not. The job lane itself never waits for the sync.
 //!
-//! For an Anthropic daemon, two more processes run beside the lanes: the
+//! Two more processes run beside the lanes: the
 //! `omp auth-broker` and `omp auth-gateway` every worker reaches its
 //! provider through, with a token of its own per run
 //! ([`crate::backends::omp_scavenge::gateway`]). They are the daemon's
@@ -121,7 +121,6 @@ use tokio::task::JoinHandle;
 
 use crate::activity::AdminStatus;
 use crate::backend::Backend;
-use crate::backends::omp_scavenge::LlmProvider;
 use crate::backends::omp_scavenge::gateway::{AuthGateway, AuthServices};
 use crate::config::Config;
 use crate::domain::JobState;
@@ -825,18 +824,6 @@ pub fn next_wake_ms(now_ms: i64, sleep_s: f64) -> i64 {
               startup contract"
 )]
 pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
-    // Sandboxed workers have no omp login of their own (`crate::sandbox`)
-    // and reach their provider only through the daemon's auth gateway,
-    // which today serves Anthropic alone. Refused before anything starts,
-    // rather than run workers that cannot authenticate.
-    anyhow::ensure!(
-        cfg.llm_provider == LlmProvider::Anthropic,
-        "backend.llmProvider {:?} is not supported yet: hunter runs every worker in a \
-         sandbox without your omp login, and sandboxed workers reach their provider only \
-         through hunter's auth gateway, which serves anthropic so far (other providers \
-         follow in the next release). Use \"anthropic\", or stay on the previous hunter",
-        cfg.llm_provider.name()
-    );
     // The lock first, then the store under it: the daemon's startup
     // token comes only with the lock, and the store holds the lock until
     // its last clone is gone. A second daemon on this work root stops
@@ -976,32 +963,26 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
         cfg.backend_type
     );
     // Workers reach their provider through the daemon's auth gateway, one
-    // token per run (`backends::omp_scavenge::gateway`). Anthropic only:
-    // the other providers have no gateway route yet and are refused at
-    // the top of this function. Started before the first cycle and stopped
-    // after the job lane's last one, so no worker outlives its gateway.
-    let (auth_gateway, auth_services) = match cfg.llm_provider {
-        LlmProvider::Anthropic => {
-            let gateway = Arc::new(AuthGateway::new(&cfg));
-            let (services, health) = {
-                let (cfg, gateway) = (cfg.clone(), gateway.clone());
-                let stopping = shutdown_rx.clone();
-                crate::child::spawn_blocking(move || {
-                    let services = AuthServices::start(&cfg, &gateway)?;
-                    let health = gateway.await_healthy(AUTH_STARTUP, || *stopping.borrow());
-                    anyhow::Ok((services, health))
-                })
-                .await??
-            };
-            match health {
-                None => tracing::info!("auth broker and gateway up"),
-                // Not fatal: the scheduler holds work until they answer.
-                Some(why) => tracing::warn!("{why}; jobs wait until it answers"),
-            }
-            (Some(gateway), Some(services))
-        }
-        LlmProvider::OpenAiCodex | LlmProvider::GitHubCopilot => (None, None),
+    // token per run (`backends::omp_scavenge::gateway`), whichever the
+    // provider: a sandboxed worker has no login of its own. Started
+    // before the first cycle and stopped after the job lane's last one,
+    // so no worker outlives its gateway.
+    let auth_gateway = Arc::new(AuthGateway::new(&cfg));
+    let (auth_services, health) = {
+        let (cfg, gateway) = (cfg.clone(), auth_gateway.clone());
+        let stopping = shutdown_rx.clone();
+        crate::child::spawn_blocking(move || {
+            let services = AuthServices::start(&cfg, &gateway)?;
+            let health = gateway.await_healthy(AUTH_STARTUP, || *stopping.borrow());
+            anyhow::Ok((services, health))
+        })
+        .await??
     };
+    match health {
+        None => tracing::info!("auth broker and gateway up"),
+        // Not fatal: the scheduler holds work until they answer.
+        Some(why) => tracing::warn!("{why}; jobs wait until it answers"),
+    }
     // The overdrive flag is the handle's, shared with the backend wrapper
     // that reads it on every decision.
     let scheduler = crate::server::SchedulerHandle::default();
@@ -1012,7 +993,7 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
             ledger: store.clone() as Arc<dyn crate::backend::SpendLedger>,
             agent_db: crate::backends::omp_scavenge::default_agent_db(),
             prober: Arc::new(crate::backend::CmdProber),
-            gateway: auth_gateway,
+            gateway: Some(auth_gateway),
         });
     let backend: Arc<dyn Backend> = Arc::new(crate::backend::OverdriveBackend::new(
         provider_backend,
@@ -1199,9 +1180,7 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
         }
     }
     // Only now that no worker runs: the last cycle's went through them.
-    if let Some(services) = auth_services {
-        let _ = crate::child::spawn_blocking(move || drop(services)).await;
-    }
+    let _ = crate::child::spawn_blocking(move || drop(auth_services)).await;
     signal_handle.abort();
     prober_handle.abort();
     // Only now: both lanes are done, so the UI has nothing left to report.
