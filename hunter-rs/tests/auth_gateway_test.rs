@@ -106,7 +106,8 @@ impl Fixture {
             &self.cfg.work_root,
             &self.dir.subdir("clone"),
             7,
-        );
+        )
+        .of_repo(1);
         std::fs::create_dir_all(&ws.tree).unwrap();
         backend
             .run(&ws, "prompt", Some(1_000_000), 30, JobClass::Hunt, None)

@@ -62,6 +62,22 @@ jobs:
         with:
           tool: cargo-nextest@0.9.115
 
+      # Every worker runs in a bwrap sandbox (src/sandbox.rs), the tests'
+      # included, and the daemon does not start without one. bwrap needs
+      # an unprivileged user namespace, which Ubuntu's AppArmor policy
+      # forbids by default.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --version
+          command -v setpriv
+          # Diagnostic: whether AppArmor confines bwrap (the profile that
+          # clears a sandboxed program's parent-death signal at its exec,
+          # src/sandbox.rs re-arms it with setpriv).
+          sudo aa-status 2>/dev/null | grep -i bwrap || echo "no AppArmor bwrap profile"
+
       # Every process the daemon starts runs in a cgroup of its own
       # (src/child.rs), the tests' children included, so the tests need a
       # cgroup they may manage, as the daemon does. The script `just test`
@@ -124,6 +140,13 @@ jobs:
       - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
           tool: cargo-nextest@0.9.115,cargo-llvm-cov@0.6.23
+
+      # As in the test job: the tests run workers in bwrap sandboxes.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Coverage
         # In a delegated cgroup, as the test job's (src/child.rs).

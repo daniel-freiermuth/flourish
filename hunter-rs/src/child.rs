@@ -61,9 +61,11 @@
 //! multiplexed over it, while `core.sshCommand` and an operator's own
 //! `GIT_SSH_COMMAND` keep choosing keys and options.
 //!
-//! No user namespace: children run as the operator, see root's files as
-//! root's, and ssh, signing and set-user-ID programs work as without
-//! hunter.
+//! No user namespace here: the daemon's own tools run as the operator,
+//! see root's files as root's, and ssh, signing and set-user-ID programs
+//! work as without hunter. A worker is different: it runs in bwrap's
+//! sandbox (`crate::sandbox`), a [`Command`] like any other, whose
+//! program is bwrap.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -834,6 +836,13 @@ pub fn install_ssh_wrapper(work_root: &Path) {
     }
 }
 
+/// The directory holding the ssh wrapper every process started finds
+/// first on its `PATH`, once [`install_ssh_wrapper`] has written it: the
+/// worker sandbox shows it read-only (`crate::sandbox`).
+pub fn ssh_wrapper_dir() -> Option<PathBuf> {
+    lock(&SSH_WRAPPER).clone()
+}
+
 /// [`install_ssh_wrapper`]'s work: the ssh it wraps, if there is one.
 fn write_ssh_wrapper(dir: &Path) -> io::Result<Option<PathBuf>> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -869,9 +878,14 @@ pub struct Command {
     /// Whether the environment was cleared ([`Self::env_clear`]): its
     /// `PATH` is then only the one it was given.
     cleared: bool,
-    /// Whether the program gets SIGTERM when its spawner ends
+    /// Whether the program gets a signal when its spawner ends
     /// ([`Self::die_with_spawner`]).
     dies_with_spawner: bool,
+    /// Whether the program starts with SIGTERM ignored
+    /// ([`Self::ignore_term`]).
+    ignores_term: bool,
+    /// Its cgroup, once made before the spawn ([`Self::cgroup`]).
+    cgroup: Option<Cgroup>,
 }
 
 /// `program`, to be started in a cgroup of its own, in the current unit,
@@ -894,6 +908,8 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         label,
         cleared: false,
         dies_with_spawner: false,
+        ignores_term: false,
+        cgroup: None,
     }
 }
 
@@ -936,6 +952,49 @@ impl Command {
     pub fn die_with_spawner(&mut self) -> &mut Self {
         self.dies_with_spawner = true;
         self
+    }
+
+    /// Start the program with SIGTERM ignored, a disposition it keeps
+    /// across `exec` and hands on to what it starts: for a launcher that
+    /// must outlive the SIGTERM an end sends every process in its cgroup,
+    /// and exit only once its program has handled it (the worker
+    /// sandbox's bwrap, `crate::sandbox`, whose program resets it). Its
+    /// parent-death signal ([`Self::die_with_spawner`]) is then SIGKILL,
+    /// which it cannot ignore.
+    pub fn ignore_term(&mut self) -> &mut Self {
+        self.ignores_term = true;
+        self
+    }
+
+    /// The cgroup the program will run in, made now if it is not yet:
+    /// for a caller that has to name it in the program's arguments (the
+    /// worker sandbox shows a worker its own cgroup and no other,
+    /// `crate::sandbox`). In the current unit, as [`Self::spawn`] makes
+    /// it; removed unused if the command is dropped unspawned.
+    pub fn cgroup(&mut self) -> io::Result<PathBuf> {
+        let made = match self.cgroup.take() {
+            Some(made) => made,
+            None => self.make_cgroup()?,
+        };
+        let dir = made.dir.clone();
+        self.cgroup = Some(made);
+        Ok(dir)
+    }
+
+    /// A new cgroup for the program, in the current unit.
+    fn make_cgroup(&self) -> io::Result<Cgroup> {
+        let unit = if let Some(unit) = current() {
+            unit.0.0.clone()
+        } else {
+            let other = units_root()?.join(OTHER_UNIT);
+            // Made by the first spawn outside a unit, or an earlier run.
+            let _ = fs::create_dir(&other);
+            other
+        };
+        Ok(Cgroup {
+            // The number first: a program's name may not start a cgroup's.
+            dir: make_cgroup(&unit, |n| format!("{n}-{}", self.label))?,
+        })
     }
 
     pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
@@ -992,30 +1051,28 @@ impl Command {
                 self.cmd.env("PATH", joined);
             }
         }
-        let unit = if let Some(unit) = current() {
-            unit.0.0.clone()
-        } else {
-            let other = units_root()?.join(OTHER_UNIT);
-            // Made by the first spawn outside a unit, or an earlier run.
-            let _ = fs::create_dir(&other);
-            other
-        };
-        let cgroup = Cgroup {
-            // The number first: a program's name may not start a cgroup's.
-            dir: make_cgroup(&unit, |n| format!("{n}-{}", self.label))?,
+        let cgroup = match self.cgroup.take() {
+            Some(made) => made,
+            None => self.make_cgroup()?,
         };
         let procs = CString::new(cgroup.dir.join("cgroup.procs").as_os_str().as_bytes())
             .map_err(io::Error::other)?;
         let spawner = self.dies_with_spawner.then(nix::unistd::getpid);
-        // SAFETY: `enter` and `die_with` run between fork and exec, where
-        // only async-signal-safe calls are allowed: `enter` makes three,
+        let ignores_term = self.ignores_term;
+        let death = death_signal(ignores_term);
+        // SAFETY: what runs here runs between fork and exec, where only
+        // async-signal-safe calls are allowed: `enter` makes three,
         // open(2), write(2) and close(2), on a path made before the fork,
-        // `die_with` two, prctl(2) and getppid(2), and neither allocates.
+        // the ignore one, sigaction(2), `die_with` two, prctl(2) and
+        // getppid(2), and none allocates.
         #[allow(unsafe_code)]
         unsafe {
             self.cmd.pre_exec(move || {
                 enter(&procs)?;
-                spawner.map_or(Ok(()), die_with)
+                if ignores_term {
+                    signal::signal(Signal::SIGTERM, signal::SigHandler::SigIgn)?;
+                }
+                spawner.map_or(Ok(()), |spawner| die_with(spawner, death))
             });
         }
         // On an error `cgroup` is dropped, and removed, unused.
@@ -1047,12 +1104,24 @@ fn enter(procs: &CStr) -> io::Result<()> {
     Ok(())
 }
 
-/// SIGTERM the calling process when the thread that forked it ends
+/// The parent-death signal of a program spawned with
+/// [`Command::die_with_spawner`]: SIGTERM, or SIGKILL for one that starts
+/// with SIGTERM ignored ([`Command::ignore_term`]), where SIGTERM would
+/// do nothing.
+const fn death_signal(ignores_term: bool) -> Signal {
+    if ignores_term {
+        Signal::SIGKILL
+    } else {
+        Signal::SIGTERM
+    }
+}
+
+/// Send the calling process `death` when the thread that forked it ends
 /// ([`Command::die_with_spawner`]); an error if the process `spawner`
 /// is no longer its parent, having died before the `prctl` took hold.
 /// Async-signal-safe: prctl(2) and getppid(2) only.
-fn die_with(spawner: nix::unistd::Pid) -> io::Result<()> {
-    nix::sys::prctl::set_pdeathsig(Signal::SIGTERM)?;
+fn die_with(spawner: nix::unistd::Pid, death: Signal) -> io::Result<()> {
+    nix::sys::prctl::set_pdeathsig(death)?;
     if nix::unistd::getppid() != spawner {
         return Err(io::Error::from(nix::errno::Errno::ESRCH));
     }
@@ -1320,5 +1389,15 @@ mod tests {
         for theirs in ["test-x-1", "foreign", "cycles", "init.scope"] {
             assert!(!is_ours(theirs), "{theirs}");
         }
+    }
+
+    /// A program that ignores SIGTERM dies of SIGKILL with its spawner;
+    /// every other of SIGTERM, which it may handle. bwrap, the one that
+    /// ignores it, would itself arm SIGKILL only once its namespaces are
+    /// set up: before that, this is all there is.
+    #[test]
+    fn a_program_ignoring_sigterm_dies_of_sigkill_with_its_spawner() {
+        assert_eq!(death_signal(true), Signal::SIGKILL);
+        assert_eq!(death_signal(false), Signal::SIGTERM);
     }
 }

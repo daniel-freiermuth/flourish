@@ -51,7 +51,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 tower-http = { version = "0.7", features = ["fs", "set-header", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-nix = { version = "0.31.3", features = ["fs", "signal", "process", "term"] }
+nix = { version = "0.31.3", features = ["fs", "signal", "process", "term", "user"] }
 rustix = { version = "1.1", features = ["event", "process"] }
 sha2 = "0.11"
 getrandom = "0.4"
