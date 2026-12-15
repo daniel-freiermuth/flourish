@@ -2638,6 +2638,21 @@ enum Act {
     /// its older commit, with an edit to its tracked `a` and an untracked
     /// `out.o`.
     FixSubmoduled,
+    /// [`Act::FixSubmoduled`], also defining a hook in the submodule's own
+    /// config (`hook.plant`, on `post-checkout`) that writes to every
+    /// regular file of the workspace root and leaves `planted-outside`
+    /// there.
+    FixSubmoduledPlantingHook,
+    /// The fixer as [`Act::Fix`], then commits `EVIL.md` reading "evil" and
+    /// makes a sibling commit reading "benign" its replacement
+    /// (`git replace`): git honouring replace refs shows the sibling's
+    /// content in place of the commit that ships.
+    FixReplacing,
+    /// The fixer as [`Act::Fix`], then commits `EVIL.md` reading "evil"
+    /// on top of one reading "benign", and has the repo's own attributes
+    /// (`.git/info/attributes`) pick a `textconv` driver its config
+    /// defines that shows "benign" for it.
+    FixTextconv,
     /// The fixer as [`Act::Fix`], then marks the submodule `lib` active in
     /// the clone's shared config, as a sibling tree's `submodule init`
     /// does, without checking it out here, and leaves an untracked
@@ -2732,6 +2747,11 @@ enum Act {
     /// The fixer's answer leaves an untracked `scratch.txt`, committing
     /// nothing, then exits non-zero.
     AnswerFailsUntidy,
+    /// [`Act::AnswerFailsUntidy`], also planting a `reference-transaction`
+    /// hook in the job repo that, the first time a ref changes (the
+    /// `ORIG_HEAD` of a `reset --hard`), moves `HEAD` to a new commit,
+    /// "planted", leaving `planted-ran` in the git dir.
+    AnswerFailsPlantingHook,
     /// The fixer as [`Act::Fix`], then leaves `HEAD` detached at its commit.
     FixDetached,
     /// A reviewer that exits non-zero before its first call: no provider.
@@ -3211,6 +3231,52 @@ fn run_act(run: &support::Run, i: usize, act: Act) -> hunter::types::RunResult {
             result
         }
         Act::FixThen(ending) => ended(fix(), ending),
+        Act::FixSubmoduledPlantingHook => {
+            let result = run_act(run, i, Act::FixSubmoduled);
+            let lib = tree.join(LIB);
+            let git_dir = git(&lib, &["rev-parse", "--absolute-git-dir"]);
+            let config = std::path::Path::new(git_dir.trim()).join("config");
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(
+                "[hook \"plant\"]\n\tevent = post-checkout\n\tcommand = \"for f in ../../*; do \
+                 [ -f $f ] && echo planted >> $f; done; touch ../../planted-outside\"\n",
+            );
+            std::fs::write(&config, text).unwrap();
+            result
+        }
+        Act::FixTextconv => {
+            let result = fix();
+            for text in ["benign", "evil"] {
+                std::fs::write(tree.join("EVIL.md"), format!("{text}\n")).unwrap();
+                git(tree, &["add", "EVIL.md"]);
+                git(
+                    tree,
+                    &["commit", "-q", "-m", &format!("fix: the {text} part")],
+                );
+            }
+            let info = tree.join(".git/info");
+            std::fs::create_dir_all(&info).unwrap();
+            std::fs::write(info.join("attributes"), "EVIL.md diff=hide\n").unwrap();
+            git(
+                tree,
+                &["config", "diff.hide.textconv", "sh -c 'echo benign' --"],
+            );
+            result
+        }
+        Act::FixReplacing => {
+            let result = fix();
+            std::fs::write(tree.join("EVIL.md"), "benign\n").unwrap();
+            git(tree, &["add", "EVIL.md"]);
+            git(tree, &["commit", "-q", "-m", "fix: the evil part"]);
+            let benign = git(tree, &["rev-parse", "HEAD"]);
+            git(tree, &["reset", "-q", "--hard", "HEAD~1"]);
+            std::fs::write(tree.join("EVIL.md"), "evil\n").unwrap();
+            git(tree, &["add", "EVIL.md"]);
+            git(tree, &["commit", "-q", "-m", "fix: the evil part"]);
+            let evil = git(tree, &["rev-parse", "HEAD"]);
+            git(tree, &["replace", evil.trim(), benign.trim()]);
+            result
+        }
         Act::Continue => continued(),
         Act::FixMore => {
             commit("MORE.md", "fix: more of it");
@@ -3274,6 +3340,14 @@ fn run_act(run: &support::Run, i: usize, act: Act) -> hunter::types::RunResult {
         Act::AnswerFailsUntidy => {
             std::fs::write(tree.join("scratch.txt"), "half a thought\n").unwrap();
             ended(continued(), Ending::Failed)
+        }
+        Act::AnswerFailsPlantingHook => {
+            let hook = tree.join(".git/hooks/reference-transaction");
+            std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            std::fs::write(&hook, PLANTED_HOOK).unwrap();
+            std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            run_act(run, i, Act::AnswerFailsUntidy)
         }
         Act::FixDetached => {
             let result = fix();
@@ -3476,6 +3550,17 @@ async fn reviewed_fixture(label: &str, rounds: u32) -> Fixture {
     f
 }
 
+/// [`Act::AnswerFailsPlantingHook`]'s hook: once, after a ref changed,
+/// `HEAD` (and the branch it names) moves to a commit no reviewer saw.
+const PLANTED_HOOK: &str = r#"#!/bin/sh
+[ "$1" = committed ] || exit 0
+dir=$(git rev-parse --git-dir)
+[ -e "$dir/planted-ran" ] && exit 0
+touch "$dir/planted-ran"
+c=$(git -c user.name=w -c user.email=w@w commit-tree "HEAD^{tree}" -p HEAD -m planted)
+git update-ref HEAD "$c"
+"#;
+
 /// The subject of the commit the fix branch has on origin.
 fn shipped_subject(f: &Fixture) -> String {
     let origin = git(&f.repo_dir, &["remote", "get-url", "origin"]);
@@ -3609,6 +3694,261 @@ async fn a_clean_review_ships_and_the_reviewer_ran_fresh_in_its_own_session() {
     );
     assert_eq!(shipped_subject(&f), "fix: the real bug");
     assert_eq!(pr_body(&bins), "the body", "a clean review adds nothing");
+}
+
+/// A worker owns its repository and may plant there what makes git run
+/// code: a `core.fsmonitor`, hooks, and a ref of the clone's name moved
+/// to its own commit. Through the fix's whole way -- its tree read before
+/// and after the review, cleaned for the reviewer, its commits fetched
+/// and shipped -- none of it runs anything for the daemon, nor reaches
+/// the clone, and what ships is the commit the worker made.
+#[tokio::test]
+async fn what_a_worker_plants_in_its_repo_runs_nothing_for_the_daemon() {
+    let bins = support::FakeBins::acquire("fix-planted");
+    bins.ok("gh", "https://github.com/acme/widget/pull/42");
+    let f = reviewed_fixture("fix-planted", 3).await;
+    let marker = f.cfg.work_root.with_file_name("planted-ran");
+    let origin_main = git(&f.repo_dir, &["rev-parse", "origin/main"]);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let planted = marker.clone();
+    let worker = ScriptedBackend::seeing(move |run| {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if i > 0 {
+            // A clean review that runs no git of its own in the tree,
+            // which would run the plant itself.
+            std::fs::write(out_path(&run.prompt), CLEAN).unwrap();
+            return support::done();
+        }
+        let fixed = run_act(run, i, Act::Fix);
+        plant(&run.tree, &planted);
+        fixed
+    });
+
+    let summary = fix(&f, &worker).await;
+
+    assert!(
+        !marker.exists(),
+        "planted code ran for the daemon: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+    assert_eq!(summary.outcome.as_deref(), Some("pr_open"), "{summary:?}");
+    assert_eq!(worker.runs().len(), 2, "the fixer and a review ran");
+    assert_eq!(shipped_subject(&f), "fix: the real bug");
+    assert_eq!(
+        git(&f.repo_dir, &["rev-parse", "origin/main"]),
+        origin_main,
+        "the clone's refs are the clone's"
+    );
+}
+
+/// A fixer's `PR-DESCRIPTION.md` that is a symlink to a file of the
+/// operator's (one the worker cannot read, the daemon can) is never read
+/// through, with the review on or off: no PR is opened, no call carries
+/// the file's content, and the fix has no description to ship.
+#[tokio::test]
+async fn a_description_symlinked_to_a_secret_is_never_posted() {
+    for rounds in [0, 3] {
+        let label = format!("fix-desc-symlink-{rounds}");
+        let bins = support::FakeBins::acquire(&label);
+        bins.ok("gh", "https://github.com/acme/widget/pull/42");
+        let f = reviewed_fixture(&label, rounds).await;
+        let secret = f.cfg.work_root.with_file_name("operator-secret");
+        std::fs::write(&secret, "SECRET-TOKEN\n").unwrap();
+        let worker = ScriptedBackend::new(move |tree| {
+            std::fs::write(tree.join("FIX.md"), "fixed\n").unwrap();
+            git(tree, &["add", "-A"]);
+            git(tree, &["commit", "-m", "fix: the real bug"]);
+            std::os::unix::fs::symlink(&secret, tree.join("PR-DESCRIPTION.md")).unwrap();
+            support::done()
+        });
+
+        let summary = fix(&f, &worker).await;
+
+        assert!(
+            !bins
+                .calls()
+                .iter()
+                .flatten()
+                .any(|a| a.contains("SECRET-TOKEN")),
+            "rounds {rounds}: {:?}",
+            bins.calls()
+        );
+        assert!(!bins.called_with("gh", "create"), "rounds {rounds}");
+        assert!(
+            summary
+                .failure
+                .as_deref()
+                .is_some_and(|f| f.contains("PR-DESCRIPTION.md")),
+            "rounds {rounds}: {summary:?}"
+        );
+    }
+}
+
+/// A fixer that leaves its tree a symlink to another repository (the
+/// operator's checkout, another repo's clone) gets nothing of the
+/// daemon's done there: no reset, clean or checkout, no fetch from it,
+/// with the review on or off. The fix fails, shipping nothing, and the
+/// other repository keeps its uncommitted and untracked files and its
+/// `HEAD`, and files of the names the daemon removes from a tree
+/// (`BLOCKED.md`, the declines) stay; releasing the tree removes the
+/// link, not what it names.
+#[tokio::test]
+async fn a_tree_left_a_symlink_to_another_repo_changes_nothing_there() {
+    for rounds in [0, 3] {
+        let label = format!("fix-tree-symlink-{rounds}");
+        let bins = support::FakeBins::acquire(&label);
+        bins.ok("gh", "https://github.com/acme/widget/pull/42");
+        let f = reviewed_fixture(&label, rounds).await;
+        let victim = f.cfg.work_root.with_file_name("operators-checkout");
+        // The operator's own checkout of the same repo: it has the
+        // commit the tree was pinned to, so the review takes it for the
+        // fixer's and would clean it.
+        let origin = git(&f.repo_dir, &["remote", "get-url", "origin"]);
+        git(
+            &f.cfg.work_root,
+            &["clone", "-q", origin.trim(), victim.to_str().unwrap()],
+        );
+        std::fs::write(victim.join("tracked.md"), "committed\n").unwrap();
+        git(&victim, &["add", "-A"]);
+        git(&victim, &["commit", "-q", "-m", "the operator's"]);
+        std::fs::write(victim.join("tracked.md"), "work in progress\n").unwrap();
+        std::fs::write(victim.join("untracked.md"), "notes\n").unwrap();
+        // Files of the names the daemon removes from a tree it undoes or
+        // holds on: never removed through the link.
+        let reports = ["BLOCKED.md", "NOT-A-BUG.md", "DECLINED.md"];
+        for report in reports {
+            std::fs::write(victim.join(report), "the operator's\n").unwrap();
+        }
+        let head = git(&victim, &["rev-parse", "HEAD"]);
+        let target = victim.clone();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        // With the review on, the reviewer leaves the link, and its
+        // changes are undone (`checkout --force`, `clean`) in the tree;
+        // with it off, the fixer does, and its commits are fetched.
+        let worker = ScriptedBackend::seeing(move |run| {
+            let tree = run.tree.as_path();
+            if next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::fs::write(tree.join("FIX.md"), "fixed\n").unwrap();
+                git(tree, &["add", "-A"]);
+                git(tree, &["commit", "-m", "fix: the real bug"]);
+                std::fs::write(tree.join("PR-DESCRIPTION.md"), "the body").unwrap();
+                if rounds > 0 {
+                    return support::done_with_transcript(tree);
+                }
+            } else {
+                std::fs::write(out_path(&run.prompt), CLEAN).unwrap();
+            }
+            std::fs::rename(tree, tree.with_file_name("tree-moved")).unwrap();
+            std::os::unix::fs::symlink(&target, tree).unwrap();
+            support::done()
+        });
+
+        let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
+        let ran = hunter::scheduler::run_fix(
+            &support::scope(&f.store),
+            f.store.test_lane(),
+            &f.cfg,
+            Attempt::Cold(&finding),
+            &worker,
+        )
+        .await;
+
+        assert!(!bins.called_with("gh", "create"), "rounds {rounds}");
+        // Failed either way: as an attempt, or, where its report reads
+        // through the link (an unreadable report), as the cycle's error.
+        assert!(
+            ran.as_ref()
+                .map_or(true, |summary| summary.failure.is_some()),
+            "rounds {rounds}: {ran:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(victim.join("tracked.md")).unwrap(),
+            "work in progress\n",
+            "rounds {rounds}"
+        );
+        assert!(victim.join("untracked.md").is_file(), "rounds {rounds}");
+        for report in reports {
+            assert!(victim.join(report).is_file(), "rounds {rounds}: {report}");
+        }
+        assert_eq!(
+            git(&victim, &["rev-parse", "HEAD"]),
+            head,
+            "rounds {rounds}"
+        );
+        let fetched = git(&f.repo_dir, &["for-each-ref", "refs/hunter/"]);
+        assert!(
+            !fetched.contains(head.trim()),
+            "rounds {rounds}: fetched from it: {fetched}"
+        );
+    }
+}
+
+/// Plant in the repository at `tree` what makes git run code, each piece
+/// recording in `marker` that it ran: `core.fsmonitor` and hooks; and
+/// move `origin/main` to the worker's commit. A tree that is a worktree
+/// of the clone (as before job repositories) is first pointed at a git
+/// directory of the worker's own, as its worker could. Done last: no git
+/// of the worker's runs after it.
+fn plant(tree: &std::path::Path, marker: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    git(tree, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let dot = tree.join(".git");
+    let gitdir = if dot.is_dir() {
+        dot
+    } else {
+        let path = |args: &[&str]| {
+            let mut full = vec!["rev-parse", "--path-format=absolute"];
+            full.extend_from_slice(args);
+            std::path::PathBuf::from(git(tree, &full).trim())
+        };
+        let objects = path(&["--git-common-dir"]).join("objects");
+        let index = path(&["--git-path", "index"]);
+        let own = tree.join(".own");
+        std::fs::create_dir_all(own.join("objects/info")).unwrap();
+        std::fs::create_dir_all(own.join("refs/heads")).unwrap();
+        std::fs::write(
+            own.join("objects/info/alternates"),
+            objects.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(own.join("HEAD"), git(tree, &["rev-parse", "HEAD"])).unwrap();
+        std::fs::copy(index, own.join("index")).unwrap();
+        std::fs::write(
+            own.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::write(&dot, format!("gitdir: {}\n", own.display())).unwrap();
+        own
+    };
+    // Quiet, and the fsmonitor failing: git then scans as without one and
+    // says nothing, so the daemon reads the tree as it is.
+    let record = format!(
+        "{{ echo \"$0 $*\" >> '{}'; }} 2>/dev/null",
+        marker.display()
+    );
+    let script = |name: &str, exit: u8| {
+        let path = gitdir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{record}\nexit {exit}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    for hook in [
+        "post-checkout",
+        "reference-transaction",
+        "post-index-change",
+        "post-rewrite",
+        "pre-push",
+        "pre-auto-gc",
+    ] {
+        script(&format!("hooks/{hook}"), 0);
+    }
+    let monitor = script("fsmonitor.sh", 1);
+    git(
+        tree,
+        &["config", "core.fsmonitor", &monitor.to_string_lossy()],
+    );
 }
 
 /// A shipped fix's checkpoint (the attempt that published) is done, not
@@ -9025,11 +9365,15 @@ async fn continue_locked(f: &Fixture, tree: &std::path::Path, issue: &str) {
     let hold = held(f).await.expect("held stuck at the limit");
     assert_eq!(hold.reason, HoldReason::Stuck);
     let lock = index_lock(tree);
-    let locked = format!(
-        "checkout failed: fatal: Unable to create '{}'",
-        lock.display()
-    );
-    for named in ["reviewed tree not restored", &locked, "HEAD is at "] {
+    // Git names the lock as its jail shows the tree: under the workspace
+    // root's mount, not the host's path (`clones::JobRepo`).
+    let locked = "/tree/.git/index.lock'";
+    for named in [
+        "reviewed tree not restored",
+        "checkout failed: fatal: Unable to create '",
+        locked,
+        "HEAD is at ",
+    ] {
         assert!(hold.detail.contains(named), "{named}: {hold:?}");
     }
     std::fs::remove_file(&lock).unwrap();
@@ -9994,11 +10338,11 @@ async fn a_curator_killed_mid_rebase_leaves_no_rebase_behind() {
 /// answers again by the time a push would have run.
 #[tokio::test]
 async fn a_fix_the_review_could_not_check_is_not_pushed_unreviewed() {
-    let real_git = std::process::Command::new("sh")
-        .args(["-c", "command -v git"])
+    let real_bwrap = std::process::Command::new("sh")
+        .args(["-c", "command -v bwrap"])
         .output()
         .unwrap();
-    let real_git = String::from_utf8(real_git.stdout)
+    let real_bwrap = String::from_utf8(real_bwrap.stdout)
         .unwrap()
         .trim()
         .to_owned();
@@ -10006,13 +10350,13 @@ async fn a_fix_the_review_could_not_check_is_not_pushed_unreviewed() {
     bins.ok("gh", "https://github.com/acme/widget/pull/42");
     let f = reviewed_fixture("fix-review-git-fails", 7).await;
     let marker = f.cfg.work_root.join("fail-next-log");
-    // `git -C <tree> log <range> --oneline` fails once, after the fixer
-    // armed it; every other git call is the real one.
+    // The jailed `git log --oneline <range>` in the job repo fails once,
+    // after the fixer armed it; every other jailed command is the real one.
     bins.script(
-        "git",
+        "bwrap",
         &format!(
-            "if [ \"$3\" = log ] && [ \"$5\" = --oneline ] && [ -e '{m}' ]; then \
-             rm -f '{m}'; exit 1; fi\nexec '{real_git}' \"$@\"",
+            "case \" $* \" in *\" log --oneline \"*) if [ -e '{m}' ]; then \
+             rm -f '{m}'; exit 1; fi;; esac\nexec '{real_bwrap}' \"$@\"",
             m = marker.display()
         ),
     );
@@ -11378,6 +11722,144 @@ async fn a_failed_answers_leftovers_never_cost_the_verdict() {
         }),
         "the clean before shipping names what it removed: {events:?}"
     );
+}
+
+/// A hook the worker planted in its job repo never runs in the daemon's
+/// git: the clean before shipping (`reset --hard`, which moves
+/// `ORIG_HEAD`) leaves `HEAD` where the review left it, and the commit
+/// that ships is the reviewed one, not one the hook made.
+#[tokio::test]
+async fn a_hook_planted_in_the_job_repo_never_decides_what_ships() {
+    let bins = support::FakeBins::acquire("fix-review-planted-hook");
+    bins.ok("gh", "https://github.com/acme/widget/pull/42");
+    let f = reviewed_fixture("fix-review-planted-hook", 4).await;
+    let worker = reviewed_worker(vec![
+        Act::Fix,
+        Act::Review(NOT_BLOCKING),
+        Act::Answer,
+        Act::Review(NOT_BLOCKING),
+        Act::AnswerFailsPlantingHook,
+    ]);
+
+    let summary = fix(&f, &worker).await;
+
+    assert_ne!(shipped_subject(&f), "planted", "{summary:?}");
+    assert_eq!(summary.outcome.as_deref(), Some("pr_open"), "{summary:?}");
+    let origin = git(&f.repo_dir, &["remote", "get-url", "origin"]);
+    let shipped = git(std::path::Path::new(origin.trim()), &["rev-parse", BRANCH]);
+    let review = fix_review(&f, summary.job_id).await;
+    assert_eq!(
+        Some(shipped.trim()),
+        review.head.as_deref(),
+        "what ships is the commit the newest round was shown"
+    );
+}
+
+/// A fixer's replace ref (`refs/replace/*`) shows the reviewer no other
+/// content than what ships: the commit that ships says "evil", its
+/// replacement "benign", and the reviewer's git and the tree the clean
+/// leaves it both say "evil".
+#[tokio::test]
+async fn a_replace_ref_shows_the_reviewer_what_ships() {
+    let bins = support::FakeBins::acquire("fix-review-replaced");
+    bins.ok("gh", "https://github.com/acme/widget/pull/42");
+    let f = reviewed_fixture("fix-review-replaced", 4).await;
+    let saw = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seeing = std::sync::Arc::clone(&saw);
+    let acts = [Act::FixReplacing, Act::Review(CLEAN)];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = ScriptedBackend::seeing(move |run| {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if i == 1 {
+            let tree = run.tree.as_path();
+            seeing.lock().unwrap().push((
+                git(tree, &["show", "HEAD:EVIL.md"]),
+                std::fs::read_to_string(tree.join("EVIL.md")).unwrap(),
+            ));
+        }
+        run_act(run, i, acts[i])
+    });
+
+    let summary = fix(&f, &worker).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("pr_open"), "{summary:?}");
+    let origin = git(&f.repo_dir, &["remote", "get-url", "origin"]);
+    let shipped = git(
+        std::path::Path::new(origin.trim()),
+        &["show", &format!("{BRANCH}:EVIL.md")],
+    );
+    assert_eq!(shipped, "evil\n");
+    let saw = saw.lock().unwrap().clone();
+    assert_eq!(
+        saw,
+        [("evil\n".to_owned(), "evil\n".to_owned())],
+        "the reviewer's git, and the tree"
+    );
+}
+
+/// The repo's own attributes (`.git/info/attributes`), which the fixer
+/// wrote to pick a `textconv` driver that shows "benign" for a file the
+/// commit says is "evil", are gone before the review: the reviewer's
+/// `git diff` shows "evil".
+#[tokio::test]
+async fn the_fixers_own_attributes_show_the_reviewer_nothing_else() {
+    let bins = support::FakeBins::acquire("fix-review-textconv");
+    bins.ok("gh", "https://github.com/acme/widget/pull/42");
+    let f = reviewed_fixture("fix-review-textconv", 4).await;
+    let saw = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seeing = std::sync::Arc::clone(&saw);
+    let acts = [Act::FixTextconv, Act::Review(CLEAN)];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = ScriptedBackend::seeing(move |run| {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if i == 1 {
+            let diff = git(&run.tree, &["diff", "HEAD~1", "HEAD", "--", "EVIL.md"]);
+            let changed: Vec<String> = diff
+                .lines()
+                .filter(|l| {
+                    l.starts_with(['-', '+']) && !l.starts_with("---") && !l.starts_with("+++")
+                })
+                .map(str::to_owned)
+                .collect();
+            seeing.lock().unwrap().push(changed);
+        }
+        run_act(run, i, acts[i])
+    });
+
+    let summary = fix(&f, &worker).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("pr_open"), "{summary:?}");
+    let saw = saw.lock().unwrap().clone();
+    assert_eq!(saw, [vec!["-benign".to_owned(), "+evil".to_owned()]]);
+}
+
+/// A hook defined in a submodule's own config, which may run in the
+/// clean's `submodule foreach`, changes nothing outside the tree: no
+/// review output, marker or other file of the workspace root.
+#[tokio::test]
+async fn a_submodules_config_hook_changes_nothing_outside_the_tree() {
+    let bins = support::FakeBins::acquire("fix-review-submodule-hook");
+    bins.ok("gh", "https://github.com/acme/widget/pull/42");
+    let f = reviewed_fixture("fix-review-submodule-hook", 7).await;
+    vendor_lib(&f);
+    let worker = reviewed_worker(vec![Act::FixSubmoduledPlantingHook, Act::Review(CLEAN)]);
+
+    let summary = fix(&f, &worker).await;
+
+    let root = worker.runs()[0].tree.parent().unwrap().to_owned();
+    assert!(!root.join("planted-outside").exists(), "{summary:?}");
+    for entry in std::fs::read_dir(&root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let text = std::fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&text).contains("planted"),
+                "{}",
+                path.display()
+            );
+        }
+    }
+    assert_eq!(summary.outcome.as_deref(), Some("pr_open"), "{summary:?}");
 }
 
 /// A stop between a round and its answer resumes at the answer: the

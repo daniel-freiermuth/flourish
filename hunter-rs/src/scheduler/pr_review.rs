@@ -392,8 +392,8 @@ pub(super) async fn run_pr_review(
 
     let out = ws.root.join("pr-review.json");
     let earlier_out = ws.root.join("pr-review-earlier.json");
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(&earlier_out);
+    let _ = crate::worker_files::remove_beside(&out);
+    let _ = crate::worker_files::remove_beside(&earlier_out);
     let prompt = playbooks::build_pr_review_prompt(
         &cfg.root,
         &repo,
@@ -426,7 +426,7 @@ pub(super) async fn run_pr_review(
             return Err(e);
         }
     };
-    let before = tree_state(&ws.tree).await;
+    let before = tree_state(&ws).await;
     let model = cfg.model_for("fix");
     let work = WorkOf::Pr {
         review: &review,
@@ -443,7 +443,7 @@ pub(super) async fn run_pr_review(
             return denied.ok_or(e);
         }
     };
-    let after = tree_state(&ws.tree).await;
+    let after = tree_state(&ws).await;
     let running = match held_unstarted(store, cfg, backend, &repo.url, (work, running), &rr).await {
         ControlFlow::Continue(running) => running,
         ControlFlow::Break(denied) => {

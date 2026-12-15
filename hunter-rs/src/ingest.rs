@@ -79,7 +79,9 @@ enum OnSuppressed {
     ReopenIfLapsed,
 }
 
-/// Ingest findings from a JSON file whose entries may be `types`. An entry
+/// Ingest findings from a JSON file whose entries may be `types`, a file
+/// directly in a directory the daemon trusts (`<work_root>/out`): it is
+/// read without following a symlink ([`ingest_findings_within`]). An entry
 /// matching a suppressed finding is a duplicate. For a hunt or analysis
 /// scan, which was shown the suppression list, use
 /// [`ingest_scan_findings`].
@@ -91,10 +93,34 @@ pub async fn ingest_findings(
     job: Option<i64>,
     source_finding: Option<i64>,
 ) -> IngestResult {
+    let within = findings_path.parent().unwrap_or(findings_path);
+    ingest_findings_within(
+        store,
+        repo_id,
+        (within, findings_path),
+        types,
+        job,
+        source_finding,
+    )
+    .await
+}
+
+/// [`ingest_findings`] of a file a worker wrote anywhere beneath the
+/// trusted directory `within` (a chain's workspace root, for its tree's
+/// `FOLLOW-UPS.json`): read without following a symlink at or below it
+/// (`crate::worker_files`).
+pub async fn ingest_findings_within(
+    store: &Store,
+    repo_id: i64,
+    (within, findings_path): (&Path, &Path),
+    types: EntryTypes,
+    job: Option<i64>,
+    source_finding: Option<i64>,
+) -> IngestResult {
     ingest(
         store,
         repo_id,
-        findings_path,
+        (within, findings_path),
         types,
         job,
         source_finding,
@@ -115,7 +141,10 @@ pub async fn ingest_scan_findings(
     ingest(
         store,
         repo_id,
-        findings_path,
+        (
+            findings_path.parent().unwrap_or(findings_path),
+            findings_path,
+        ),
         types,
         Some(job),
         None,
@@ -133,7 +162,7 @@ pub async fn ingest_scan_findings(
 async fn ingest(
     store: &Store,
     repo_id: i64,
-    findings_path: &Path,
+    (within, findings_path): (&Path, &Path),
     types: EntryTypes,
     job: Option<i64>,
     source_finding: Option<i64>,
@@ -141,7 +170,7 @@ async fn ingest(
 ) -> IngestResult {
     let _phase = crate::activity::job_phase(crate::types::JobPhase::Ingesting);
     let mut result = IngestResult::default();
-    let text = match std::fs::read_to_string(findings_path) {
+    let text = match crate::worker_files::read_string(within, findings_path) {
         Ok(t) => t,
         Err(e) => {
             let _ = store

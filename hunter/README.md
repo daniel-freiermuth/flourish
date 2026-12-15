@@ -510,16 +510,17 @@ after any of them it can never usefully be continued:
   attempt's row stays as it ended.
 - **Working directory gone.** Every kind runs in its chain's own
   workspace, `<work_root>/jobs/<origin_id>/`, and the transcript is full
-  of absolute paths into it — `tree/`, the git worktree of the repo's
-  clone, and `session/`, the transcript itself. A checkpoint is only
-  resumable while all three of these still hold: `tree/` is there, its
-  session file lies inside the chain's `session/`, and the row records
-  the commit the tree was pinned to. Failing any of them is permanent —
-  a row from before per-chain workspaces fails by construction, its
-  transcript and tree being in the old layout and its row carrying no
-  pinned commit — so selection gives the checkpoint up when it reaches
-  it (the work item drops its pointer; the row stays as it ended) and
-  moves on to the next candidate the same cycle.
+  of absolute paths into it — `tree/`, the chain's own git repository,
+  and `session/`, the transcript itself. A checkpoint is only
+  resumable while all three of these still hold: `tree/` is there (and
+  is such a repository, not a worktree of the clone as trees were
+  before), its session file lies inside the chain's `session/`, and the
+  row records the commit the tree was pinned to. Failing any of them is
+  permanent — a row from before per-chain workspaces fails by
+  construction, its transcript and tree being in the old layout and its
+  row carrying no pinned commit — so selection gives the checkpoint up
+  when it reaches it (the work item drops its pointer; the row stays as
+  it ended) and moves on to the next candidate the same cycle.
 - **Finding moved on.** A finding's work exists only while the finding
   is in that kind's tier (fix: `queued`/`fixing`, recheck: `rechecking`,
   engage: `pr_open`, harvest: `merged`/`closed` and not yet harvested).
@@ -1496,6 +1497,34 @@ Upgrading to the worker sandbox: install bubblewrap (0.11 or later),
 allow unprivileged user namespaces, and name exact models in
 `config.json` (§ Configuration: `models`) before you restart the daemon.
 
+Upgrading to job repositories (each chain's `tree/` its own git
+repository instead of a worktree of the clone): a checkpoint whose tree
+is still a worktree — every chain suspended, held or kept to publish by
+the daemon before this version — is given up when selection reaches it
+(event `resume <kind> <repo>: job N given up, its tree … is a worktree of
+the clone, from before job repos`). Its uncommitted and unpushed work and
+its transcript's context are lost; the work item starts afresh, with a
+new tree, as after any other give-up of a checkpoint. It counts as no
+failure of the work item (no failure streak, no hold), for findings and
+repo-level kinds alike. Nothing already pushed or opened as a PR is
+affected. To lose
+nothing, let the checkpoints finish (or publish) before you deploy. To see
+which they are, with the daemon stopped:
+
+```sh
+sqlite3 -readonly data/hunter.db "
+  SELECT 'finding', fw.finding_id, fw.kind, j.id, j.state
+    FROM finding_work fw JOIN jobs j ON j.id = fw.checkpoint_job_id
+  UNION ALL
+  SELECT 'repo', rw.repo_id, rw.kind, j.id, j.state
+    FROM repo_work rw JOIN jobs j ON j.id = rw.checkpoint_job_id;"
+for t in data/jobs/*/tree; do [ -f "$t/.git" ] && echo "$t"; done
+```
+
+The first lists every checkpoint (work item, id, kind, job, state); the
+second every chain tree that is still a worktree (`jobs/<origin>/`, the
+chain's first job). Trees of finished chains go with the sweep as before.
+
 Upgrading across migration 022 (`verdict_anchors`): suppressions that
 existed before it have no anchor and stay unconditional until a new verdict
 replaces them. To anchor them, insert `verdict_anchors` rows only after the
@@ -1557,10 +1586,48 @@ SIGTERM and the cgroup's kill still reach it. What it sees:
   `jobs/<id>/tmp/`, made empty for each run and removed when the run
   ends, however it ends, and with the tree (no symlink in it followed); its
   own files of `<workRoot>/out/` and no other (moved into
-  `jobs/<id>/out/` for the run and back after it); the clone's
+  `jobs/<id>/out/` for the run and back after it); and the clone's
   `target/` (a `CARGO_TARGET_DIR` you exported for the daemon is neither
-  passed on nor shown); and the clone's
-  `.git`, which its worktree commits into.
+  passed on nor shown). The tree is the
+  chain's own git repository, `.git` and all: it borrows the clone's
+  objects, which the worker sees read-only, and has none of the clone's
+  refs, config or hooks; its `origin` is the clone's upstream URL, with
+  none of your credentials to push or fetch a private one with. Nothing
+  else of the clone's `.git` is there.
+- the daemon trusts nothing a worker leaves (below), and runs no git of
+  its own in a worker's repository, whose config and hooks are the
+  worker's: what the worker committed is
+  fetched into the clone (the repository serving it from a jail with no
+  network and nothing else of yours) and read and pushed from there, and
+  what only its work tree knows (its status, a reviewer's changes to
+  undo) is asked of git in that same jail (in the same Landlock domain
+  as a worker, besides its own network and PID namespaces), reading
+  not the repository's own config (where a worker could define a hook
+  or a filter) but one hunter writes for it from the clone, and no
+  config of yours; hooks and the filesystem monitor are off besides, as
+  are replace refs, grafts and shallow files (which hunter also removes
+  from the repository before every review round, with the repository's
+  own attributes, and the reviewer's git reads hunter's config for the
+  repository, not the fixer's: protection against accidents, as an
+  honest fixer's replace ref or `textconv` would mislead the reviewer
+  too). The pre-PR reviewer is a quality gate, not a security boundary:
+  it shares the fixer's repository and home layer on purpose, and a
+  fixer out to mislead it has many ways (git display tricks, objects of
+  its own, shell rc files or `~/.config/git/config` in the home layer,
+  prompt injection through the diff). The boundary is what ships:
+  exactly the commit the review ended on, fetched by id into the clone,
+  as a draft PR a human reviews. A future gate that merges without a
+  human must review the shipped commit in a view hunter builds from the
+  clone, with no worker-controlled repository or home. That jail can change the tree alone, nothing
+  else of the workspace. A submodule's own config is the one thing
+  still read (by the clean of checked-out submodules): code it names
+  may run there, changing no more than the tree, and a verdict covers
+  only the commit the review came to: a clean before shipping that
+  leaves `HEAD` elsewhere ships nothing. Every file the daemon reads
+  or writes in the workspace (reports, review outputs, its own markers)
+  is opened without following a symlink anywhere below the workspace,
+  and only as a regular file, so a worker cannot have it post or
+  overwrite a file of yours through a link.
 - `$HOME`, at your home's path, is not your home but the repo's home
   layer `<workRoot>/homes/repo-<id>/home`: empty at first, and what a
   worker writes there stays for the repo's next worker, and only its.
@@ -1668,13 +1735,19 @@ a Kerberos `KEYRING:` credential cache, do not work in a worker. It
 still reaches the network, and it pushes nothing itself: the daemon
 pushes.
 
-The sandbox's scope is what the worker process can reach itself: its
-mounts, home, environment, sockets, `/run/user`, `/proc`, cgroups, `/tmp`
-and the config the daemon generates for it. What the daemon does on the
-strength of what a worker left (reading, writing or removing a worker's
-files, symlinks included, and running git in the clone a worker commits
-into: its config, hooks, refs) is the confused-deputy class, closed by
-the change to standalone job repositories, not by this sandbox.
+The boundary has two halves. The sandbox is what the worker process can
+reach itself: its mounts, home, environment, sockets, `/run/user`,
+`/proc`, cgroups, `/tmp` and the config the daemon generates for it. The
+other half is that the daemon trusts nothing a worker leaves: every read,
+write or delete the daemon makes of a worker's files (symlinks included,
+its own markers in the workspace too) and every git command it runs on a
+worker's repository (its config, hooks, refs) is made as if the worker
+had planted it to have the daemon act for it, the confused-deputy class:
+files are opened beneath the workspace following no link, and git runs
+only in the clone, on what was fetched there, or in a jail (above). The
+jail shows git by the sandbox's rules: a git under your home only if its
+directory, or the `PATH` directory it is found in, is named; at startup
+hunter runs the jail's git once and refuses to start if it cannot.
 
 omp runs with an agent directory of its own (`~/.omp` in the layer),
 not yours: your `config.yml`, `models.yml`, logins and sessions are not
@@ -1687,5 +1760,8 @@ Inside, `HOME` is the layer, `TMPDIR`/`TMP`/`TEMP` are `/tmp`,
 `SSH_AUTH_SOCK` and every `XDG_*` are gone, and
 `GIT_SSH_COMMAND` is `ssh -F /dev/null` (or the layer's own
 `~/.ssh/config`): in the user namespace root's files read as nobody's,
-and ssh refuses a system config it cannot trust.
+and ssh refuses a system config it cannot trust. `GIT_NO_REPLACE_OBJECTS`
+is `1`: no worker's git, a reviewer's included, shows another object in
+place of one that ships (a `.env` in the tree does not change what omp
+gives its tools).
 
