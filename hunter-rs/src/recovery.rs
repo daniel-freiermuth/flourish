@@ -651,10 +651,17 @@ impl RunningJob {
         })
     }
 
-    /// Record a job whose worker never ran (`Store::fail_unstarted_job`).
-    pub async fn fail_unstarted(mut self, notes: &str) -> sqlx::Result<()> {
+    /// Record a job whose worker never got to its work
+    /// (`Store::fail_unstarted_job`), with the spend of its run, `run`,
+    /// when there was one: a run that spent before an outage stopped it
+    /// (omp's effort judgment, say) is still the window's spend.
+    pub async fn fail_unstarted(
+        mut self,
+        notes: &str,
+        run: Option<&crate::types::RunResult>,
+    ) -> sqlx::Result<()> {
         self.store
-            .fail_unstarted_job(&Owner(()), self.id, notes)
+            .fail_unstarted_job(&Owner(()), self.id, notes, run)
             .await?;
         self.ended = true;
         Ok(())
@@ -994,16 +1001,16 @@ async fn orphan_work(
     use crate::backends::omp_scavenge::harness::ledger_dir_usage;
     let ws = chain_workspace(store, work_root, j).await?;
     let metered = ledger_dir_usage(&ws.session).and_then(|own| {
-        let Some((file, tokens, _)) = own else {
+        let Some((file, spend)) = own else {
             return Ok(None);
         };
         let mut reviews: i64 = 0;
         for dir in ws.review_sessions() {
-            if let Some((_, t, _)) = ledger_dir_usage(&dir)? {
-                reviews += t;
+            if let Some((_, review)) = ledger_dir_usage(&dir)? {
+                reviews += review.tokens;
             }
         }
-        Ok(Some((file, tokens + reviews)))
+        Ok(Some((file, spend.tokens + reviews)))
     });
     let (file, tokens) = match metered {
         Ok(Some(found)) => found,
@@ -1135,10 +1142,13 @@ mod tests {
         assert_eq!(read.len(), 2);
         let ids = (with_work.id(), without.id());
         with_work
-            .fail_unstarted("ended by its owner")
+            .fail_unstarted("ended by its owner", None)
             .await
             .unwrap();
-        without.fail_unstarted("ended by its owner").await.unwrap();
+        without
+            .fail_unstarted("ended by its owner", None)
+            .await
+            .unwrap();
 
         let settled = settle_jobs(store, &work_root, &read, Orphaned::Abandoned)
             .await

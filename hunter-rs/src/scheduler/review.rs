@@ -2108,6 +2108,18 @@ fn fresh_outputs(start: &FixStart, round: u32) -> PathBuf {
     out
 }
 
+/// Remove the omp agent directory of the reviewer's run in `ws`
+/// ([`Workspace::agent_dir`]) once it has ended: nothing resumes a
+/// reviewer's session (a round is never run twice), and the directory
+/// holds omp's databases, so it goes now rather than with the chain. As
+/// itself, should a worker have left a symlink there.
+fn drop_agent_dir(ws: &Workspace) {
+    let agent = ws.agent_dir();
+    if let Err(e) = crate::sandbox::remove_layer(&agent) {
+        tracing::warn!("removing {}: {e}", agent.display());
+    }
+}
+
 /// Run review round `label` of the chain (as people are shown it,
 /// [`shown_round`]) in `start`'s tree under `cap` tokens and
 /// `wall` seconds: a fresh session in a directory of its own
@@ -2210,6 +2222,7 @@ async fn review_round(
         .backend
         .run(&ws, &prompt, cap, wall, JobClass::Fix, None)
         .await;
+    drop_agent_dir(&ws);
     let after = tree_state(&start.ws.tree).await;
     job.record.rewrite = None;
     let rr = match run {
@@ -3077,6 +3090,7 @@ fn remaining(cap: Option<i64>, spent: &RunResult) -> Result<Option<i64>, &'stati
 /// Add `run`'s spend to the job's.
 fn add_spend(job: &mut RunResult, run: &RunResult) {
     job.tokens_new += run.tokens_new;
+    job.tokens_worked += run.tokens_worked;
     job.calls += run.calls;
     job.usage_delta = match (job.usage_delta, run.usage_delta) {
         (None, None) => None,

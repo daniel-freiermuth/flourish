@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hunter::backend::{Backend, JobClass};
-use hunter::backends::omp_scavenge::OmpScavengeBackend;
-use hunter::backends::omp_scavenge::gateway::{AuthGateway, AuthServices};
+use hunter::backends::omp_scavenge::gateway::{self, AuthGateway, AuthServices};
+use hunter::backends::omp_scavenge::{LlmProvider, OmpScavengeBackend};
 use hunter::config::Config;
 use hunter::types::RunResult;
 use support::{TempDir, listed, serve, sha_hex};
@@ -44,8 +44,11 @@ struct Fixture {
 
 impl Fixture {
     /// A config whose worker is a script recording what it was handed
-    /// into `rec/` -- its argv, its `ANTHROPIC_BASE_URL` and the clients
-    /// file as it was while it ran -- and then exiting `exit`.
+    /// into `rec/` -- its argv, its own `/proc/<pid>/cmdline`, its
+    /// `ANTHROPIC_BASE_URL` and token variable, the `models.yml` in omp's
+    /// agent directory and whether it could change it, the `--config`
+    /// file, and the clients file as it was while it ran -- and then
+    /// exiting `exit`.
     fn new(label: &str, exit: i32) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new(label);
@@ -59,10 +62,19 @@ impl Fixture {
             format!(
                 "#!/bin/sh\n\
                  printf '%s' \"$ANTHROPIC_BASE_URL\" > '{rec}/base_url'\n\
+                 printf '%s' \"${key_env}\" > '{rec}/key'\n\
                  for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{rec}/argv'\n\
+                 tr '\\0' '\\n' < /proc/$$/cmdline > '{rec}/cmdline'\n\
+                 tr '\\0' '\\n' < /proc/$PPID/cmdline > '{rec}/parent_cmdline'\n\
+                 models=\"$PI_CODING_AGENT_DIR/models.yml\"\n\
+                 cp \"$models\" '{rec}/models'\n\
+                 if printf x >> \"$models\" 2>/dev/null || rm -f \"$models\" 2>/dev/null; \
+                 then echo changed > '{rec}/models_writable'; fi\n\
+                 for a in \"$@\"; do case \"$a\" in --config=*) cp \"${{a#--config=}}\" '{rec}/config';; esac; done\n\
                  cp '{clients}' '{rec}/clients'\n\
                  exit {exit}\n",
                 rec = rec.display(),
+                key_env = gateway::KEY_ENV,
                 clients = AuthGateway::clients_file(&cfg.work_root).display(),
             ),
         )
@@ -116,47 +128,106 @@ impl Fixture {
     }
 }
 
-/// The worker is pointed at the gateway and presents, as `--api-key`, a
-/// token the clients file lists while it runs; once the run is over the
-/// file lists nothing, so the gateway refuses that token from then on.
-async fn token_lives_exactly_as_long_as_the_run(label: &str, exit: i32) {
+/// The worker is pointed at the gateway and presents a token the clients
+/// file lists while it runs, granted the configured provider's models;
+/// once the run is over the file lists nothing, so the gateway refuses
+/// that token from then on. The token is in the variable the worker's
+/// `models.yml` names as the key and nowhere on its command line
+/// (`/proc/<pid>/cmdline` is every user's to read); the `models.yml`
+/// sends the provider to the gateway with omp's `pi-native` transport,
+/// and the worker can neither change nor remove it. Only an Anthropic
+/// worker also gets `ANTHROPIC_BASE_URL`.
+async fn token_lives_exactly_as_long_as_the_run(label: &str, exit: i32, provider: LlmProvider) {
     let mut fx = Fixture::new(label, exit);
+    fx.cfg.llm_provider = provider;
     let ports = (support::fake_broker(), support::fake_gateway(fx.clients()));
     let gw = fx.gateway(ports, Duration::from_secs(5));
 
     let rr = fx.run(gw.clone()).await;
 
     assert_eq!(rr.exit_code, Some(exit), "{rr:?}");
-    assert_eq!(
-        fx.rec("base_url").as_deref(),
-        Some(format!("http://127.0.0.1:{}", ports.1).as_str())
-    );
-    let argv = fx.rec("argv").unwrap();
-    let argv: Vec<&str> = argv.lines().collect();
-    let at = argv
-        .iter()
-        .position(|a| *a == "--api-key")
-        .expect("--api-key");
-    let token = argv[at + 1];
+    let url = format!("http://127.0.0.1:{}", ports.1);
+    let base_url = (provider == LlmProvider::Anthropic).then_some(url.as_str());
+    assert_eq!(fx.rec("base_url").as_deref(), Some(base_url.unwrap_or("")));
+    let token = fx.rec("key").unwrap();
     assert_eq!(token.len(), 64, "32 random bytes, hex");
-    let during = listed(&fx.dir.join("rec").join("clients"));
-    assert_eq!(during, [sha_hex(token)], "listed while it ran, and alone");
+    // omp's own, and its parent bwrap's, which carries omp's arguments.
+    for what in ["argv", "cmdline", "parent_cmdline"] {
+        let args = fx.rec(what).unwrap();
+        assert!(args.contains("--session-dir="), "{what} recorded: {args}");
+        assert!(!args.contains(&token), "the token is not in the {what}");
+        assert!(
+            !args.lines().any(|a| a.starts_with("--api-key")),
+            "{what}: {args}"
+        );
+    }
+    assert!(
+        fx.rec("parent_cmdline")
+            .unwrap()
+            .contains("--die-with-parent"),
+        "the parent is bwrap"
+    );
+    assert_eq!(
+        fx.rec("models").as_deref(),
+        Some(
+            format!(
+                "providers:\n  {}:\n    transport: pi-native\n    baseUrl: {url}\n    \
+                 apiKey: {}\n",
+                provider.name(),
+                gateway::KEY_ENV
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(fx.rec("models_writable"), None, "models.yml is read-only");
+    let clients_during = fx.dir.join("rec").join("clients");
+    assert_eq!(
+        listed(&clients_during),
+        [sha_hex(&token)],
+        "listed while it ran, and alone"
+    );
+    let grants: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&clients_during).unwrap()).unwrap();
+    let grants: Vec<&serde_json::Value> = grants
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|client| &client["models"])
+        .collect();
+    assert_eq!(
+        grants,
+        [&serde_json::json!([format!("{}/*", provider.name())])],
+        "granted its provider's models and no other's"
+    );
     assert_eq!(
         listed(&fx.clients()),
         Vec::<String>::new(),
         "withdrawn after"
     );
-    assert!(!rr.stdout_tail.contains(token), "the token is never echoed");
+    assert!(
+        !rr.stdout_tail.contains(&token),
+        "the token is never echoed"
+    );
 }
 
 #[tokio::test]
 async fn a_finished_run_leaves_no_token_behind() {
-    token_lives_exactly_as_long_as_the_run("gw-done", 0).await;
+    token_lives_exactly_as_long_as_the_run("gw-done", 0, LlmProvider::Anthropic).await;
 }
 
 #[tokio::test]
 async fn a_failed_run_leaves_no_token_behind() {
-    token_lives_exactly_as_long_as_the_run("gw-failed", 3).await;
+    token_lives_exactly_as_long_as_the_run("gw-failed", 3, LlmProvider::Anthropic).await;
+}
+
+#[tokio::test]
+async fn a_copilot_worker_reaches_copilot_through_the_gateway() {
+    token_lives_exactly_as_long_as_the_run("gw-copilot", 0, LlmProvider::GitHubCopilot).await;
+}
+
+#[tokio::test]
+async fn a_codex_worker_reaches_codex_through_the_gateway() {
+    token_lives_exactly_as_long_as_the_run("gw-codex", 0, LlmProvider::OpenAiCodex).await;
 }
 
 /// Every run gets a token of its own, never one an earlier run had.
@@ -165,17 +236,13 @@ async fn each_run_gets_a_new_token() {
     let mut fx = Fixture::new("gw-each", 0);
     let ports = (support::fake_broker(), support::fake_gateway(fx.clients()));
     let gw = fx.gateway(ports, Duration::from_secs(5));
-    let token_of = |argv: String| {
-        let argv: Vec<String> = argv.lines().map(str::to_owned).collect();
-        let at = argv.iter().position(|a| a == "--api-key").unwrap();
-        argv[at + 1].clone()
-    };
 
     fx.run(gw.clone()).await;
-    let first = token_of(fx.rec("argv").unwrap());
+    let first = fx.rec("key").unwrap();
     fx.run(gw).await;
-    let second = token_of(fx.rec("argv").unwrap());
+    let second = fx.rec("key").unwrap();
 
+    assert_eq!(first.len(), 64);
     assert_ne!(first, second);
 }
 

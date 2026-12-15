@@ -227,6 +227,7 @@ async fn a_run_refused_its_credentials_is_held_not_counted() {
         exit_code: None,
         killed_reason: Some("auth-unavailable".to_owned()),
         tokens_new: 0,
+        tokens_worked: 0,
         calls: 0,
         session_file: None,
         duration_s: 0.0,
@@ -299,6 +300,7 @@ async fn a_worker_the_gateway_failed_under_is_held_not_counted() {
     let backend = ScriptedBackend::new(|_| RunResult {
         exit_code: Some(1),
         tokens_new: 0,
+        tokens_worked: 0,
         calls: 0,
         ..support::done()
     })

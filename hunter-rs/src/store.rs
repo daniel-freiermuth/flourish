@@ -670,6 +670,10 @@ pub struct JobOutcome<'a> {
     /// from its creation in an owning scope until its outcome is recorded.
     pub state: FinishedState,
     pub tokens_new: i64,
+    /// Of `tokens_new`, what the conversation's own turns spent
+    /// (`RunResult::tokens_worked`): whether the attempt did any work
+    /// ([`Store::resume_chain_stats`]).
+    pub tokens_worked: i64,
     pub calls: i64,
     pub exit_code: Option<i64>,
     pub killed_reason: Option<&'a str>,
@@ -3133,11 +3137,15 @@ impl Store {
     /// the job's size rather than about the chain being stuck.
     ///
     /// `attempts` counts the initial attempt always, a cap-killed one
-    /// always, and any other resumed one only when it has positive
-    /// metered spend: a handoff that spent nothing or recorded no spend
-    /// (a provider failure before the first response) was not a try at
-    /// the work. Cap kills count regardless because they re-suspend
-    /// automatically, so the count must bound them on its own.
+    /// always, and any other resumed one only when it did work: positive
+    /// `tokens_worked`, the conversation's own turns, read as
+    /// `COALESCE(tokens_worked, tokens_new, 0)` so a row from before
+    /// migration 043 answers by its spend, as it did then. A handoff that
+    /// did nothing (a provider failure before the first response, an
+    /// outage) was not a try at the work, though omp may have spent on
+    /// judging the first turn's effort by then. Cap kills count regardless
+    /// because they re-suspend automatically, so the count must bound
+    /// them on its own.
     ///
     /// Walks BOTH ways — to predecessors via `resumed_from` and to
     /// successors via the rows that name this one — because `job_id`
@@ -3204,7 +3212,7 @@ impl Store {
             SELECT COALESCE(SUM(tokens_new), 0) AS "total!: i64",
                    COALESCE(SUM(killed_reason IS NOT 'shutdown'
                                 AND (resumed_from IS NULL OR killed_reason = 'cap'
-                                     OR COALESCE(tokens_new, 0) > 0)
+                                     OR COALESCE(tokens_worked, tokens_new, 0) > 0)
                                 AND NOT (resumed_from IS NOT NULL AND ended_step IS NOT NULL
                                          AND ended_step IS NOT
                                              (SELECT p.ended_step FROM jobs p
@@ -3212,7 +3220,7 @@ impl Store {
                        AS "attempts!: i64",
                    COALESCE(SUM(killed_reason IS NOT 'shutdown'
                                 AND (resumed_from IS NULL OR killed_reason = 'cap'
-                                     OR COALESCE(tokens_new, 0) > 0)), 0) AS "runs!: i64",
+                                     OR COALESCE(tokens_worked, tokens_new, 0) > 0)), 0) AS "runs!: i64",
                    COALESCE(MAX(tokens_new), 0) AS "max_single!: i64"
             FROM jobs WHERE id IN (SELECT id FROM chain)
               AND (?3 IS NULL OR started_at > ?3)
@@ -3828,10 +3836,17 @@ impl Store {
         }
     }
 
-    /// Record a job that never ran: `failed`, finished now, with `notes`
-    /// saying why. `tokens_new` stays NULL rather than 0 — nothing was
-    /// spawned, so there is no spend to know, and a 0 would be read back by
-    /// the per-kind estimate as a job that cost nothing. Takes an
+    /// Record a job whose worker never got to its work: `failed`, finished
+    /// now, with `notes` saying why, and the spend of its run, `run`, when
+    /// it spent anything: `tokens_new`, `calls`, and `tokens_worked`, which
+    /// is 0 for such a run (it did no work, [`Self::resume_chain_stats`]).
+    /// A run may spend before it works (with `auto` thinking omp pays the
+    /// effort judgment before the first turn), and what it spent is the
+    /// window's either way: recorded, it reaches the budget's ledger
+    /// ([`crate::backend::SpendLedger`]) like any finished job's. Without
+    /// spend (nothing was spawned, or nothing metered) the three stay NULL
+    /// rather than 0: there is no spend to know, and a 0 would be read back
+    /// by the per-kind estimate as a job that cost nothing. Takes an
     /// [`Owner`], which only `crate::recovery` makes, inside
     /// [`RunningJob::fail_unstarted`](crate::recovery::RunningJob::fail_unstarted):
     /// only the job's owner ends it.
@@ -3840,14 +3855,26 @@ impl Store {
         _owner: &Owner,
         job_id: i64,
         notes: &str,
+        run: Option<&crate::types::RunResult>,
     ) -> sqlx::Result<()> {
         let failed = JobState::Failed;
         let now = now_ms();
+        let spent = run.filter(|rr| rr.tokens_new > 0);
+        let (tokens, worked, calls) = (
+            spent.map(|rr| rr.tokens_new),
+            spent.map(|rr| rr.tokens_worked),
+            spent.map(|rr| rr.calls),
+        );
         sqlx::query!(
-            "UPDATE jobs SET state = ?1, pid = NULL, notes = ?2, finished_at = ?3 WHERE id = ?4",
+            "UPDATE jobs SET state = ?1, pid = NULL, notes = ?2, finished_at = ?3,
+                             tokens_new = ?4, tokens_worked = ?5, calls = ?6
+             WHERE id = ?7",
             failed,
             notes,
             now,
+            tokens,
+            worked,
+            calls,
             job_id
         )
         .execute(&self.pool)
@@ -4065,6 +4092,7 @@ impl Store {
         let JobOutcome {
             state,
             tokens_new,
+            tokens_worked,
             calls,
             exit_code,
             killed_reason,
@@ -4083,7 +4111,7 @@ impl Store {
             "UPDATE jobs SET state = ?1, pid = NULL, tokens_new = ?2, calls = ?3, \
              exit_code = ?4, killed_reason = ?5, session_file = ?6, notes = ?7, \
              model = ?8, usage_delta = ?9, finished_at = ?10, \
-             ended_step = json_extract(?12, '$.step') \
+             ended_step = json_extract(?12, '$.step'), tokens_worked = ?13 \
              WHERE id = ?11",
             state,
             tokens_new,
@@ -4096,7 +4124,8 @@ impl Store {
             usage_delta,
             finished_at,
             job_id,
-            step
+            step,
+            tokens_worked
         )
         .execute(&mut *tx)
         .await?;

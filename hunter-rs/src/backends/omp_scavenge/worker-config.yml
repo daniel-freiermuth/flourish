@@ -1,0 +1,180 @@
+# The omp settings every hunter worker runs with. Compiled into the
+# daemon (harness.rs, WORKER_CONFIG) and handed to each worker as
+# `--config`: an overlay above the agent directory's config.yml and the
+# repo's `.omp/config.yml`, read-only in the sandbox. The daemon adds per
+# run (harness::worker_config) every bundled agent's model, thinking
+# level, advisor and prewalk, under `task` at the end of this file, and
+# `modelRoles`:
+# every role omp knows, pinned to hunter's models (config.json `models`,
+# exact ids).
+#
+# A setting omp binds to an environment variable takes the variable over
+# this file, and omp fills unset variables from `.env` files: the daemon
+# pins each such variable to the value set here (harness::SETTING_ENV_PINS;
+# sandbox_test checks every setting here against omp's list).
+#
+# Measured against omp 18.12.3 with a stub provider: a worker with these
+# settings sends the operator's request controls (thinking `auto`: a
+# reasoning-effort judgment before the turn) and the same tools as an
+# empty home (read, bash, edit, eval, glob, grep, task, wait, todo,
+# web_search, write); the operator's own settings added `learn` and
+# `manage_skill` and memory, an empty home thinks at `high` throughout.
+
+# omp's default is `high`; the operator works at `auto`, where a cheap
+# judgment picks the effort per turn.
+defaultThinkingLevel: auto
+# Every run gets its own session directory (harness.rs); never continue
+# whatever session omp last had for a cwd.
+autoResume: false
+# Nothing a worker learns outlives its job: no lesson capture, no
+# memory backend, no skills (neither the home layer's nor the repo's).
+autolearn:
+  enabled: false
+memory:
+  backend: "off"
+skills:
+  enabled: false
+# No tool-issue reports into a home nobody reads.
+dev:
+  autoqa: false
+
+# No model but hunter's (the roles and agents added per run): every
+# other setting of omp 19.4.2 that picks a model is pinned to off or to
+# its default, so a repo's .omp/config.yml cannot name one. `null` hides
+# a lower layer's value -- a record's whole, measured: `{}` would merge
+# with the repo's entries, `null` leaves none -- and `[]` replaces an
+# array.
+prewalk:
+  enabled: false
+  auto: "off"
+retry:
+  # Falling back to another model when one fails.
+  modelFallback: false
+  fallbackChains: null
+  # Cost: retries of a failed call (omp's default), and no switching to
+  # another account or model ahead of a usage limit.
+  maxRetries: 10
+  usageAwareFallback: false
+# The models the session may use: all (a repo's list could leave out
+# hunter's), and no presets to switch to.
+enabledModels: []
+modelPresets: null
+# Single-purpose models of tools and of the memory backends (off), and
+# the edit mode in which a model writes each edit (`magic`).
+edit:
+  mode: hashline
+  magic:
+    model: null
+find:
+  verifyModel: null
+spotlight:
+  model: null
+  # Tool output shaped by the Stencil Spotlight service.
+  experiment:
+    enabled: false
+sharpshooter:
+  model: null
+mnemopi:
+  llmModel: null
+
+# Cost: what a request is billed at, how much it may think and carry,
+# and how many requests a run makes, each at omp 19.4.2's default (its
+# standard price) unless said otherwise, so a repo's config cannot
+# raise it. Settings whose other values only lower cost (a lower effort
+# cap, fewer concurrent requests) or that act only in an interactive
+# terminal (recap, completion probes) stay the repo's.
+#
+# Standard processing: no priority/fast tier on any provider, for
+# subagents (`none`, not omp's `inherit`, which follows the main
+# agent's live tier) and the advisor too, nor per agent.
+tier:
+  anthropic: none
+  openai: none
+  google: none
+  devin: none
+  advisor: none
+  subagent: none
+providers:
+  anthropic:
+    # A refused request retried on Claude Opus server-side.
+    serverSideFallback: false
+    slowMode: "off"
+  fireworksTier: standard
+  openrouterVariant: default
+  # The highest effort `auto` may pick: one below the top, so only an
+  # explicit `ultrathink` bills `max`.
+  autoThinkingMaxEffort: xhigh
+  # Prompt caching as omp tunes it: `none` would bill every turn's
+  # whole context uncached, `long` the dearer long-lived cache writes.
+  cacheRetention: auto
+  cacheWarming: idle
+  cacheWarmingStrategy: auto
+  cacheWarmingCompactPercent: 60
+  cacheWarmingCompactTokens: 150000
+provider:
+  appendOnlyContext: auto
+# No premium-priced large context windows, no switch to a larger-context
+# model on overflow.
+extendedContext: false
+contextPromotion:
+  enabled: false
+# Context kept small: compaction on, at omp's thresholds, done locally
+# or by the model's own provider (no `remoteEndpoint`), and no system
+# prompt rendered as images (which loses its prompt caching).
+compaction:
+  enabled: true
+  thresholdPercent: -1
+  thresholdTokens: -1
+  reserveTokens: null
+  keepRecentTokens: 20000
+  summaryMaxTokens: null
+  remoteEndpoint: null
+  methodOrder: ["remote", "snapcompact", "handoff", "shake", "soft"]
+  modelThresholdsEnabled: true
+  modelThresholds: null
+snapcompact:
+  systemPrompt: none
+# Thinking budgets of the effort levels.
+thinkingBudgets:
+  minimal: 1024
+  low: 2048
+  medium: 8192
+  high: 16384
+  xhigh: 32768
+  max: 32768
+# No second model reviewing every turn.
+advisor:
+  enabled: false
+# The stream loop guard that stops a model repeating itself.
+model:
+  loopGuard:
+    enabled: true
+# hunter's run has hunter's budget (its token cap), not the repo's.
+session:
+  maxCost: null
+  warnCost: null
+
+# Subagents: no other model (above) and no more of them, deeper, longer
+# or thinking harder than omp's defaults allow.
+task:
+  # Switching an agent to another model mid-run.
+  prewalk: false
+  agentPrewalkAuto: null
+  # A model named per `task` call.
+  perCallModel: "off"
+  perCallModelAllow: []
+  agentServiceTierOverrides: null
+  agentCompactionThresholdOverrides: null
+  enableEffort: false
+  maxConcurrency: 32
+  maxRecursionDepth: 1
+  softRequestBudget: 200
+  agentSoftRequestBudget: null
+  autoParallel: "off"
+  eager: default
+  # Last in this file: per run (harness::worker_config), each bundled
+  # agent's model and thinking level (`agentModelOverrides`), advisor
+  # and prewalk (`agentAdvisor`, `agentPrewalk`, both `off`), tried
+  # before the agent's own frontmatter, so a repo's agent of the same
+  # name (`.omp/agents/task.md`, which replaces the bundled one) runs
+  # as hunter's, not as its frontmatter says.
