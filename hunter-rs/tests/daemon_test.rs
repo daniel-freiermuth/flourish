@@ -1380,6 +1380,7 @@ async fn a_daemon_started_with_sighup_ignored_runs_on_through_a_hangup() {
 
 /// The pids of the processes running `sleep 600` in the cgroup `dir` and
 /// below it: the fake omp's auth broker and gateway ([`FakeBins::omp`]).
+/// A cgroup that goes away while it is walked holds none.
 fn auth_sleeps_in(dir: &std::path::Path) -> Vec<u32> {
     let mut pids: Vec<u32> = std::fs::read_to_string(dir.join("cgroup.procs"))
         .unwrap_or_default()
@@ -1389,7 +1390,7 @@ fn auth_sleeps_in(dir: &std::path::Path) -> Vec<u32> {
             std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c == b"sleep\x00600\x00")
         })
         .collect();
-    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if entry.file_type().is_ok_and(|t| t.is_dir()) {
             pids.extend(auth_sleeps_in(&entry.path()));
         }
