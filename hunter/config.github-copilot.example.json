@@ -9,5 +9,6 @@
   "serve": { "port": 8377 },
   "feedback": { "bots": [] },
   "models": { "default": "github-copilot/gpt-6.1-sol", "smol": "github-copilot/gpt-5-mini", "hunt": null, "fix": null },
-  "backend": { "type": "omp-scavenge", "llmProvider": "github-copilot" }
+  "backend": { "type": "omp-scavenge", "llmProvider": "github-copilot" },
+  "sandbox": { "extraPaths": ["~/.local/share/uv"] }
 }

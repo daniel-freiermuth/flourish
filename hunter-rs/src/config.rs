@@ -61,6 +61,14 @@ struct RawConfig {
     network: RawNetwork,
     #[serde(rename = "authGateway")]
     auth_gateway: RawAuthGateway,
+    sandbox: RawSandbox,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawSandbox {
+    #[serde(rename = "extraPaths")]
+    extra_paths: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -334,6 +342,10 @@ pub struct Config {
     /// Used only for a provider whose workers go through the gateway
     /// (`backends::omp_scavenge::gateway`).
     pub auth_gateway: AuthGatewayConfig,
+    /// sandbox.extraPaths — directories of tool data outside the sandbox's
+    /// own cache list a worker sees copy-on-write, as it sees those
+    /// (`crate::sandbox`): absolute, `~` resolved against `HOME` at load.
+    pub sandbox_extra_paths: Vec<PathBuf>,
 
     pub hunt_max_wall_s: i64,
     pub hunt_max_findings: i64,
@@ -372,6 +384,29 @@ impl Config {
             self.model_fix.as_deref()
         };
         specific.or(self.model_default.as_deref())
+    }
+
+    /// The configured models that look like short names (no digit in the
+    /// id after the provider: `anthropic/opus`), which a sandboxed omp
+    /// resolves without the operator's omp state and so may resolve to an
+    /// older model than the operator's own omp does. Only a hint for a
+    /// startup warning: ids are not validated.
+    pub fn short_model_names(&self) -> Vec<&str> {
+        [
+            &self.model_default,
+            &self.model_smol,
+            &self.model_hunt,
+            &self.model_fix,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|m| {
+            !m.rsplit('/')
+                .next()
+                .is_some_and(|id| id.contains(|c: char| c.is_ascii_digit()))
+        })
+        .collect()
     }
 }
 
@@ -653,9 +688,41 @@ impl Config {
                 }
             }
         };
+        let work_root = resolve(raw.work_root.as_deref().unwrap_or("data"));
+        let sandbox_extra_paths = raw
+            .sandbox
+            .extra_paths
+            .iter()
+            .map(|raw_path| {
+                let path = crate::sandbox::expand_home(raw_path).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{}: sandbox.extraPaths entry {raw_path:?} must be an absolute path \
+                         or start with ~/ (with HOME set)",
+                        cfg_path.display()
+                    )
+                })?;
+                if let Some(secret) = crate::sandbox::credential_overlap(&path) {
+                    anyhow::bail!(
+                        "{}: sandbox.extraPaths entry {raw_path:?} overlaps {}, which holds \
+                         credentials no worker may see",
+                        cfg_path.display(),
+                        secret.display()
+                    );
+                }
+                if crate::sandbox::overlaps_work_root(&path, &work_root) {
+                    anyhow::bail!(
+                        "{}: sandbox.extraPaths entry {raw_path:?} overlaps the work root {}, \
+                         which holds every job's files",
+                        cfg_path.display(),
+                        work_root.display()
+                    );
+                }
+                Ok(path)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         Ok(Self {
-            work_root: resolve(raw.work_root.as_deref().unwrap_or("data")),
+            work_root,
             db_path: resolve(raw.db_path.as_deref().unwrap_or("data/hunter.db")),
             serve_port: raw.serve.port.unwrap_or(8377),
             serve_host,
@@ -681,6 +748,7 @@ impl Config {
             provider_hosts: raw.backend.provider_hosts,
             network_gate: raw.network.gate.unwrap_or(true),
             auth_gateway,
+            sandbox_extra_paths,
             hunt_max_wall_s,
             hunt_max_findings: raw.hunt.max_findings.unwrap_or(8),
             hunt_rehunt_days: raw.hunt.rehunt_days.unwrap_or(90),

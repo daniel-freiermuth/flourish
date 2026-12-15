@@ -948,6 +948,29 @@ async fn the_sweep_passes_a_tree_less_workspace_without_waiting_for_its_clone() 
     assert!(kept.session.is_dir(), "and left the workspace as it was");
 }
 
+/// A chain's `/tmp` goes with its tree: a run cut short by a dead daemon
+/// left something there, and releasing the tree clears it, a locked
+/// directory included.
+#[tokio::test]
+async fn releasing_a_tree_clears_its_chains_tmp() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture("ws-release-tmp", "main").await;
+    let ws = made_workspace(&f, 10, "done", hunter::util::now_ms() - 1_000).await;
+    let tmp = hunter::sandbox::scratch_dir(&ws.root);
+    std::fs::create_dir_all(tmp.join("locked")).unwrap();
+    std::fs::write(tmp.join("left"), "x").unwrap();
+    std::fs::set_permissions(tmp.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let permit = permit(&f).await;
+    let chain = chain(&f, ws.origin_id).await;
+
+    let released = workspace::release_if_idle(&f.store, &permit, &f.cfg.work_root, &chain)
+        .await
+        .unwrap();
+
+    assert!(released);
+    assert!(!tmp.exists(), "{} survived the release", tmp.display());
+}
+
 // -- build caches: everything in a clone git does not track ------------------
 
 /// [`fixture`] with the work root whose `repos/repo-1` its clone is, so the
@@ -1021,6 +1044,37 @@ async fn the_sweep_keeps_a_clones_build_caches_within_the_cap() {
     for cache in &caches {
         assert!(cache.exists(), "{} is kept", cache.display());
     }
+}
+
+/// The repo's sandbox home layer counts toward the cap with the clone's
+/// untracked files: neither alone is over it here, both together are, and
+/// then both go -- the layer with the `work/work` directory overlayfs
+/// leaves mode 000.
+#[tokio::test]
+async fn the_sweep_counts_and_clears_the_repos_home_layer_with_its_caches() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = own_clone_fixture("ws-cache-layer").await;
+    let caches = add_build_caches(&f.clone);
+    let layer = hunter::sandbox::home_layer(&f.cfg.work_root, 1);
+    let blob = layer.join("home/.cache/blob");
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, vec![7u8; 256 << 10]).unwrap();
+    let work = layer.join("overlays/.rustup/work/work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let report = sweep_with_cap(&f, 400 << 10).await;
+    assert_eq!(report.caches_cleared, 0, "within the cap together");
+    assert!(blob.exists());
+
+    let report = sweep_with_cap(&f, 300 << 10).await;
+    assert_eq!(report.caches_cleared, 1, "the layer counted: {report:?}");
+    assert!(
+        report.cache_bytes_cleared >= 320 << 10,
+        "both counted: {report:?}"
+    );
+    assert!(!layer.exists(), "the layer is gone");
+    assert!(caches.iter().all(|c| !c.exists()));
 }
 
 /// Cargo hard-links each binary from `deps/` into the profile directory:
@@ -1119,6 +1173,26 @@ async fn the_sweep_never_clears_a_clone_outside_the_work_roots_repos() {
 
     let report = sweep_with_cap(&f, 1).await;
     assert_eq!(report.caches_cleared, 0);
+    for cache in &caches {
+        assert!(cache.exists(), "{} is kept", cache.display());
+    }
+}
+
+/// The home layer of a repo whose row names the operator's own checkout
+/// is hunter's all the same: it counts toward the cap and goes over it,
+/// while the checkout's own untracked files stay.
+#[tokio::test]
+async fn the_sweep_caps_the_home_layer_of_a_repo_in_the_operators_checkout() {
+    let f = fixture("ws-cache-foreign-layer", "main").await;
+    let caches = add_build_caches(&f.clone);
+    let blob = hunter::sandbox::home_layer(&f.cfg.work_root, 1).join("home/blob");
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, vec![7u8; 64 << 10]).unwrap();
+
+    let report = sweep_with_cap(&f, 1).await;
+
+    assert_eq!(report.caches_cleared, 1, "{report:?}");
+    assert!(!blob.exists());
     for cache in &caches {
         assert!(cache.exists(), "{} is kept", cache.display());
     }

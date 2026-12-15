@@ -3396,6 +3396,17 @@ async fn prior_findings(
     Ok((suppressed, known))
 }
 
+/// A scan's workspace for its worker run: its findings file `out_path`
+/// and the reconfirmation file beside it
+/// (`suppression::reconfirmed_path`), the two files outside the
+/// workspace its playbook names, declared as the run's outputs. The
+/// sandbox shows a worker no undeclared file of `<work_root>/out`, so a
+/// file left out here would never reach the daemon.
+fn scan_workspace(ws: &Workspace, out_path: &Path) -> Workspace {
+    ws.writing(out_path.to_owned())
+        .writing(crate::suppression::reconfirmed_path(out_path))
+}
+
 /// Run a hunt job (`scheduler.run_hunt`).
 ///
 /// A resumed `attempt` continues a suspended one: no sync, the diff
@@ -3724,7 +3735,7 @@ pub async fn run_hunt(
     let model = cfg.model_for("hunt");
     let rr = match backend
         .run(
-            &ws,
+            &scan_workspace(&ws, &out_path),
             &prompt,
             cap,
             cfg.hunt_max_wall_s,
@@ -4155,7 +4166,7 @@ pub async fn run_recheck(
     let model = cfg.model_for("hunt");
     let rr = match backend
         .run(
-            &ws,
+            &ws.writing(out_path.clone()),
             &prompt,
             cap,
             cfg.hunt_max_wall_s,
@@ -4657,7 +4668,7 @@ async fn run_analysis_job<K: AnalysisKind>(
     let model = cfg.model_for("hunt");
     let rr = match backend
         .run(
-            &ws,
+            &scan_workspace(&ws, &out_path),
             &prompt,
             cap,
             cfg.hunt_max_wall_s,

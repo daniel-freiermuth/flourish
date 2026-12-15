@@ -659,6 +659,11 @@ pub enum Unheld<'a> {
     /// prefixes over the whole tree, and no external diff, textconv or
     /// color.
     Diff { from: &'a str, to: &'a str },
+    /// `config --get <key>`: the value the operator's effective git
+    /// configuration gives `key` in `dir` (system, global, the clone's
+    /// own, includes and `includeIf` followed); rc 1 when unset. Reads,
+    /// never writes.
+    Config { key: &'a str },
 }
 
 /// How an [`Unheld::Push`] may replace the remote branch.
@@ -762,6 +767,7 @@ impl Unheld<'_> {
                     "--",
                 ]);
             }
+            Self::Config { key } => args.extend(["config", "--get", key]),
         }
         run_git(dir, &args, timeout_s)
     }
