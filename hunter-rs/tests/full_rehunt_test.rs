@@ -132,7 +132,7 @@ impl Fixture {
 
     /// The suspended chain the resume tier offers next.
     async fn resume_plan(&self) -> hunter::scheduler::ResumePlan {
-        match pick_next(&support::scope(&self.store), &self.cfg, None)
+        match pick_next(&support::scope(&self.store), &self.cfg)
             .await
             .unwrap()
         {
@@ -144,7 +144,7 @@ impl Fixture {
     /// Whether the next pick is the repo's hunt, started cold.
     async fn hunt_is_picked(&self) -> bool {
         matches!(
-            pick_next(&support::scope(&self.store), &self.cfg, None)
+            pick_next(&support::scope(&self.store), &self.cfg)
                 .await
                 .unwrap(),
             Some(Candidate::Repo {
@@ -278,7 +278,7 @@ async fn a_requested_rehunt_runs_now_over_the_complete_history() {
     .await;
     let head = f.tip();
     assert!(
-        pick_next(&support::scope(&f.store), &f.cfg, None)
+        pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
             .is_none(),
@@ -317,7 +317,7 @@ async fn a_requested_rehunt_runs_now_over_the_complete_history() {
     assert!(after.last_full_hunt_at > before.last_full_hunt_at);
     assert_eq!(after.last_hunt_sha.as_deref(), Some(head.as_str()));
     assert!(
-        pick_next(&support::scope(&f.store), &f.cfg, None)
+        pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
             .is_none(),
@@ -453,11 +453,11 @@ async fn a_failed_requested_hunt_waits_for_the_next_hunt_turn() {
         exit_code: Some(1),
         ..done()
     });
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &failing, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &failing).await;
     assert_eq!(summary.state, Some(JobState::Failed), "{summary:?}");
 
     assert!(
-        pick_next(&support::scope(&f.store), &f.cfg, None)
+        pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
             .is_none(),
@@ -678,13 +678,12 @@ async fn a_requested_hunt_whose_fetch_fails_waits_for_the_next_hunt_turn() {
         &mut support::jobs(&f.store),
         &f.cfg,
         &ScriptedBackend::noop(),
-        None,
     )
     .await;
 
     assert!(summary.error.is_some(), "{summary:?}");
     assert!(
-        pick_next(&support::scope(&f.store), &f.cfg, None)
+        pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
             .is_none(),

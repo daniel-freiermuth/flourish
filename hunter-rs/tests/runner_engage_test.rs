@@ -636,7 +636,7 @@ async fn a_failed_withdrawal_counts_toward_the_engage_streak() {
         .expect("held at the limit");
     assert_eq!(hold.reason, hunter::domain::HoldReason::Stuck);
     assert!(hold.detail.starts_with("PR close failed"), "{hold:?}");
-    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap();
     assert!(
@@ -702,7 +702,7 @@ async fn a_withdrawal_spends_only_a_once_override() {
             let left = if close_fails { Some(mode) } else { left };
             assert_eq!(after.budget_override, left, "{outcome}, {mode} override");
             if !close_fails {
-                let next = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+                let next = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
                     .await
                     .unwrap()
                     .expect("the closed PR's harvest is pending");
@@ -1513,7 +1513,7 @@ async fn assert_left_for_the_cold_harvest(f: &Fixture, tree: &std::path::Path) {
         "a failed handoff is not a harvest failure"
     );
     assert!(!tree.exists(), "the chain's tree must be released");
-    match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap()
     {
@@ -3142,7 +3142,7 @@ async fn a_conflict_recorded_while_an_engage_was_suspended_stays_flagged_after_i
     let unseen = f.pr_row().await.attention_fingerprint.clone();
     assert_ne!(unseen.as_deref(), Some(FP), "the conflict is recorded");
 
-    let plan = match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let plan = match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap()
     {
@@ -3362,7 +3362,7 @@ async fn a_kept_engage_retries_its_publish_without_a_worker_run() {
             .await
             .unwrap();
         let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
                 .await
                 .unwrap()
         else {
@@ -3443,7 +3443,7 @@ async fn an_engage_whose_reply_was_refused_after_its_push_only_replies_again() {
         .unwrap()
         .map(|j| j.id);
     assert_eq!(checkpoint, refused.job_id, "kept to reply");
-    let waits = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let waits = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap();
     assert!(
@@ -3465,7 +3465,7 @@ async fn an_engage_whose_reply_was_refused_after_its_push_only_replies_again() {
         .unwrap();
     bins.ok("gh", PR_VIEW_JSON);
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -3546,7 +3546,7 @@ async fn a_kept_engage_that_cannot_read_the_branch_does_not_push_again() {
     git(&clone, &["config", "--unset-all", &key]);
     push_to(&f, Some("/nonexistent/remote.git")).await;
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -3606,7 +3606,7 @@ async fn released_plan(f: &Fixture) -> hunter::scheduler::ResumePlan {
     )
     .await;
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -3695,7 +3695,7 @@ async fn a_kept_engage_is_redecided_after_new_feedback() {
     );
     drop(pass);
 
-    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap();
 
@@ -3736,7 +3736,7 @@ async fn redecided(f: &Fixture, head: &str, synced_at: i64, activity: Option<i64
         .execute(&pool)
         .await
         .unwrap();
-    match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap()
     {
@@ -3809,7 +3809,7 @@ async fn redecided_after_refused_retry(f: &Fixture, bins: &FakeBins, offset: i64
     std::thread::sleep(std::time::Duration::from_millis(5));
     bins.ok_unless_action("gh", "pr comment", PR_VIEW_JSON);
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -3961,8 +3961,7 @@ async fn a_refused_reply_while_the_provider_is_down_counts_as_a_refusal() {
         .needing(&[provider])
         .offline(&[provider]);
 
-    let again =
-        hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &down, None).await;
+    let again = hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &down).await;
 
     assert_eq!(again.outcome.as_deref(), Some("retry"), "{again:?}");
     assert_eq!(again.unreachable, None, "{again:?}");
@@ -4104,7 +4103,7 @@ async fn a_kept_engage_does_not_push_over_a_rewind_to_its_start() {
         &["update-ref", &format!("refs/heads/{BRANCH}"), start.trim()],
     );
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -4190,7 +4189,7 @@ async fn withdrawal_reason_posted_once(comment_errs: bool) {
         .await
         .unwrap();
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -4282,7 +4281,7 @@ async fn a_reply_that_landed_despite_an_error_is_not_posted_again() {
             .await
             .unwrap();
         let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
                 .await
                 .unwrap()
         else {
@@ -4464,7 +4463,7 @@ async fn suspend_and_resume(
 
     meanwhile();
 
-    let plan = match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let plan = match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap()
     {
@@ -4884,7 +4883,7 @@ async fn an_engage_whose_pr_will_not_load_is_held_through_the_cycle() {
 
     for _ in 0..3 {
         let summary =
-            hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &never, None).await;
+            hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &never).await;
         assert!(summary.error.is_some(), "{summary:?}");
     }
 
@@ -4932,7 +4931,7 @@ async fn a_held_engage_stays_held_through_new_pr_activity() {
         .await
         .expect("still held");
     assert!(after.new_activity);
-    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap();
     assert!(
@@ -4955,7 +4954,7 @@ async fn a_paused_engage_continues_without_the_forge() {
     assert_eq!(paused.outcome.as_deref(), Some("suspended"));
     bins.script("gh", "echo 'dial tcp: no route to host' >&2\nexit 1");
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -5003,7 +5002,7 @@ async fn a_paused_engage_whose_pr_merged_meanwhile_does_not_resume() {
     assert_eq!(paused.outcome.as_deref(), Some("suspended"));
     gh_merged(&bins);
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -5190,7 +5189,7 @@ async fn paused_then_served_at(
             .unwrap();
     }
     f.cfg.network_gate = true;
-    match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap()
     {
@@ -5246,7 +5245,7 @@ async fn a_failed_reply_counts_only_while_the_forge_is_reachable() {
         assert_eq!(summary.unreachable.as_deref(), Some(host), "{summary:?}");
         assert_eq!(streak, 0, "the network's failure counts nothing");
         let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
                 .await
                 .unwrap()
         else {
@@ -5601,7 +5600,7 @@ async fn an_ended_pr_the_sync_cannot_record_holds_its_engage() {
             .starts_with(hunter::scheduler::PR_END_UNRECORDED),
         "{hold:?}"
     );
-    let next = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let next = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap();
     assert!(
@@ -5888,7 +5887,7 @@ async fn continue_held(f: &Fixture) -> String {
     )
     .await;
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {

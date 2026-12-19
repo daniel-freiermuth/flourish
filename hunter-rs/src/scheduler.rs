@@ -445,12 +445,8 @@ fn engage_held_back(mode: Pick<'_>, fid: i64) -> bool {
 /// only the job lane can open, and the writes take it from here
 /// ([`Pick::Run`]). Nothing else -- an admin duty, a handler -- can end a
 /// chain between the job lane's pick and its job.
-pub async fn pick_next(
-    scope: &CycleScope<'_>,
-    cfg: &Config,
-    force_repo: Option<&str>,
-) -> anyhow::Result<Option<Candidate>> {
-    select(scope.store(), cfg, force_repo, Pick::Run(scope), None, &[]).await
+pub async fn pick_next(scope: &CycleScope<'_>, cfg: &Config) -> anyhow::Result<Option<Candidate>> {
+    select(scope.store(), cfg, Pick::Run(scope), None, &[]).await
 }
 
 /// [`pick_next`] passing over the work of the repos in `offline`, whose
@@ -459,18 +455,9 @@ pub async fn pick_next(
 async fn pick_reachable(
     scope: &CycleScope<'_>,
     cfg: &Config,
-    force_repo: Option<&str>,
     offline: &[i64],
 ) -> anyhow::Result<Option<Candidate>> {
-    select(
-        scope.store(),
-        cfg,
-        force_repo,
-        Pick::Run(scope),
-        None,
-        offline,
-    )
-    .await
+    select(scope.store(), cfg, Pick::Run(scope), None, offline).await
 }
 
 /// A kept attempt whose retry only publishes, at no model cost
@@ -483,18 +470,9 @@ async fn pick_reachable(
 pub async fn pick_free(
     scope: &CycleScope<'_>,
     cfg: &Config,
-    force_repo: Option<&str>,
     tried: &[i64],
 ) -> anyhow::Result<Option<Candidate>> {
-    select(
-        scope.store(),
-        cfg,
-        force_repo,
-        Pick::Run(scope),
-        Some(tried),
-        &[],
-    )
-    .await
+    select(scope.store(), cfg, Pick::Run(scope), Some(tried), &[]).await
 }
 
 /// The `/api/summary` "what's next" preview: [`pick_next`]'s selection
@@ -507,13 +485,13 @@ pub async fn pick_free(
 /// preview names the fresh start a given-up chain makes way for, even
 /// where the scheduler's count ends that work instead.
 pub async fn preview_next(store: &Store, cfg: &Config) -> anyhow::Result<Option<Candidate>> {
-    select(store, cfg, None, Pick::Preview, None, &[]).await
+    select(store, cfg, Pick::Preview, None, &[]).await
 }
 
 /// [`pick_free`]'s choice, without its writes: what the summary previews
 /// when [`preview_next`]'s candidate would be denied.
 pub async fn preview_free(store: &Store, cfg: &Config) -> anyhow::Result<Option<Candidate>> {
-    select(store, cfg, None, Pick::Preview, Some(&[]), &[]).await
+    select(store, cfg, Pick::Preview, Some(&[]), &[]).await
 }
 
 /// Whether a selection records what it finds on the way, and with what
@@ -538,7 +516,6 @@ enum Pick<'s> {
 async fn select(
     store: &Store,
     cfg: &Config,
-    force_repo: Option<&str>,
     mode: Pick<'_>,
     free_only: Option<&[i64]>,
     offline: &[i64],
@@ -548,22 +525,6 @@ async fn select(
     let mut pending_harvest = store.list_pending_harvest().await?;
     let mut queued = findings_with_status(store, FindingStatus::Queued).await?;
 
-    let force_id: Option<i64> = if let Some(name) = force_repo {
-        let r = store
-            .get_repo_by_name(name)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("unknown repo {name:?}"))?;
-        Some(r.id)
-    } else {
-        None
-    };
-
-    if let Some(rid) = force_id {
-        rechecking.retain(|f| f.repo_id == rid);
-        attention.retain(|f| f.repo_id == rid);
-        pending_harvest.retain(|f| f.repo_id == rid);
-        queued.retain(|f| f.repo_id == rid);
-    }
     for tier in [
         &mut rechecking,
         &mut attention,
@@ -604,8 +565,7 @@ async fn select(
     let pr_kind: JobKind = PrJobKind::Review.into();
     let mut due_reviews = store.list_due_pr_reviews(now_ms()).await?;
     due_reviews.retain(|r| {
-        force_id.is_none_or(|rid| r.repo_id == rid)
-            && !offline.contains(&r.repo_id)
+        !offline.contains(&r.repo_id)
             && !busy(JobPlace::RepoWork {
                 repo_id: r.repo_id,
                 kind: pr_kind,
@@ -642,8 +602,7 @@ async fn select(
                 match finding_pick(store, cfg, kind, f, false, mode).await? {
                     Picked::Work(c) if c.is_free() => return Ok(Some(c)),
                     Picked::Ended => {
-                        return Box::pin(select(store, cfg, force_repo, mode, free_only, offline))
-                            .await;
+                        return Box::pin(select(store, cfg, mode, free_only, offline)).await;
                     }
                     Picked::Work(_) | Picked::Nothing => {}
                 }
@@ -667,7 +626,7 @@ async fn select(
                     // Its given-up chain just ended `f`'s work, which may
                     // have held it: select again, from the top.
                     Picked::Ended => {
-                        return Box::pin(select(store, cfg, force_repo, mode, None, offline)).await;
+                        return Box::pin(select(store, cfg, mode, None, offline)).await;
                     }
                     // A flagless engage whose checkpoint could not be
                     // continued: nothing to do here, and nothing changed.
@@ -694,12 +653,12 @@ async fn select(
     // re-cache ratio 1.00 across 112 production events) where restarting
     // costs a flat ~37,000-token session floor plus every token already
     // spent, and advances no watermark to show for it.
-    match pick_resume(store, cfg, force_id, offline, (&held, &running), mode).await? {
+    match pick_resume(store, cfg, offline, (&held, &running), mode).await? {
         Picked::Work(c) => return Ok(Some(c)),
         // A repo chain given up there was counted as a failure, which may
         // have held its work: select again, from the top.
         Picked::Ended => {
-            return Box::pin(select(store, cfg, force_repo, mode, None, offline)).await;
+            return Box::pin(select(store, cfg, mode, None, offline)).await;
         }
         Picked::Nothing => {}
     }
@@ -716,14 +675,7 @@ async fn select(
         .list_repos()
         .await?
         .into_iter()
-        .filter(|r| {
-            let wanted = if let Some(rid) = force_id {
-                r.id == rid
-            } else {
-                r.enabled != 0
-            };
-            wanted && !offline.contains(&r.id)
-        })
+        .filter(|r| r.enabled != 0 && !offline.contains(&r.id))
         .collect();
     let hunt_busy = |r: &Repo| {
         held.repo(r.id, RepoJobKind::Hunt)
@@ -1066,13 +1018,12 @@ pub async fn candidate_reservation(
 async fn pick_resume(
     store: &Store,
     cfg: &Config,
-    force_id: Option<i64>,
     offline: &[i64],
     (held, running): (&crate::store::HeldWork, &HashSet<JobPlace>),
     mode: Pick<'_>,
 ) -> anyhow::Result<Picked> {
     for job in store.list_resumable_jobs().await? {
-        if force_id.is_some_and(|rid| job.repo_id != rid) || offline.contains(&job.repo_id) {
+        if offline.contains(&job.repo_id) {
             continue;
         }
         let is_held = match (job.kind, job.finding_id) {
@@ -1322,24 +1273,20 @@ async fn publish_retry_pending(store: &Store, job: &Job) -> anyhow::Result<bool>
 /// ([`CycleSummary::kept_retry_at`]).
 ///
 /// That is when the first refused publish of a finding's kept attempt,
-/// among those not held (and on `force_repo` if given), stops waiting
-/// ([`publish_retry_wait_end`]), or, if `forge_down` (the cycle passed
-/// over a free retry, or other work, whose forge did not answer), when an
-/// offline cycle looks again ([`NETWORK_RETRY_MS`]), whichever comes first.
+/// among those not held, stops waiting ([`publish_retry_wait_end`]), or,
+/// if `forge_down` (the cycle passed over a free retry, or other work,
+/// whose forge did not answer), when an offline cycle looks again
+/// ([`NETWORK_RETRY_MS`]), whichever comes first.
 /// Whether the waiting retry will be free is left to that cycle: one that
 /// is not costs a wake, a denied cycle that runs nothing.
-async fn kept_retry_at(
-    store: &Store,
-    force_repo: Option<&str>,
-    forge_down: bool,
-) -> anyhow::Result<Option<i64>> {
+async fn kept_retry_at(store: &Store, forge_down: bool) -> anyhow::Result<Option<i64>> {
     let held = store.held_work().await?;
     let mut first = forge_down.then(|| now_ms() + NETWORK_RETRY_MS);
     for job in store.list_resumable_jobs().await? {
         let (JobKind::Finding(kind), Some(fid)) = (job.kind, job.finding_id) else {
             continue;
         };
-        if held.finding(fid, kind) || force_repo.is_some_and(|name| job.repo_name != name) {
+        if held.finding(fid, kind) {
             continue;
         }
         if let Some(end) = publish_retry_wait_end(store, &job).await? {
@@ -10434,7 +10381,6 @@ pub async fn run_cycle(
     jobs: &mut JobAuthority,
     cfg: &Config,
     backend: &dyn Backend,
-    force_repo: Option<&str>,
 ) -> CycleSummary {
     let store = jobs.store().clone();
     // Every settled row already leaves its own event; this is only the
@@ -10456,19 +10402,16 @@ pub async fn run_cycle(
     // ended with whatever it left when the cycle ends (`crate::child`).
     let status = jobs.status();
     let scope = jobs.scope();
-    let ran =
-        crate::child::in_unit(
-            "cycle",
-            crate::activity::reporting_job_phases(
-                status,
-                // Boxed: the cycle is the largest future in the daemon, and the
-                // task-local scope would otherwise carry it inline.
-                Box::pin(store.lane(async |lane| {
-                    run_scoped_cycle(scope, lane, cfg, backend, force_repo).await
-                })),
-            ),
-        )
-        .await;
+    let ran = crate::child::in_unit(
+        "cycle",
+        crate::activity::reporting_job_phases(
+            status,
+            // Boxed: the cycle is the largest future in the daemon, and the
+            // task-local scope would otherwise carry it inline.
+            Box::pin(store.lane(async |lane| run_scoped_cycle(scope, lane, cfg, backend).await)),
+        ),
+    )
+    .await;
     ran.unwrap_or_else(|e| CycleSummary {
         error: Some(e.to_string()),
         ..Default::default()
@@ -10482,11 +10425,10 @@ async fn run_scoped_cycle(
     lane: &mut Lane,
     cfg: &Config,
     backend: &dyn Backend,
-    force_repo: Option<&str>,
 ) -> CycleSummary {
     let store = Store::clone(scope.store());
     // Catch-all
-    let mut summary = match run_cycle_inner(&scope, lane, cfg, backend, force_repo).await {
+    let mut summary = match run_cycle_inner(&scope, lane, cfg, backend).await {
         Ok(result) => result,
         Err(e) => {
             let _ = store
@@ -10753,11 +10695,10 @@ async fn run_cycle_inner(
     lane: &mut Lane,
     cfg: &Config,
     backend: &dyn Backend,
-    force_repo: Option<&str>,
 ) -> anyhow::Result<CycleSummary> {
     let store = scope.store();
 
-    // Before picking, so no job of any kind -- cold, resumed or forced --
+    // Before picking, so no job of any kind -- cold or resumed --
     // starts writing a tree, a build or a transcript into a full disk.
     if let Some(reason) = disk_gate(cfg) {
         let _ = store.log_event("deny", &reason, None, None).await;
@@ -10768,14 +10709,14 @@ async fn run_cycle_inner(
         });
     }
 
-    let picked = pick_next(scope, cfg, force_repo).await?;
+    let picked = pick_next(scope, cfg).await?;
     if picked.is_none() {
         // A kept attempt waiting out a refused publish is skipped by the
         // pick: the idle lane wakes when it can run, not a flat sleep on.
         let result = CycleSummary {
             kind: None,
             idle: Some("no queued findings, no enabled repos".into()),
-            kept_retry_at: kept_retry_at(store, force_repo, false).await?,
+            kept_retry_at: kept_retry_at(store, false).await?,
             ..Default::default()
         };
         let _ = store
@@ -10856,7 +10797,7 @@ async fn run_cycle_inner(
             );
             let _ = store.log_event("deny", &reason, None, finding_id).await;
             offline.push(candidate.repo_id());
-            pick_reachable(scope, cfg, force_repo, &offline).await?
+            pick_reachable(scope, cfg, &offline).await?
         } else {
             None
         };
@@ -10895,7 +10836,7 @@ async fn run_cycle_inner(
     // down again, and passed over like any other.
     if result.denied.is_some() {
         let mut tried = Vec::new();
-        while let Some(free) = pick_free(scope, cfg, force_repo, &tried).await? {
+        while let Some(free) = pick_free(scope, cfg, &tried).await? {
             if network_gate(store, cfg, backend, &free).await?.is_none() {
                 result = dispatch_counted(scope, lane, cfg, backend, &free).await?;
                 break;
@@ -10916,7 +10857,7 @@ async fn run_cycle_inner(
         // denial that ended this cycle (a later pick's budget) asks.
         if result.denied.is_some() {
             let forge_down = !tried.is_empty() || !offline.is_empty();
-            result.kept_retry_at = kept_retry_at(store, force_repo, forge_down).await?;
+            result.kept_retry_at = kept_retry_at(store, forge_down).await?;
         }
     }
 

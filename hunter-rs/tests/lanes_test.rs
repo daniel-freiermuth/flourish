@@ -148,9 +148,10 @@ async fn the_admin_duties_run_while_a_job_runs() {
 
     let mut jobs = support::jobs(&store);
     let job_cfg = cfg.clone();
-    let cycle = tokio::spawn(async move {
-        hunter::scheduler::run_cycle(&mut jobs, &job_cfg, &backend, None).await
-    });
+    let cycle =
+        tokio::spawn(
+            async move { hunter::scheduler::run_cycle(&mut jobs, &job_cfg, &backend).await },
+        );
     let waited = tokio::time::timeout(BOUND, async {
         while !started.load(Ordering::SeqCst) && !cycle.is_finished() {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -434,13 +435,8 @@ async fn a_cycle_reports_its_wait_for_a_held_clone_to_the_job_lanes_status() {
     let mut jobs = support::jobs(&store);
     jobs.report_to(status.clone());
     let cycle = tokio::spawn(async move {
-        hunter::scheduler::run_cycle(
-            &mut jobs,
-            &cfg,
-            &ScriptedBackend::new(|_| support::done()),
-            None,
-        )
-        .await
+        hunter::scheduler::run_cycle(&mut jobs, &cfg, &ScriptedBackend::new(|_| support::done()))
+            .await
     });
 
     let shown = tokio::time::timeout(BOUND, async {
@@ -1070,8 +1066,7 @@ async fn a_job_right_after_an_admin_fetch_does_not_fetch_again() {
     let upstream = advance_origin(&dir, &alpha.url);
 
     let backend = ScriptedBackend::new(|_| support::done());
-    let summary =
-        hunter::scheduler::run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = hunter::scheduler::run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_eq!(ahead.fetched, 1, "{ahead:?}");
     assert!(summary.job_id.is_some(), "fixture: no job ran: {summary:?}");
@@ -1100,8 +1095,7 @@ async fn a_job_after_a_failed_admin_fetch_fetches_itself() {
     let upstream = advance_origin(&dir, &alpha.url);
 
     let backend = ScriptedBackend::new(|_| support::done());
-    let summary =
-        hunter::scheduler::run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = hunter::scheduler::run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_eq!(ahead.failed, 1, "{ahead:?}");
     assert!(summary.job_id.is_some(), "fixture: no job ran: {summary:?}");
