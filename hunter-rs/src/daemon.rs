@@ -1087,7 +1087,7 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
         let passes_seen = pr_sync_passes.now().finished;
 
         cycle_running.store(true, Ordering::SeqCst);
-        let summary = crate::scheduler::run_cycle(&mut jobs, &cfg, &*backend, None).await;
+        let summary = crate::scheduler::run_cycle(&mut jobs, &cfg, &*backend).await;
         cycle_running.store(false, Ordering::SeqCst);
 
         // The cycle met a PR the forge has ended and the database has not:

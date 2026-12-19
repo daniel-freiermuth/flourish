@@ -493,7 +493,7 @@ async fn a_round_at_a_newer_head_answers_the_request_before_it() {
     let head = rev(&f.origin_work, "HEAD");
     set_view(&f, "OPEN", &head, "outsider");
     let id = request(&f, "aaa", false).await;
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let row = f.store.get_pr_review(id).await.unwrap().unwrap();
     assert_eq!(row.last_reviewed_sha.as_deref(), Some(head.as_str()));
@@ -568,11 +568,7 @@ async fn a_due_review_ranks_between_engage_and_harvest() {
     .unwrap();
     let review = request(&f, "aaa", true).await;
 
-    let pick = || async {
-        pick_next(&support::scope(&f.store), &f.cfg, None)
-            .await
-            .unwrap()
-    };
+    let pick = || async { pick_next(&support::scope(&f.store), &f.cfg).await.unwrap() };
     match pick().await {
         Some(Candidate::Finding {
             kind, finding_id, ..
@@ -627,31 +623,16 @@ async fn a_due_review_ranks_between_engage_and_harvest() {
     }
 }
 
-/// A due review is picked only for its own repo when a pick is forced to
-/// one, and never beside a round of its still running: the review shows
-/// that job running, and the jobs list shows it as a review's.
+/// A due review is picked, and never beside a round of its still running:
+/// the review shows that job running, and the jobs list shows it as a
+/// review's.
 #[tokio::test]
-async fn a_review_is_picked_for_its_own_repo_and_never_beside_its_running_round() {
+async fn a_review_is_picked_and_never_beside_its_running_round() {
     let f = fixture("prr-busy").await;
-    f.store
-        .add_repo(
-            "gadget",
-            "https://github.com/acme/gadget",
-            &f.dir.subdir("gadget-repos"),
-            "main",
-            ForgeName::Github,
-        )
-        .await
-        .unwrap();
     let id = request(&f, "aaa", true).await;
     let scope = support::scope(&f.store);
 
-    let picked = pick_next(&scope, &f.cfg, Some("gadget")).await.unwrap();
-    assert!(
-        !matches!(picked, Some(Candidate::Pr { .. })),
-        "another repo's review: {picked:?}"
-    );
-    let picked = pick_next(&scope, &f.cfg, Some("widget")).await.unwrap();
+    let picked = pick_next(&scope, &f.cfg).await.unwrap();
     assert!(
         matches!(picked, Some(Candidate::Pr { review_id, .. }) if review_id == id),
         "{picked:?}"
@@ -674,7 +655,7 @@ async fn a_review_is_picked_for_its_own_repo_and_never_beside_its_running_round(
         (listed[0].job.id, listed[0].job.kind),
         (job, JobKind::Pr(PrJobKind::Review))
     );
-    let picked = pick_next(&scope, &f.cfg, None).await.unwrap();
+    let picked = pick_next(&scope, &f.cfg).await.unwrap();
     assert!(
         !matches!(picked, Some(Candidate::Pr { .. })),
         "its round is running: {picked:?}"
@@ -706,7 +687,7 @@ async fn rounds_review_from_the_merge_base_then_incrementally() {
     let id = request(&f, &first_head, true).await;
     let backend = reporting();
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let job = summary.job_id.unwrap();
     assert_eq!(
@@ -773,7 +754,7 @@ async fn rounds_review_from_the_merge_base_then_incrementally() {
         .await
         .unwrap();
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let job = summary.job_id.unwrap();
     assert_eq!(
@@ -805,7 +786,7 @@ async fn a_round_whose_head_moved_since_the_pick_waits_for_it_to_settle() {
     set_view(&f, "OPEN", &first_head, "outsider");
     let id = request(&f, &first_head, true).await;
     let backend = reporting();
-    run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
 
     let second_head = push_to_pr(&f, "MORE.md");
     sqlx::query("UPDATE pr_reviews SET head_sha = ?2, head_seen_at = 0 WHERE id = ?1")
@@ -817,7 +798,7 @@ async fn a_round_whose_head_moved_since_the_pick_waits_for_it_to_settle() {
     let third_head = push_to_pr(&f, "EVEN_MORE.md");
     set_view(&f, "OPEN", &third_head, "outsider");
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert!(
         summary
             .skipped
@@ -868,7 +849,7 @@ async fn a_first_round_with_nothing_to_review_is_recorded_not_retried() {
     let id = request(&f, &main, true).await;
     let backend = reporting();
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert!(
         summary
             .skipped
@@ -879,9 +860,7 @@ async fn a_first_round_with_nothing_to_review_is_recorded_not_retried() {
     assert!(backend.runs().is_empty());
     let review = f.store.get_pr_review(id).await.unwrap().unwrap();
     assert_eq!(review.last_reviewed_sha.as_deref(), Some(main.as_str()));
-    let pick = pick_next(&support::scope(&f.store), &f.cfg, None)
-        .await
-        .unwrap();
+    let pick = pick_next(&support::scope(&f.store), &f.cfg).await.unwrap();
     assert!(!matches!(pick, Some(Candidate::Pr { .. })), "{pick:?}");
 }
 
@@ -909,7 +888,7 @@ async fn a_head_force_pushed_back_to_its_base_is_an_empty_round() {
         std::fs::write(run.tree.parent().unwrap().join("pr-review.json"), &three).unwrap();
         support::done()
     });
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     // A later round accepted a rebuttal of the first issue; the others are
     // still open.
@@ -939,7 +918,7 @@ async fn a_head_force_pushed_back_to_its_base_is_an_empty_round() {
         .await
         .unwrap();
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     let waiting = format!(
         "no commits to review at {}; 2 earlier issue(s) wait for a push or a reply",
         &main[..12]
@@ -953,9 +932,7 @@ async fn a_head_force_pushed_back_to_its_base_is_an_empty_round() {
     let review = f.store.get_pr_review(id).await.unwrap().unwrap();
     assert_eq!(review.last_reviewed_sha.as_deref(), Some(main.as_str()));
     assert_eq!(review.failures, 0);
-    let pick = pick_next(&support::scope(&f.store), &f.cfg, None)
-        .await
-        .unwrap();
+    let pick = pick_next(&support::scope(&f.store), &f.cfg).await.unwrap();
     assert!(!matches!(pick, Some(Candidate::Pr { .. })), "{pick:?}");
     let earlier = f.store.earlier_pr_review_issues(id).await.unwrap();
     assert_eq!(earlier.len(), 3, "the old chain's issues still wait");
@@ -973,7 +950,7 @@ async fn a_round_after_the_base_was_merged_in_reviews_from_the_new_merge_base() 
     set_view(&f, "OPEN", &first_head, "outsider");
     let id = request(&f, &first_head, true).await;
     let backend = reporting();
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
 
     // Upstream moves on, and the author merges it into the PR.
@@ -1007,7 +984,7 @@ async fn a_round_after_the_base_was_merged_in_reviews_from_the_new_merge_base() 
         .await
         .unwrap();
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let job = summary.job_id.unwrap();
     assert_eq!(
@@ -1378,7 +1355,6 @@ async fn a_round_failing_before_its_job_ends_the_cycle_with_its_error() {
         &mut support::jobs(&f.store),
         &f.cfg,
         &ScriptedBackend::noop(),
-        None,
     )
     .await;
     assert!(
@@ -1416,7 +1392,7 @@ async fn a_head_ref_behind_the_forge_reviews_nothing() {
     let id = request(&f, &pushed, true).await;
     let backend = reporting();
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     let lag = format!("the PR's head ref is at {}", &fetched[..12]);
     assert!(
         summary.error.as_deref().is_some_and(|e| e.contains(&lag)),
@@ -1438,7 +1414,7 @@ async fn a_head_ref_behind_the_forge_reviews_nothing() {
         &["push", "origin", "HEAD:refs/pull/7/head", "-f"],
     );
     backoff_passed(&f, id).await;
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let review = f.store.get_pr_review(id).await.unwrap().unwrap();
     assert_eq!(review.last_reviewed_sha, Some(pushed));
@@ -1457,7 +1433,7 @@ async fn a_budget_denied_round_counts_nothing() {
     let denying = ScriptedBackend::new(|_| panic!("a denied round runs nothing")).denying_above(0);
 
     for _ in 0..PR_REVIEW_HOLD_AT {
-        let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &denying, None).await;
+        let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &denying).await;
         assert_eq!(
             summary.kind.map(|k| k.to_string()).as_deref(),
             Some("pr_review"),
@@ -1492,7 +1468,7 @@ async fn a_round_failing_while_the_forge_is_unreachable_counts_nothing() {
     let backend = ScriptedBackend::new(|_| panic!("no reviewer without the PR"))
         .offline_once_dispatched(&[down]);
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.unreachable.as_deref(), Some(down), "{summary:?}");
     assert!(summary.error.is_none(), "{summary:?}");
     assert!(
@@ -1529,9 +1505,7 @@ async fn three_failed_rounds_hold_the_review_until_retried() {
 
     for n in 1..=PR_REVIEW_HOLD_AT {
         if n > 1 {
-            let pick = pick_next(&support::scope(&f.store), &f.cfg, None)
-                .await
-                .unwrap();
+            let pick = pick_next(&support::scope(&f.store), &f.cfg).await.unwrap();
             assert!(
                 !matches!(pick, Some(Candidate::Pr { .. })),
                 "failed {} time(s) just now: {pick:?}",
@@ -1543,7 +1517,6 @@ async fn three_failed_rounds_hold_the_review_until_retried() {
             &mut support::jobs(&f.store),
             &f.cfg,
             &ScriptedBackend::noop(),
-            None,
         )
         .await;
         assert_eq!(
@@ -1564,15 +1537,11 @@ async fn three_failed_rounds_hold_the_review_until_retried() {
     assert!(review.last_failure.unwrap().contains("no review file"));
     assert!(review.last_reviewed_sha.is_none());
 
-    let pick = pick_next(&support::scope(&f.store), &f.cfg, None)
-        .await
-        .unwrap();
+    let pick = pick_next(&support::scope(&f.store), &f.cfg).await.unwrap();
     assert!(!matches!(pick, Some(Candidate::Pr { .. })), "{pick:?}");
 
     f.store.retry_pr_review(id).await.unwrap();
-    let pick = pick_next(&support::scope(&f.store), &f.cfg, None)
-        .await
-        .unwrap();
+    let pick = pick_next(&support::scope(&f.store), &f.cfg).await.unwrap();
     assert!(
         matches!(pick, Some(Candidate::Pr { review_id, .. }) if review_id == id),
         "{pick:?}"
@@ -1652,7 +1621,7 @@ async fn a_reviewer_stopped_by_its_cap_keeps_the_issues_it_wrote() {
         }
     });
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     let review = f.store.get_pr_review(id).await.unwrap().unwrap();
     assert_eq!((review.failures, review.last_reviewed_sha), (1, None));
@@ -1672,7 +1641,7 @@ async fn a_reviewer_stopped_by_its_cap_keeps_the_issues_it_wrote() {
 
     backoff_passed(&f, id).await;
     let next = reporting();
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &next, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &next).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let finished = newest_round(&f).await;
     assert_eq!(
@@ -1715,7 +1684,7 @@ async fn a_reviewer_stopped_before_it_wrote_anything_fails() {
     let id = request(&f, &head, true).await;
 
     let backend = capped_judging(json!([]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     let round = newest_round(&f).await;
     assert_eq!(
@@ -1742,7 +1711,7 @@ async fn a_review_of_entries_without_a_summary_fails() {
         support::done()
     });
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     let round = newest_round(&f).await;
     assert_eq!(
@@ -1774,7 +1743,7 @@ async fn a_review_in_a_repo_never_cloned_clones_it_first() {
     set_view(&f, "OPEN", &head, "outsider");
     request(&f, &head, true).await;
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert!(clone.join(".git").exists());
 }
@@ -2430,7 +2399,7 @@ async fn a_pr_hunter_just_opened_is_its_own_before_any_sync() {
     );
 
     let backend = reporting();
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert!(
         summary
             .skipped
@@ -3287,7 +3256,7 @@ async fn a_pr_from_somebody_elses_fork_needs_a_vouch_for_its_owner() {
     // The stranger transfers the fork to a newcomer before the round runs.
     set_fork_view(&f, "OPEN", (&head, "maintainer"), "newcomer");
     let backend = reporting();
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert!(backend.runs().is_empty(), "no reviewer ran: {summary:?}");
     assert!(
         summary
@@ -3570,7 +3539,7 @@ async fn a_pr_from_a_fork_with_no_named_owner_needs_a_vouch() {
         Some("review of widget PR #7 requested (vouched for the fork's unnamed owner)")
     );
     let backend = reporting();
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(
         backend.runs().len(),
         1,
@@ -3583,7 +3552,7 @@ async fn a_pr_from_a_fork_with_no_named_owner_needs_a_vouch() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let eight = body["id"].as_i64().unwrap();
     set_ownerless_view(&f, (&head, "maintainer"));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(backend.runs().len(), 1, "no reviewer ran: {summary:?}");
     assert!(
         summary
@@ -4262,7 +4231,7 @@ async fn an_auto_posted_round_wakes_the_pr_sync() {
     set_view(&f, "OPEN", &head, "outsider");
     let id = request(&f, &head, true).await;
     f.store.set_pr_review_auto_post(id, true).await.unwrap();
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert!(summary.posts_approved, "{summary:?}");
 
@@ -4280,7 +4249,7 @@ async fn an_auto_posted_round_wakes_the_pr_sync() {
         .execute(&pool)
         .await
         .unwrap();
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert!(!summary.posts_approved, "{summary:?}");
 }
@@ -6709,7 +6678,7 @@ async fn a_later_round_judges_earlier_issues_against_their_replies() {
     let first_head = rev(&f.origin_work, "HEAD");
     set_view(&f, "OPEN", &first_head, "outsider");
     let id = request(&f, &first_head, true).await;
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let first = newest_round(&f).await;
     let (posted, unposted) = (first.issues[0].id, first.issues[1].id);
@@ -6738,7 +6707,7 @@ async fn a_later_round_judges_earlier_issues_against_their_replies() {
             support::done()
         }
     });
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &broken, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &broken).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     let issue = listed_issue(&f, posted).await;
     assert_eq!((issue.status.as_str(), issue.verdict_note), ("open", None));
@@ -6747,7 +6716,7 @@ async fn a_later_round_judges_earlier_issues_against_their_replies() {
 
     backoff_passed(&f, id).await;
     let backend = judging(verdicts);
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let prompt = &backend.runs()[0].prompt;
     assert!(prompt.contains(&format!("\"id\": {posted}")), "{prompt}");
@@ -6793,7 +6762,7 @@ async fn a_rebuttal_nobody_argued_is_not_accepted() {
     let first_head = rev(&f.origin_work, "HEAD");
     set_view(&f, "OPEN", &first_head, "outsider");
     let id = request(&f, &first_head, true).await;
-    run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     let first = newest_round(&f).await;
     let (unargued, fixed) = (first.issues[0].id, first.issues[1].id);
 
@@ -6809,7 +6778,7 @@ async fn a_rebuttal_nobody_argued_is_not_accepted() {
         { "id": unargued, "verdict": "rebuttal-accepted", "note": "trust me" },
         { "id": fixed, "verdict": "addressed", "note": "OLD.md:3 is gone" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
 
     assert_eq!(listed_issue(&f, unargued).await.status, "open");
@@ -6837,7 +6806,7 @@ async fn a_reviewer_stopped_by_its_cap_keeps_the_verdicts_it_wrote() {
     let first_head = rev(&f.origin_work, "HEAD");
     set_view(&f, "OPEN", &first_head, "outsider");
     let id = request(&f, &first_head, true).await;
-    run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     let fixed = newest_round(&f).await.issues[1].id;
 
     let second_head = push_to_pr(&f, "MORE.md");
@@ -6852,7 +6821,6 @@ async fn a_reviewer_stopped_by_its_cap_keeps_the_verdicts_it_wrote() {
         &mut support::jobs(&f.store),
         &f.cfg,
         &capped_judging(json!([])),
-        None,
     )
     .await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
@@ -6866,7 +6834,7 @@ async fn a_reviewer_stopped_by_its_cap_keeps_the_verdicts_it_wrote() {
     let backend = capped_judging(json!([
         { "id": fixed, "verdict": "addressed", "note": "OLD.md:3 is gone" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     let review = f.store.get_pr_review(id).await.unwrap().unwrap();
     assert_eq!(
@@ -6881,7 +6849,7 @@ async fn a_reviewer_stopped_by_its_cap_keeps_the_verdicts_it_wrote() {
 
     backoff_passed(&f, id).await;
     let backend = judging(json!([]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert_eq!(
         summary.diff_range,
@@ -8284,7 +8252,7 @@ async fn replied_review_by(
     let head = rev(&f.origin_work, "HEAD");
     set_view(f, "OPEN", &head, author);
     let id = request(f, &head, true).await;
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let first = newest_round(f).await;
     let (a, b) = (first.issues[0].id, first.issues[1].id);
@@ -8332,7 +8300,7 @@ async fn a_reply_round_judges_the_replies_and_answers_them() {
         { "id": a, "verdict": "rebuttal-accepted", "note": "rows are never empty: widget.rs:3" },
         { "id": b, "verdict": "open", "note": "OLD.md:3 still leaks" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert_eq!(summary.diff_range, Some(format!("{head}..{head}")));
     let logged = events(&f, "pr_review").await;
@@ -8508,7 +8476,7 @@ async fn a_discarded_replies_round_leaves_its_replies_due() {
         { "id": a, "verdict": "rebuttal-accepted", "note": "rows are never empty: widget.rs:3" },
         { "id": b, "verdict": "open", "note": "OLD.md:3 still leaks" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let round = newest_round(&f).await;
     assert_eq!(round.post_state.as_deref(), Some("pending"));
@@ -8549,7 +8517,7 @@ async fn a_reply_on_an_issue_an_unposted_round_settled_is_judged_first() {
         { "id": a, "verdict": "rebuttal-accepted", "note": "rows are never empty: widget.rs:3" },
         { "id": b, "verdict": "open", "note": "OLD.md:3 still leaks" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let settling = newest_round(&f).await;
     assert_eq!(settling.post_state.as_deref(), Some("pending"));
@@ -8613,7 +8581,7 @@ async fn a_reply_on_an_issue_an_unposted_round_settled_is_judged_first() {
     let backend = judging(json!([
         { "id": a, "verdict": "open", "note": "rows can be empty: widget.rs:9" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert_eq!(backend.runs().len(), 1, "a reviewer judged the objection");
     let prompt = &backend.runs()[0].prompt;
@@ -8640,7 +8608,7 @@ async fn an_objection_posted_with_a_resolution_is_judged_not_dropped() {
         { "id": a, "verdict": "rebuttal-accepted", "note": "rows are never empty: widget.rs:3" },
         { "id": b, "verdict": "open", "note": "OLD.md:3 still leaks" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let settling = newest_round(&f).await;
 
@@ -8705,7 +8673,7 @@ async fn an_unwatched_reviews_deferred_thread_waits_for_a_request() {
         { "id": a, "verdict": "rebuttal-accepted", "note": "rows are never empty: widget.rs:3" },
         { "id": b, "verdict": "open", "note": "OLD.md:3 still leaks" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let settling = newest_round(&f).await;
     assert!(f.store.set_pr_review_watch(id, false).await.unwrap());
@@ -8777,7 +8745,7 @@ async fn an_unwatched_reviews_deferred_thread_waits_for_a_request() {
     let backend = judging(json!([
         { "id": a, "verdict": "open", "note": "rows can be empty: widget.rs:9" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     let prompt = &backend.runs()[0].prompt;
     assert!(prompt.contains("no: the null case is real"), "{prompt}");
@@ -8923,7 +8891,7 @@ async fn a_round_that_finds_nothing_to_judge_answers_its_request() {
             .round_requested_at
     };
     let round = || async {
-        let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+        let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
         summary
             .skipped
             .clone()
@@ -9100,7 +9068,7 @@ async fn a_reviewer_that_changed_the_tree_keeps_its_verdicts() {
             { "id": b, "verdict": "open", "note": "OLD.md:3 still leaks" },
         ]),
     );
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert_eq!(listed_issue(&f, a).await.status, "rebutted");
     assert_eq!(listed_issue(&f, b).await.status, "open");
@@ -9119,7 +9087,7 @@ async fn a_reviewer_that_changed_the_tree_and_wrote_nothing_fails() {
     set_view(&f, "OPEN", &head, "outsider");
     request(&f, &head, true).await;
     let backend = littering(json!([]), json!([]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     assert!(
         summary
@@ -9159,7 +9127,7 @@ async fn a_person_called_hunter_is_answered_like_anybody() {
         { "id": a, "verdict": "rebuttal-accepted", "note": "rows are never empty: widget.rs:3" },
         { "id": b, "verdict": "open", "note": "OLD.md:3 still leaks" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert_eq!(summary.diff_range, Some(format!("{head}..{head}")));
     let prompt = &backend.runs()[0].prompt;
@@ -9207,7 +9175,7 @@ async fn a_new_head_with_pending_replies_is_one_round() {
     let first_head = rev(&f.origin_work, "HEAD");
     set_view(&f, "OPEN", &first_head, "outsider");
     let id = request(&f, &first_head, true).await;
-    run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     let first = newest_round(&f).await;
     let admin = support::admin(&f.store);
     posted_inline(&f, first.id, &[(first.issues[0].id, "C1")]).await;
@@ -9246,7 +9214,7 @@ async fn a_new_head_with_pending_replies_is_one_round() {
     assert_eq!(due().await, vec![id]);
     let backend =
         judging(json!([{ "id": first.issues[0].id, "verdict": "open", "note": "still" }]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert_eq!(
         summary.diff_range,
@@ -9290,7 +9258,7 @@ async fn a_reply_round_stopped_by_its_cap_keeps_its_verdicts() {
     let backend = capped_judging(json!([
         { "id": a, "verdict": "rebuttal-accepted", "note": "rows are never empty: widget.rs:3" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     let prompt = &backend.runs()[0].prompt;
     assert!(prompt.contains(hunter::playbooks::REPLIES_ONLY), "{prompt}");
@@ -9328,13 +9296,13 @@ async fn a_round_that_judged_some_issues_leaves_the_others_replies_due() {
     let backend = capped_judging(json!([
         { "id": a, "verdict": "rebuttal-accepted", "note": "rows are never empty: widget.rs:3" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     assert!(!listed_issue(&f, a).await.awaits_judgment);
     assert_eq!(due().await, vec![id], "the reply on the second issue");
 
     let backend = judging(json!([{ "id": b, "verdict": "open", "note": "OLD.md:3 still leaks" }]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert_eq!(summary.diff_range, Some(format!("{head}..{head}")));
     let prompt = &backend.runs()[0].prompt;
@@ -9360,7 +9328,7 @@ async fn a_finished_round_that_left_an_issue_out_leaves_its_reply_awaiting() {
             { "id": a, "verdict": "rebuttal-accepted", "note": "rows are never empty: widget.rs:3" },
         ]))
     };
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &only_a(), None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &only_a()).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert_eq!(listed_issue(&f, a).await.status, "rebutted");
     let left_out = listed_issue(&f, b).await;
@@ -9379,7 +9347,7 @@ async fn a_finished_round_that_left_an_issue_out_leaves_its_reply_awaiting() {
     };
     assert_eq!(due().await, vec![id], "the reply on the issue left out");
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &only_a(), None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &only_a()).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     let review = f.store.get_pr_review(id).await.unwrap().unwrap();
     assert_eq!(review.failures, 1, "{review:?}");
@@ -9409,7 +9377,7 @@ async fn a_round_without_readable_verdicts_leaves_the_replies_due() {
         .await
         .unwrap();
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting()).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert_eq!(summary.diff_range, Some(format!("{head}..{second_head}")));
     let round = newest_round(&f).await;
@@ -9436,7 +9404,7 @@ async fn a_reply_round_without_a_verdict_file_fails_saying_so() {
         support::done()
     });
 
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     let review = f.store.get_pr_review(id).await.unwrap().unwrap();
     assert!(
@@ -9561,7 +9529,7 @@ async fn a_stopped_reply_round_that_judged_no_new_reply_fails() {
         { "id": a, "verdict": "open", "note": "still" },
         { "id": b, "verdict": "open", "note": "still" },
     ]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
     assert!(!listed_issue(&f, a).await.awaits_judgment);
     assert!(!listed_issue(&f, b).await.awaits_judgment);
@@ -9603,7 +9571,7 @@ async fn a_stopped_reply_round_that_judged_no_new_reply_fails() {
 
     // Stopped after judging only the issue whose reply it had seen.
     let backend = capped_judging(json!([{ "id": a, "verdict": "open", "note": "still" }]));
-    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
     assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
     let review = f.store.get_pr_review(id).await.unwrap().unwrap();
     assert_eq!(review.failures, 1, "{review:?}");

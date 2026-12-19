@@ -59,7 +59,7 @@ async fn a_cycle_short_of_disk_is_denied_before_any_job_starts() {
     let backend = ScriptedBackend::new(|_| panic!("no worker may start on a full disk"));
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
     let after = hunter::util::now_ms();
 
     let denied = summary.denied.as_deref().unwrap_or_default();
@@ -77,7 +77,7 @@ async fn a_cycle_short_of_disk_is_denied_before_any_job_starts() {
         "no job row is created"
     );
     assert!(
-        pick_next(&support::scope(&store), &cfg, None)
+        pick_next(&support::scope(&store), &cfg)
             .await
             .unwrap()
             .is_some(),

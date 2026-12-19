@@ -127,7 +127,7 @@ async fn an_unreachable_forge_denies_a_scan() {
         .offline(&[FORGE]);
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_denied_for(&store, &summary, &down, before).await;
     assert_eq!(summary.unreachable.as_deref(), Some(down.as_str()));
@@ -155,7 +155,7 @@ async fn an_unreachable_provider_denies_a_scan() {
         .offline(&[PROVIDER]);
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_denied_for(&store, &summary, &down, before).await;
 }
@@ -169,7 +169,7 @@ async fn an_unreachable_forge_denies_the_cloning_hunt() {
     let backend = ScriptedBackend::new(|_| panic!("no worker may start offline")).offline(&[FORGE]);
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_eq!(
         summary.kind.map(hunter::domain::JobKind::as_str),
@@ -210,7 +210,7 @@ async fn a_denied_fix_leaves_its_finding_queued() {
     let backend = ScriptedBackend::new(|_| panic!("no worker may start offline")).offline(&[FORGE]);
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_eq!(
         summary.kind.map(hunter::domain::JobKind::as_str),
@@ -240,7 +240,7 @@ async fn the_overdrive_wrapper_reports_the_providers_hosts() {
     let backend = OverdriveBackend::new(Arc::new(provider), Arc::new(AtomicBool::new(false)));
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_denied_for(&store, &summary, &down, before).await;
 }
@@ -252,7 +252,7 @@ async fn the_overdrive_wrapper_reports_the_providers_hosts() {
 async fn a_backend_without_hosts_adds_nothing_to_probe() {
     let (_dir, store, cfg) = fixture("net-null", "/srv/git/widget", true).await;
 
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &NullBackend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &NullBackend).await;
 
     assert_eq!(
         summary.denied.as_deref(),
@@ -267,7 +267,7 @@ async fn reachable_hosts_let_the_candidate_run() {
     let (_dir, store, cfg) = fixture("net-up", &forge_url(FORGE), true).await;
     let backend = ScriptedBackend::noop().needing(&[PROVIDER]);
 
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_eq!(summary.denied, None, "{summary:?}");
     assert_eq!(
@@ -328,7 +328,7 @@ async fn an_unreachable_forge_does_not_block_another_repos_work() {
         .needing(&[PROVIDER])
         .offline(&[FORGE]);
 
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_eq!(summary.denied, None, "{summary:?}");
     assert_eq!(summary.repo.as_deref(), Some("beta"), "{summary:?}");
@@ -386,7 +386,7 @@ async fn a_pr_review_on_an_unreachable_forge_is_passed_over() {
 
     let Ok(summary) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        run_cycle(&mut support::jobs(&store), &cfg, &backend, None),
+        run_cycle(&mut support::jobs(&store), &cfg, &backend),
     )
     .await
     else {
@@ -422,7 +422,7 @@ async fn an_offline_machine_passes_nothing_over() {
         .offline(&[FORGE, OTHER, PROVIDER]);
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_denied_for(&store, &summary, &down, before).await;
     let denials: Vec<_> = store
@@ -454,7 +454,7 @@ async fn a_forge_found_down_is_not_probed_again_in_the_cycle() {
         .offline(&[FORGE]);
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_denied_for(&store, &summary, &down, before).await;
     let events = store.recent_events(20).await.unwrap();
@@ -491,7 +491,7 @@ async fn work_passed_over_is_looked_at_again_after_a_budget_denial() {
         .offline(&[FORGE])
         .denying_above(-1);
 
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert!(
         summary
@@ -517,7 +517,7 @@ async fn the_gate_switched_off_probes_nothing() {
         .needing(&[PROVIDER])
         .offline(&[FORGE, PROVIDER]);
 
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_eq!(summary.denied, None, "{summary:?}");
     assert_eq!(backend.runs().len(), 1, "the worker ran");

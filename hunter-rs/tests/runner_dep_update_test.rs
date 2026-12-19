@@ -315,7 +315,7 @@ async fn a_repo_renovate_cannot_read_is_handed_to_the_job_lanes_ai_scan() {
     .await
     .unwrap();
     let scope = support::scope(&rig.store);
-    let picked = || hunter::scheduler::pick_next(&scope, &rig.cfg, None);
+    let picked = || hunter::scheduler::pick_next(&scope, &rig.cfg);
     let is_dep_update = |c: &Option<Candidate>| {
         matches!(
             c,

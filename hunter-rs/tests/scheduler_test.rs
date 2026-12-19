@@ -233,7 +233,7 @@ async fn pick_next_empty_db_is_none() {
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
     assert!(
-        pick_next(&support::scope(&store), &cfg, None)
+        pick_next(&support::scope(&store), &cfg)
             .await
             .unwrap()
             .is_none()
@@ -247,7 +247,7 @@ async fn pick_next_disabled_repo_never_selected() {
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
     assert!(
-        pick_next(&support::scope(&store), &cfg, None)
+        pick_next(&support::scope(&store), &cfg)
             .await
             .unwrap()
             .is_none()
@@ -262,7 +262,7 @@ async fn pick_next_queued_finding_beats_huntable_repo() {
     seed_finding(&pool, 5, 1, "queued", "queued bug").await;
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
-    let c = pick_next(&support::scope(&store), &cfg, None)
+    let c = pick_next(&support::scope(&store), &cfg)
         .await
         .unwrap()
         .unwrap();
@@ -295,7 +295,7 @@ async fn pick_next_skips_the_places_running_jobs_hold() {
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
 
-    let c = pick_next(&support::scope(&store), &cfg, None)
+    let c = pick_next(&support::scope(&store), &cfg)
         .await
         .unwrap()
         .unwrap();
@@ -330,7 +330,7 @@ async fn pick_next_attention_beats_queued_fix_and_orders_by_attention_since() {
     }
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
-    let c = pick_next(&support::scope(&store), &cfg, None)
+    let c = pick_next(&support::scope(&store), &cfg)
         .await
         .unwrap()
         .unwrap();
@@ -369,7 +369,7 @@ async fn pick_next_passes_over_held_back_engages() {
         let mut jobs = support::jobs(&store);
         jobs.hold_back_engages(holdback);
         let scope = jobs.scope();
-        let c = pick_next(&scope, &cfg, None).await.unwrap().unwrap();
+        let c = pick_next(&scope, &cfg).await.unwrap().unwrap();
         (c.job_kind(), c.target_id())
     };
 
@@ -418,7 +418,7 @@ async fn pick_next_budget_override_jumps_the_queue() {
         .unwrap();
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
-    let c = pick_next(&support::scope(&store), &cfg, None)
+    let c = pick_next(&support::scope(&store), &cfg)
         .await
         .unwrap()
         .unwrap();
@@ -500,10 +500,7 @@ async fn rotation_pick(ran: Ran) -> Option<RepoJobKind> {
         simplification: 60 * DAY_MS,
         ..cfg.scan_intervals
     };
-    match pick_next(&support::scope(&store), &cfg, None)
-        .await
-        .unwrap()
-    {
+    match pick_next(&support::scope(&store), &cfg).await.unwrap() {
         None => None,
         Some(hunter::scheduler::Candidate::Repo { kind, .. }) => Some(kind),
         Some(other) => panic!("expected a rotation pick, got {other:?}"),
@@ -580,42 +577,6 @@ async fn a_scan_is_due_only_once_its_own_interval_has_passed() {
     }
 }
 
-/// A forced cycle picks the named repo's work, though another repo's is
-/// staler, and though the named repo is paused.
-#[tokio::test]
-async fn a_forced_repo_is_picked_over_a_staler_one() {
-    let (dir, path, pool) = fresh_db().await;
-    let stale = Ran {
-        hunt: 10.0,
-        ..FRESH
-    };
-    let due = Ran { hunt: 3.0, ..FRESH };
-    seed_scanned_repo(&pool, 1, "alpha", dir.path(), stale).await;
-    seed_scanned_repo(&pool, 2, "beta", dir.path(), due).await;
-    sqlx::query("UPDATE repos SET enabled = 0 WHERE id = 2")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let store = open_store(pool, &path).await;
-    let cfg = test_config(3600.0);
-
-    let unforced = pick_next(&support::scope(&store), &cfg, None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        unforced.repo_id(),
-        1,
-        "unforced, the stalest repo goes first"
-    );
-    let forced = pick_next(&support::scope(&store), &cfg, Some("beta"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(forced.repo_id(), 2);
-    assert_eq!(forced.job_kind(), RepoJobKind::Hunt.into());
-}
-
 #[tokio::test]
 async fn pick_next_rechecking_beats_queued_fix_oldest_first() {
     let (_dir, path, pool) = fresh_db().await;
@@ -626,7 +587,7 @@ async fn pick_next_rechecking_beats_queued_fix_oldest_first() {
     seed_finding(&pool, 9, 1, "rechecking", "newer recheck").await;
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
-    let c = pick_next(&support::scope(&store), &cfg, None)
+    let c = pick_next(&support::scope(&store), &cfg)
         .await
         .unwrap()
         .unwrap();
@@ -660,7 +621,7 @@ async fn pick_next_budget_override_keeps_its_tier_kind_and_order() {
         .unwrap();
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
-    let c = pick_next(&support::scope(&store), &cfg, None)
+    let c = pick_next(&support::scope(&store), &cfg)
         .await
         .unwrap()
         .unwrap();
@@ -690,7 +651,7 @@ async fn pick_next_no_finding_work_hunts_least_recently_hunted_enabled_repo() {
     }
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
-    let c = pick_next(&support::scope(&store), &cfg, None)
+    let c = pick_next(&support::scope(&store), &cfg)
         .await
         .unwrap()
         .unwrap();
@@ -711,24 +672,12 @@ async fn pick_next_never_hunted_repo_beats_hunted_one() {
         .unwrap();
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
-    let c = pick_next(&support::scope(&store), &cfg, None)
+    let c = pick_next(&support::scope(&store), &cfg)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(c.job_kind(), RepoJobKind::Hunt.into());
     assert_eq!(c.repo_id(), 2);
-}
-
-#[tokio::test]
-async fn pick_next_unknown_force_repo_is_an_error() {
-    let (_dir, path, pool) = fresh_db().await;
-    seed_repo(&pool, 1, "alpha", 1, "/nonexistent/alpha").await;
-    let store = open_store(pool, &path).await;
-    let cfg = test_config(3600.0);
-    let err = pick_next(&support::scope(&store), &cfg, Some("nosuch"))
-        .await
-        .unwrap_err();
-    assert_eq!(err.to_string(), r#"unknown repo "nosuch""#);
 }
 
 // -- summary integration (oneshot router, NullBackend) -------------------------
@@ -879,7 +828,7 @@ async fn a_requested_full_rehunt_jumps_a_staler_repo() {
     let store = open_store(pool, &path).await;
     let cfg = test_config(3600.0);
 
-    let picked = pick_next(&support::scope(&store), &cfg, None)
+    let picked = pick_next(&support::scope(&store), &cfg)
         .await
         .unwrap()
         .unwrap();

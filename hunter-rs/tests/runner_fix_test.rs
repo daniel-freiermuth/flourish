@@ -221,7 +221,7 @@ async fn a_cycle_runs_the_queued_fix() {
         ScriptedBackend::writing("NOT-A-BUG.md", "Classification: wrong\nmisread the code");
 
     let summary =
-        hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+        hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
 
     assert_eq!(summary.finding_id, Some(f.fid), "{summary:?}");
     assert_eq!(summary.outcome.as_deref(), Some("rejected"), "{summary:?}");
@@ -254,7 +254,7 @@ async fn a_fix_started_where_its_chain_was_given_up_gets_a_tree() {
     // is at the attempt ceiling.
     for cycle in 0..4 {
         let summary =
-            hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &capped, None).await;
+            hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &capped).await;
         assert_eq!(
             summary.outcome.as_deref(),
             Some("suspended"),
@@ -267,7 +267,7 @@ async fn a_fix_started_where_its_chain_was_given_up_gets_a_tree() {
     let backend =
         ScriptedBackend::writing("NOT-A-BUG.md", "Classification: wrong\nmisread the code");
     let summary =
-        hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+        hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend).await;
 
     assert_eq!(summary.finding_id, Some(f.fid), "{summary:?}");
     assert_eq!(
@@ -554,7 +554,7 @@ async fn verdict_after_selection_stops_the_fix_before_its_job() {
     .unwrap();
     assert_eq!(summary.outcome.as_deref(), Some("suspended"));
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -597,7 +597,7 @@ async fn verdict_after_selection_stops_the_fix_before_its_job() {
         .set_finding_status(f.fid, hunter::domain::FindingStatus::Queued)
         .await
         .unwrap();
-    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap();
     assert!(
@@ -702,7 +702,7 @@ async fn a_blocked_report_holds_the_fix_and_keeps_its_checkpoint() {
     assert!(!tree.join("BLOCKED.md").exists());
     assert!(tree.join("PR-DESCRIPTION.md").is_file());
     assert!(f.store.suppressions(1, "bug").await.unwrap().is_empty());
-    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap();
     assert!(
@@ -743,7 +743,7 @@ async fn a_continued_fix_resumes_its_checkpoint_and_is_ordinary_again() {
     )
     .await;
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -839,7 +839,7 @@ async fn an_interrupted_continue_resumes_as_an_ordinary_resume() {
     )
     .await;
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -878,7 +878,7 @@ async fn an_interrupted_continue_resumes_as_an_ordinary_resume() {
         .await
         .unwrap();
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -949,7 +949,7 @@ async fn a_continued_fix_that_concludes_ends_ordinarily() {
         )
         .await;
         let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
                 .await
                 .unwrap()
         else {
@@ -1037,7 +1037,7 @@ async fn resumed_hold_prompt(f: &Fixture) -> String {
     )
     .await;
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -1200,7 +1200,7 @@ async fn fix_resume_without_a_blocker_runs_the_plain_continuation() {
     .unwrap();
     assert_eq!(summary.outcome.as_deref(), Some("suspended"));
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -1240,7 +1240,7 @@ async fn an_unremovable_stale_report_stops_the_resume_before_its_job() {
     )
     .await;
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -1272,7 +1272,7 @@ async fn an_unremovable_stale_report_stops_the_resume_before_its_job() {
 
     std::fs::remove_dir(tree.join("BLOCKED.md")).unwrap();
     let Some(hunter::scheduler::Candidate::Resume { plan: again, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -1356,7 +1356,7 @@ async fn a_fix_whose_backend_keeps_failing_is_held() {
     .await;
     let failing = ScriptedBackend::failing();
     for attempt in 1..=3 {
-        let plan = match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        let plan = match hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
         {
@@ -1571,7 +1571,7 @@ async fn a_verdict_after_selection_wins_over_a_stale_report() {
     )
     .await;
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -2364,7 +2364,7 @@ async fn a_failed_push_counts_only_while_the_forge_is_reachable() {
         assert!(summary.retry_at.is_some(), "{summary:?}");
         assert_eq!(fix_streak(&f).await.streak, 0);
         let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+            hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
                 .await
                 .unwrap()
         else {
@@ -2404,7 +2404,7 @@ async fn a_runner_error_while_the_provider_is_unreachable_counts_nothing() {
         .unwrap();
     f.cfg.network_gate = true;
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -3516,7 +3516,7 @@ fn review_dir(fixer: &std::path::Path, job: Option<i64>, round: u32) -> std::pat
 /// The pending resume of the fixture's fix.
 async fn pending_resume(f: &Fixture) -> hunter::scheduler::ResumePlan {
     let Some(hunter::scheduler::Candidate::Resume { plan, .. }) =
-        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap()
     else {
@@ -3553,7 +3553,7 @@ async fn released_resume(f: &Fixture) -> hunter::scheduler::ResumePlan {
 
 /// The fixture's fix is neither continued nor started fresh: it waits.
 async fn assert_waits(f: &Fixture) {
-    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+    let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
         .await
         .unwrap();
     assert!(
@@ -6168,8 +6168,7 @@ async fn a_kept_fix_publishes_past_a_spent_budget_and_an_unreachable_provider() 
         .offline(&[provider])
         .denying_above(-1);
 
-    let summary =
-        hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &spent, None).await;
+    let summary = hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &spent).await;
 
     assert_eq!(summary.outcome.as_deref(), Some("pr_open"), "{summary:?}");
     assert!(spent.runs().is_empty(), "no worker");
@@ -6394,8 +6393,7 @@ async fn a_kept_fix_publishes_while_workers_get_no_credentials() {
         .unwrap();
     let down = reviewed_worker(vec![]).auth_down("auth: gateway is not running");
 
-    let summary =
-        hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &down, None).await;
+    let summary = hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &down).await;
 
     assert_eq!(summary.outcome.as_deref(), Some("pr_open"), "{summary:?}");
     assert!(down.runs().is_empty(), "no worker");
@@ -6439,7 +6437,7 @@ async fn a_free_retry_that_errors_is_held_at_the_streak_limit() {
 
     for _ in 0..3 {
         let summary =
-            hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &spent, None).await;
+            hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &spent).await;
         assert!(summary.error.is_some(), "{summary:?}");
     }
 
@@ -6478,7 +6476,7 @@ async fn a_kept_fix_keeps_its_rank() {
         };
         assert_eq!(plan.free(), !released, "{label}");
         // Only a free retry is the cycle's fallback.
-        let offered = hunter::scheduler::pick_free(&support::scope(&f.store), &f.cfg, None, &[])
+        let offered = hunter::scheduler::pick_free(&support::scope(&f.store), &f.cfg, &[])
             .await
             .unwrap();
         assert_eq!(offered.is_some(), !released, "{label}: {offered:?}");
@@ -6489,7 +6487,7 @@ async fn a_kept_fix_keeps_its_rank() {
             .await
             .unwrap();
 
-        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap();
 
@@ -6540,7 +6538,7 @@ async fn the_free_fallback_offers_each_kept_fix_in_turn() {
         .await
         .unwrap();
     let free = async |tried: &[i64]| {
-        hunter::scheduler::pick_free(&support::scope(&f.store), &f.cfg, None, tried)
+        hunter::scheduler::pick_free(&support::scope(&f.store), &f.cfg, tried)
             .await
             .unwrap()
             .map(|c| c.target_id())
@@ -6618,8 +6616,7 @@ async fn publishes_past_a_down_forge(overridden_first: bool) {
         .offline(&["gitlab.example.com"])
         .denying_above(-1);
 
-    let summary =
-        hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &spent, None).await;
+    let summary = hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &spent).await;
 
     assert_eq!(
         summary.outcome.as_deref(),
@@ -6690,8 +6687,7 @@ async fn queue_overridden_fix(f: &Fixture) {
 /// (`kept_retry_at`), so the job lane does not sleep past it. Two kept
 /// fixes wait out their refusals, the bystander's ending a minute sooner,
 /// and a fresh fix with a `once` override is the pick:
-/// - `waiting`, the budget spent: when the bystander's wait ends, also
-///   when the cycle is forced onto their repo;
+/// - `waiting`, the budget spent: when the bystander's wait ends;
 /// - `held`, the bystander held: when the fixture's own wait ends;
 /// - `forge down`, the budget spent and the bystander's wait over, free,
 ///   but on a GitLab that is down: when an offline cycle looks again,
@@ -6727,11 +6723,9 @@ async fn a_cycle_says_when_a_kept_fix_can_retry() {
         } else {
             spent.denying_above(-1)
         };
-        let force = (case == "waiting").then_some("widget");
-
         let before = hunter::util::now_ms();
         let summary =
-            hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &spent, force).await;
+            hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &spent).await;
         let after = hunter::util::now_ms();
 
         assert_eq!(
@@ -6931,8 +6925,7 @@ async fn a_refusal_while_the_provider_is_down_counts_as_a_refusal() {
         .needing(&[provider])
         .offline(&[provider]);
 
-    let again =
-        hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &down, None).await;
+    let again = hunter::scheduler::run_cycle(&mut support::jobs(&f.store), &f.cfg, &down).await;
 
     assert_eq!(again.outcome.as_deref(), Some("requeued"), "{again:?}");
     assert_eq!(again.unreachable, None, "{again:?}");
@@ -7035,7 +7028,7 @@ async fn a_refused_fix_at_the_resume_ceiling_is_still_continued() {
             .execute(&pool)
             .await
             .unwrap();
-        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap();
         match picked {
@@ -7076,7 +7069,7 @@ async fn a_fix_kept_offline_is_given_up_when_its_spare_ends() {
         let offline = resume(&f, &plan, &reviewed_worker(vec![]).offline(&[host])).await;
         assert_eq!(offline.unreachable.as_deref(), Some(host), "{offline:?}");
         f.cfg.network_gate = false;
-        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap();
         match picked {
@@ -7129,7 +7122,7 @@ async fn a_fix_held_by_the_streak_after_a_give_up_continues_at_its_step() {
             .await
             .unwrap();
         }
-        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap();
         match picked {
@@ -8254,7 +8247,7 @@ async fn a_review_that_keeps_running_out_of_grant_is_held_with_its_work() {
             resumes < 20,
             "still resumed after {resumes} cut-off reviews"
         );
-        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg, None)
+        let picked = hunter::scheduler::pick_next(&support::scope(&f.store), &f.cfg)
             .await
             .unwrap();
         let Some(hunter::scheduler::Candidate::Resume { plan, .. }) = picked else {
