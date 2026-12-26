@@ -37,8 +37,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// one (`Config::load`).
 const MODELS: &str = r#""models": {"default": "test-model"}"#;
 
-/// A port for a daemon under test to listen on, free now on 127.0.0.1
-/// and 127.0.0.2, and below the kernel's ephemeral range
+/// `N` different ports for a daemon under test to listen on, free now on
+/// 127.0.0.1 and 127.0.0.2, and below the kernel's ephemeral range
 /// (`ip_local_port_range`, 32768-60999 unless changed).
 ///
 /// The daemon binds it only seconds later, once its auth children have
@@ -48,20 +48,30 @@ const MODELS: &str = r#""models": {"default": "test-model"}"#;
 /// daemon gone before it served or "127.0.0.1:<port> answered" in
 /// `the_daemon_binds_the_configured_address`. Below that range only an
 /// explicit bind takes a port.
-fn free_port() -> u16 {
+///
+/// All from one walk, which comes to each port once (the step shares no
+/// factor with the range): separate walks can start alike and so return
+/// the same port, as nothing holds it in between.
+fn free_ports<const N: usize>() -> [u16; N] {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .subsec_nanos();
     let seed = u64::from(std::process::id()) * 2_654_435_761 + u64::from(nanos);
-    (0..10_000u64)
+    let mut free = (0..10_000u64)
         .map(|i| 10_000 + u16::try_from((seed + i * 7_919) % 22_000).unwrap())
-        .find(|&port| {
+        .filter(|&port| {
             ["127.0.0.1", "127.0.0.2"]
                 .iter()
                 .all(|ip| std::net::TcpListener::bind((*ip, port)).is_ok())
-        })
-        .expect("a free port below the ephemeral range")
+        });
+    std::array::from_fn(|_| free.next().expect("a free port below the ephemeral range"))
+}
+
+/// One of [`free_ports`].
+fn free_port() -> u16 {
+    let [port] = free_ports();
+    port
 }
 
 /// [`FakeBins::acquire`], with this test's process first in a cgroup of
@@ -1425,8 +1435,7 @@ async fn a_daemon_stopped_while_its_auth_gateway_starts_ends_it_and_exits_cleanl
     bins.omp("exit 0");
     let root = TempDir::new("daemon-stop-starting-root");
     let _home = bins.env("HOME", root.path());
-    let (port, broker, gateway) = (free_port(), free_port(), free_port());
-    assert!(port != broker && port != gateway && broker != gateway);
+    let [port, broker, gateway] = free_ports();
     std::fs::write(
         root.join("config.json"),
         format!(
