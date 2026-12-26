@@ -645,9 +645,9 @@ pub async fn supervise_duty<F, Fut>(
     }
 }
 
-/// Turn off automatic maintenance in every clone of the daemon's own on
-/// disk (`workspace::quiet_clones`). Startup only, before the first job;
-/// best effort, since a fetch runs with it off regardless.
+/// Put the git directory of every clone of the daemon's own on disk back
+/// to what hunter makes it (`workspace::quiet_clones`). Startup only,
+/// before the first job; best effort per clone.
 async fn quiet_clones(store: &Store) {
     let quieted = store
         .lane(async |lane| crate::workspace::quiet_clones(lane).await)
@@ -655,7 +655,7 @@ async fn quiet_clones(store: &Store) {
         .map_err(anyhow::Error::from)
         .and_then(|r| r.map_err(anyhow::Error::from));
     if let Err(e) = quieted {
-        tracing::warn!("turning off automatic maintenance in the clones failed: {e}");
+        tracing::warn!("resetting the clones' git directories failed: {e}");
     }
 }
 

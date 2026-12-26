@@ -1009,7 +1009,7 @@ async fn publishes_for_free(
     fix: Option<&review::StepRecord>,
     as_kept: bool,
 ) -> bool {
-    if !as_kept || ws.tree.join("WITHDRAW.md").exists() {
+    if !as_kept || crate::worker_files::left(&ws.root, &ws.tree.join(WITHDRAW_FILE)) {
         return false;
     }
     match fix {
@@ -1196,15 +1196,88 @@ enum Picked {
     Nothing,
 }
 
-/// The failures of a finished attempt's publishing that the forge refused,
-/// as its job's notes begin with them: its work is done, and the attempt
-/// is kept as the checkpoint for a retry that only has to publish.
-const PUBLISH_FAILURES: [&str; 4] = [
+/// A finished attempt whose commits could not be fetched from its job repo
+/// and listed: a fix's ([`ship_pr`], [`ShipFailedAt::Daemon`]) or an
+/// engage's ([`branch_change`]). Kept to publish ([`DAEMON_REFUSALS`]),
+/// git's output in the detail.
+const COMMITS_UNLISTED: &str = "its commits could not be listed";
+
+/// A worker's commit about to be pushed uses Git LFS ([`lfs_free`]): the
+/// pointers it committed would ship without their objects, which never
+/// leave its job repo. Nothing is pushed.
+const COMMITS_USE_LFS: &str = "its commits use Git LFS";
+/// Whether a worker's commit about to be pushed uses Git LFS could not be
+/// read ([`lfs_free`]): nothing is pushed either, and the attempt is kept to
+/// publish ([`ShipFailedAt::Daemon`]), as one whose commits could not be
+/// fetched is.
+const COMMITS_LFS_UNCHECKED: &str = "its commits could not be checked for Git LFS";
+
+/// The fix failures whose text names what changes from one attempt to the
+/// next (commit ids, git's output): counted under the fixed key before
+/// the first `:`, the rest in the detail ([`fix_failure_key`]).
+const FIXED_FIX_KEYS: [&str; 5] = [
+    COMMITS_UNLISTED,
+    review::HEAD_MOVED,
+    COMMITS_USE_LFS,
+    COMMITS_LFS_UNCHECKED,
+    review::GIT_UNANSWERED,
+];
+
+/// The streak key of a fix's `failure`: a [`FIXED_FIX_KEYS`] entry when it
+/// is one's, else the whole text.
+fn fix_failure_key(failure: &str) -> &str {
+    let step = failure.split(':').next().unwrap_or(failure);
+    FIXED_FIX_KEYS
+        .iter()
+        .find(|&&key| key == step)
+        .copied()
+        .unwrap_or(failure)
+}
+
+/// The failures of a finished attempt kept only to publish, as its job's
+/// notes begin with them (`<this>: <detail>`): the forge refused a step of
+/// its publishing ([`FORGE_REFUSALS`]), or the daemon's git could not read
+/// the commits it was to publish ([`DAEMON_REFUSALS`]). Its work is done:
+/// the attempt is kept as the checkpoint for a retry that only publishes,
+/// running no worker and reserving no budget ([`kept_to_publish`]), after
+/// a wait that doubles with each failure in a row
+/// ([`publish_retry_wait`]); the failures count under [`PUBLISH_REFUSED`],
+/// up to [`MAX_PUBLISH_REFUSALS`], and the resume ceiling spares the chain
+/// for them ([`spared_by_ceiling`]).
+fn kept_to_publish_keys() -> impl Iterator<Item = &'static str> {
+    FORGE_REFUSALS.into_iter().chain(DAEMON_REFUSALS)
+}
+
+/// The forge's refusals of a step of a finished attempt's publishing
+/// ([`kept_to_publish_keys`]). An operator's `continue` of the hold they
+/// make runs the worker once, told what the forge answered
+/// ([`publish_only_prompt`]): push protection or a hook may want a change
+/// to the work.
+const FORGE_REFUSALS: [&str; 4] = [
     "push failed",
     "PR comment failed",
     "PR create failed",
     "PR close failed",
 ];
+
+/// The daemon's own failures to read the commits a finished attempt was
+/// to publish ([`kept_to_publish_keys`]): its job repo's jail would not
+/// start, a full disk, a timeout. No change to the work helps, so an
+/// operator's `continue` of the hold they make publishes without a run,
+/// as the automatic retries do ([`resume_plan`]).
+const DAEMON_REFUSALS: [&str; 3] = [
+    COMMITS_UNLISTED,
+    COMMITS_LFS_UNCHECKED,
+    review::PUBLISH_UNANSWERED,
+];
+
+/// Whether `job`'s notes begin with one of `keys` (`<key>: <detail>`).
+fn noted_as(job: &Job, keys: impl IntoIterator<Item = &'static str>) -> bool {
+    job.notes.as_deref().is_some_and(|n| {
+        keys.into_iter()
+            .any(|p| n.strip_prefix(p).is_some_and(|rest| rest.starts_with(':')))
+    })
+}
 
 /// How long an attempt whose publishing the forge refused first waits
 /// before it is continued. A forge that answers but refuses (a 5xx, an
@@ -1256,15 +1329,12 @@ fn publish_retry_wait(refusals: i64) -> i64 {
 /// soon as the network is back.
 const UNPUBLISHED_OFFLINE: &str = "unpublished while offline";
 
-/// Whether `job` is an attempt whose publishing the forge refused: its
-/// notes, which only failing a finished attempt writes, name the step.
-/// Its work is done; only publishing remains.
+/// Whether `job` is an attempt whose publishing was refused, by the forge
+/// or the daemon's git ([`kept_to_publish_keys`]): its notes, which only
+/// failing a finished attempt writes, name what failed. Its work is done;
+/// only publishing remains.
 fn publish_refused(job: &Job) -> bool {
-    job.notes.as_deref().is_some_and(|n| {
-        PUBLISH_FAILURES
-            .iter()
-            .any(|p| n.strip_prefix(p).is_some_and(|rest| rest.starts_with(':')))
-    })
+    noted_as(job, kept_to_publish_keys())
 }
 
 /// Whether `job` is a finished attempt kept only to publish: refused by
@@ -1289,9 +1359,8 @@ fn kept_to_publish(job: &Job, fix: Option<&review::StepRecord>) -> bool {
 /// attempts in a chain ([`Store::chain_links_noted`]). None of the
 /// prefixes holds a `LIKE` wildcard.
 fn kept_to_publish_patterns() -> Vec<String> {
-    PUBLISH_FAILURES
-        .iter()
-        .chain(std::iter::once(&UNPUBLISHED_OFFLINE))
+    kept_to_publish_keys()
+        .chain(std::iter::once(UNPUBLISHED_OFFLINE))
         .map(|p| format!("{p}:%"))
         .collect()
 }
@@ -1727,16 +1796,11 @@ async fn resume_plan<'s>(
         Path::new(&repo.path),
         origin_job_id,
     );
-    let pinned_sha = store.pinned_sha(job.id).await?;
-    let pinned_sha = match pinned_sha {
-        Some(sha) if workspace.tree.is_dir() && session_file.starts_with(&workspace.session) => sha,
-        _ => {
-            // The transcript names files in that tree, so no later cycle
-            // can resume it either.
-            let why = format!("workspace {} is gone", workspace.root.display());
-            return Ok(give_up_checkpoint(mode, &job, &repo.name, &why).await);
-        }
-    };
+    let pinned_sha =
+        match resumable_tree(&workspace, &session_file, store.pinned_sha(job.id).await?) {
+            Ok(sha) => sha,
+            Err(why) => return Ok(give_up_checkpoint(mode, &job, &repo.name, &why).await),
+        };
     if engage_pr_moved(store, &job, &workspace.root, &pinned_sha).await? {
         let why = "its PR moved while it waited to publish";
         return Ok(give_up_checkpoint(mode, &job, &repo.name, why).await);
@@ -1763,6 +1827,16 @@ async fn resume_plan<'s>(
         ),
         (JobKind::Finding(_), None) | (JobKind::Pr(_), _) => (None, None),
     };
+    // The release of a hold the daemon's own failures to publish made
+    // tells the worker nothing it could act on: its continuation publishes
+    // without a run, as the automatic retries do, while the release still
+    // starts a fresh streak and ceiling and lifts the wait.
+    // Its detail goes to the worker (the resume prompt): git's or the
+    // forge's words, which may name the repo's URL with the credentials
+    // the operator stored in it.
+    let after_hold = after_hold
+        .filter(|_| !noted_as(&job, DAEMON_REFUSALS))
+        .map(|(reason, detail)| (reason, crate::util::redact_userinfo(&detail)));
     let own = if released_at.is_some() {
         store.resume_chain_stats(job.id, released_at).await?
     } else {
@@ -1865,6 +1939,31 @@ async fn resume_plan<'s>(
     })))
 }
 
+/// The commit a checkpoint's tree was pinned to, if the chain can be
+/// resumed in `ws`, or why not: its transcript `session_file` must lie in
+/// the chain's session directory (it names files in the tree, so no later
+/// cycle could resume it otherwise), the row must record its `pinned`
+/// commit, and its tree must be there and not a worktree of the clone
+/// from before job repos, one the daemon would have to run git in and
+/// could fetch nothing from.
+fn resumable_tree(
+    ws: &crate::workspace::Workspace,
+    session_file: &Path,
+    pinned: Option<String>,
+) -> Result<String, String> {
+    let gone = || format!("workspace {} is gone", ws.root.display());
+    let pinned = pinned
+        .filter(|_| session_file.starts_with(&ws.session) && ws.tree.is_dir())
+        .ok_or_else(gone)?;
+    if crate::workspace::is_worktree(&ws.tree) {
+        return Err(format!(
+            "its tree {} is a worktree of the clone, from before job repos",
+            ws.tree.display()
+        ));
+    }
+    Ok(pinned)
+}
+
 /// End the checkpoint `job` for good, logging `msg` as a `resume` event.
 ///
 /// The work item drops its checkpoint pointer, a finding's or a repo's, and
@@ -1918,7 +2017,7 @@ use std::path::PathBuf;
 
 use crate::backend::{AUTH_UNAVAILABLE, Backend, JobClass, Verdict};
 use crate::forge::{self, PrView};
-use crate::ingest::{EntryTypes, IngestResult, ingest_findings, ingest_scan_findings};
+use crate::ingest::{EntryTypes, IngestResult, ingest_scan_findings};
 use crate::playbooks;
 use crate::recovery::{
     AdminAuthority, CreatedJob, CycleScope, FixClaim, JobAuthority, RecordedJob, RunningJob,
@@ -2311,9 +2410,11 @@ async fn held_followups(
         return Ok(None);
     };
     let ws = Workspace::for_chain(&cfg.work_root, Path::new(&repo.path), origin);
-    Ok(std::fs::read(ws.tree.join("FOLLOW-UPS.json"))
-        .ok()
-        .map(|bytes| (repo.id, job.id, bytes)))
+    Ok(
+        crate::worker_files::read(&ws.root, &ws.tree.join("FOLLOW-UPS.json"))
+            .ok()
+            .map(|bytes| (repo.id, job.id, bytes)),
+    )
 }
 
 /// Ingest a worker's `FOLLOW-UPS.json`, returning what happened so the
@@ -2331,14 +2432,17 @@ async fn ingest_followups(
     job: i64,
     kind: &str,
 ) -> Option<crate::ingest::IngestResult> {
+    // Beneath the tree's parent, which the daemon trusts: the chain's
+    // workspace root, or the staging directory under `out/`.
+    let within = worktree.parent().unwrap_or(worktree);
     let followups_path = worktree.join("FOLLOW-UPS.json");
-    if !followups_path.exists() {
+    if !crate::worker_files::is_file(within, &followups_path) {
         return None;
     }
-    let counts = ingest_findings(
+    let counts = crate::ingest::ingest_findings_within(
         store,
         repo_id,
-        &followups_path,
+        (within, &followups_path),
         EntryTypes::Declared,
         Some(job),
         Some(fid),
@@ -2376,6 +2480,10 @@ struct SyncFailure {
 const CLONE_FAILED: &str = "clone failed";
 const FETCH_FAILED: &str = "fetch failed";
 const ORIGIN_MISMATCH: &str = "origin mismatch";
+/// The clone's git directory could not be reset
+/// (`clones::CloneHold::reset_git_dir`): no git of the daemon's runs
+/// there, and no job of the repo, until it is ([`clone_reset`]).
+const CLONE_NOT_RESET: &str = "clone not reset";
 const BRANCH_NOT_FOUND: &str = "branch not found";
 /// The default branch uses Git LFS, which hunter does not support: no job
 /// of the repo starts ([`lfs_repos`]), and the repo's `sync` is held at
@@ -2422,7 +2530,7 @@ fn lfs_check(clone: &Path, branch: &str, commit: &str) -> LfsCheck {
         Ok(Some(path)) => path,
         Err(e) => return LfsCheck::Job(e),
     };
-    let tip = crate::workspace::resolve(clone, &format!("origin/{branch}"));
+    let tip = crate::workspace::resolve(clone, &format!("refs/remotes/origin/{branch}"));
     if let Some(tip) = tip
         && let Ok(Some(on_tip)) = crate::clones::uses_lfs(clone, &tip)
     {
@@ -2531,6 +2639,13 @@ async fn sync_repo(
     permit: &ClonePermit<'_>,
     fetcher: Fetcher,
 ) -> sqlx::Result<Result<(), SyncFailure>> {
+    if let Err(detail) = clone_reset(store, permit).await? {
+        return Ok(Err(SyncFailure {
+            key: CLONE_NOT_RESET,
+            detail,
+            network: false,
+        }));
+    }
     let rpath = permit.clone_dir();
     if rpath.exists() {
         let repo_url = &store.origin_url(permit).await?;
@@ -2604,16 +2719,24 @@ async fn sync_repo(
 /// place a missing clone is made, before every fetch ([`fetch_held`]) and
 /// before a job's tree ([`lfs_gate`]), so whichever job of a repo runs
 /// first makes its clone (a new repo's, or one whose row named a checkout
-/// elsewhere). What is there is not checked here: [`sync_repo`] does.
-/// The admin lane's callers fetch only a clone that exists (a clone the
-/// reaper removed is not made again by it).
+/// elsewhere). Whose repository is there is not checked here:
+/// [`sync_repo`] does; whether its git directory is reset is
+/// ([`clone_reset`], [`CLONE_NOT_RESET`]). The admin lane's callers fetch
+/// only a clone that exists (a clone the reaper removed is not made again
+/// by it).
 async fn clone_if_missing(
     store: &Store,
     permit: &ClonePermit<'_>,
 ) -> sqlx::Result<Result<(), SyncFailure>> {
     let rpath = permit.clone_dir();
     if rpath.exists() {
-        return Ok(Ok(()));
+        return Ok(clone_reset(store, permit)
+            .await?
+            .map_err(|detail| SyncFailure {
+                key: CLONE_NOT_RESET,
+                detail,
+                network: false,
+            }));
     }
     let url = store.origin_url(permit).await?;
     if let Some(parent) = rpath.parent() {
@@ -2634,11 +2757,33 @@ async fn clone_if_missing(
     Ok(Ok(()))
 }
 
+/// Whether the held clone's git directory is as hunter makes it
+/// ([`crate::clones::CloneHold::reset_git_dir`]): one whose reset failed
+/// (at startup, `workspace::quiet_clones`) is tried again first, under
+/// the permit, before the job, fetch or sync about to run git there. `Err`
+/// says why it still is not; no git of the daemon's runs there then.
+async fn clone_reset(store: &Store, permit: &ClonePermit<'_>) -> sqlx::Result<Result<(), String>> {
+    let dir = permit.clone_dir().to_owned();
+    if crate::clones::unreset(&dir).is_none() {
+        return Ok(Ok(()));
+    }
+    let url = store.origin_url(permit).await?;
+    let reset = permit
+        .blocking(move |hold| hold.reset_git_dir(&url))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|reset| reset.map_err(|e| e.to_string()));
+    Ok(reset
+        .map(|_| ())
+        .map_err(|why| crate::clones::refused_unreset(&dir, &why)))
+}
+
 /// [`crate::workspace::fetch`] of `refs` on a blocking thread that holds
 /// `permit` until the fetch, and for the job lane its housekeeping, end,
 /// bounded by `fetcher`'s timeout. The only way the daemon fetches into a
-/// clone; a clone not made yet is made first ([`clone_if_missing`]), its
-/// failure this fetch's (`out` says why).
+/// clone; a clone not made yet is made first, and one whose git directory
+/// is not reset is reset first ([`clone_if_missing`]), its failure this
+/// fetch's (`out` says why).
 async fn fetch_held(
     store: &Store,
     permit: &ClonePermit<'_>,
@@ -2780,7 +2925,10 @@ async fn fetch_to_tip(
     let branch = repo.default_branch.clone();
     let found = permit
         .blocking(move |hold| {
-            let tip = crate::workspace::resolve(hold.clone_dir(), &format!("origin/{branch}"))?;
+            let tip = crate::workspace::resolve(
+                hold.clone_dir(),
+                &format!("refs/remotes/origin/{branch}"),
+            )?;
             let lfs = crate::clones::uses_lfs(hold.clone_dir(), &tip);
             Some((tip, lfs))
         })
@@ -3162,9 +3310,9 @@ async fn budget_gate(
 ///
 /// Called after the budget gate and after `create_job`, never before: a
 /// job that is denied or refused has no workspace, so there is nothing to
-/// clean up on those paths. The supersession release has to come first
-/// because a superseded fix chain holds the same branch checked out, and
-/// git refuses one branch in two worktrees.
+/// clean up on those paths. The superseded chains' trees go first, so a
+/// finding's work never has two on disk at once (each is a repository
+/// and a checkout of its own).
 ///
 /// Takes the clone's permit by value: whatever the runner did to the clone
 /// before (a fetch) and the tree made here are one hold, and the runner
@@ -3213,6 +3361,17 @@ async fn open_workspace(
     if let Some(plan) = resume {
         let chain = chain_of(store, plan.workspace.origin_id).await?;
         let ws = OpenWorkspace::lease(&permit, &cfg.work_root, &chain)?;
+        // The job repo's view of upstream as the clone has it now
+        // (`CloneHold::refresh_job_repo`): a resume rebases onto the
+        // default branch as it is. One that cannot be refreshed runs on
+        // the refs it has.
+        let repo = ws.job_repo();
+        let refreshed = permit
+            .blocking(move |hold| hold.refresh_job_repo(&repo, 60))
+            .await?;
+        if let Err(e) = refreshed {
+            tracing::warn!("{log_prefix}: job {}: {e}", job.id());
+        }
         return Ok(Ok((ws, plan.pinned_sha.clone(), job)));
     }
     let id = job.id();
@@ -3265,9 +3424,10 @@ async fn open_workspace(
 ///
 /// Also before the tree: a clone not made yet (a repo whose clone was
 /// removed, or one that never had hunter's own) is cloned first, as a
-/// sync does; and a resume whose tree is not a worktree of the repo's
-/// clone (one made from a checkout elsewhere a row once named) fails as
-/// an unmade tree, found by its gitfile without running git there.
+/// sync does; and a resume whose tree is a worktree (of any clone or
+/// checkout: selection gives up one from before job repos, this one
+/// became one since) fails as an unmade tree, found by its gitfile
+/// without running git there.
 async fn lfs_gate(
     (store, cfg, backend): (&JobStore, &Config, &dyn Backend),
     (permit, repo): (&ClonePermit<'_>, &Repo),
@@ -3283,7 +3443,8 @@ async fn lfs_gate(
     // repo, once more after a fetch: a job that makes its tree without
     // fetching (a fix) must not stop a repo whose LFS is gone upstream (a
     // restart's re-check). A job that fetched nothing has its clone made
-    // first, if it is missing; one that cannot be made ends the job.
+    // first, if it is missing; one that cannot be made ends the job, as
+    // does one whose git directory cannot be reset ([`clone_reset`]).
     for fetch_first in [false, true] {
         let synced = if fetch_first {
             sync_repo(store, permit, Fetcher::Job).await?
@@ -3291,7 +3452,7 @@ async fn lfs_gate(
             clone_if_missing(store, permit).await?
         };
         if let Err(failure) = synced {
-            if !permit.clone_dir().exists() {
+            if !permit.clone_dir().exists() || failure.key == CLONE_NOT_RESET {
                 check = LfsCheck::Clone(failure);
                 break;
             }
@@ -3447,38 +3608,38 @@ async fn end_unusable_chain(store: &JobStore, plan: &ResumePlan, why: &str) {
     }
 }
 
-/// Why a resumed chain's tree cannot be worked in, read from its gitfile
-/// without running git there: a worktree of another clone (a checkout
-/// elsewhere the repo's row once named), or one whose worktree record the
-/// repo's clone does not have (the clone was removed and made again
-/// since). `None` for a tree that is gone or has no gitfile.
+/// Why a resumed chain's tree cannot be worked in, found before any
+/// worker runs: a worktree (made before job repos), not a job repo of its
+/// own; or a job repo whose `HEAD` or the commit the chain is pinned to
+/// its jail cannot read, the objects it borrows from the repo's clone gone
+/// (the clone was removed and made again since, from an origin that no
+/// longer has them). `None` for a tree that is gone, which is made
+/// afresh, or one the jail could not look at (no verdict on the tree:
+/// making it meets the same failure, the daemon's).
 async fn resume_tree_unusable(
     permit: &ClonePermit<'_>,
     plan: &ResumePlan,
 ) -> anyhow::Result<Option<String>> {
     let tree = plan.workspace.tree.clone();
-    let clone = permit.clone_dir().to_owned();
-    Ok(permit
-        .blocking(move |hold| {
-            let gitdir = crate::clones::gitfile_gitdir(&tree)?;
-            match crate::clones::gitfile_clone(&tree) {
-                Some(other) if !hold.is_clone(&other) => Some(format!(
-                    "the chain's tree {} is a worktree of {}, not of the repo's clone {}",
-                    tree.display(),
-                    other.display(),
-                    clone.display()
-                )),
-                Some(_) if gitdir.is_dir() => None,
-                _ => Some(format!(
-                    "the chain's tree {} names {}, which the repo's clone {} does not have \
-                     (made again since the chain began)",
-                    tree.display(),
-                    gitdir.display(),
-                    clone.display()
-                )),
-            }
-        })
-        .await?)
+    if crate::workspace::is_worktree(&tree) {
+        return Ok(Some(format!(
+            "the chain's tree {} is a worktree, not a job repo of its own",
+            tree.display()
+        )));
+    }
+    let repo = plan.workspace.job_repo();
+    let pinned = plan.pinned_sha.clone();
+    let unread = permit
+        .blocking(move |_| repo.unreadable_commits(&["HEAD", &pinned], 30))
+        .await?;
+    Ok(unread.map(|unread| {
+        format!(
+            "the chain's tree {} cannot read {unread}: the objects it borrows from the repo's \
+             clone {} are gone (made again since the chain began)",
+            tree.display(),
+            permit.clone_dir().display()
+        )
+    }))
 }
 
 /// Chain `origin_id` as the store names it, for leasing or releasing its
@@ -4501,7 +4662,7 @@ pub async fn run_recheck(
         created,
         resume,
         TreeSpec::Detached {
-            at: format!("origin/{}", repo.default_branch),
+            at: format!("refs/remotes/origin/{}", repo.default_branch),
         },
         FindingJobKind::Recheck.into(),
         &format!("recheck #{fid}"),
@@ -5013,7 +5174,7 @@ async fn run_analysis_job<K: AnalysisKind>(
         created,
         resume,
         TreeSpec::Detached {
-            at: format!("origin/{}", repo.default_branch),
+            at: format!("refs/remotes/origin/{}", repo.default_branch),
         },
         kind.into(),
         &format!("{kind} {rname}"),
@@ -5449,7 +5610,7 @@ pub async fn scan_dependencies(
     }
     // The scan tree is made at the fetched tip in the fetch's hold, which
     // ends there: Renovate runs holding only the tree's lease.
-    let tip = format!("origin/{}", repo.default_branch);
+    let tip = format!("refs/remotes/origin/{}", repo.default_branch);
     let scan = match crate::workspace::ScanTree::create(&cfg.work_root, permit, &tip).await {
         Ok(tree) => {
             let scan = renovate_scan(cfg, repo, &tree).await;
@@ -5826,7 +5987,7 @@ async fn start_fix(
         resume,
         TreeSpec::Branch {
             name: branch.clone(),
-            at: format!("origin/{}", repo.default_branch),
+            at: format!("refs/remotes/origin/{}", repo.default_branch),
         },
         FindingJobKind::Fix.into(),
         &format!("fix #{fid}"),
@@ -5864,10 +6025,9 @@ async fn start_fix(
 ///
 /// Selection gives a fix chain up and starts the work fresh in the same
 /// cycle ([`finding_pick`]). Giving up dropped the chain's checkpoint, so
-/// the fresh job supersedes nothing and its tree would be added while the
-/// given-up chain's still has the finding's branch checked out, which git
-/// refuses. A workspace is keyed by its chain's first job, so only a
-/// chain's origin has a tree to find.
+/// the fresh job supersedes nothing, and the given-up chain's tree would
+/// stay on disk beside the new one until the sweep. A workspace is keyed
+/// by its chain's first job, so only a chain's origin has a tree to find.
 async fn release_ended_fix_trees(
     store: &Store,
     cfg: &Config,
@@ -5905,10 +6065,11 @@ fn remove_stale_report(resume: Option<&ResumePlan>) -> anyhow::Result<()> {
     let Some(plan) = resume.filter(|p| p.after_hold.is_some() || p.handoff) else {
         return Ok(());
     };
-    let stale = plan.workspace.tree.join(BLOCKED_REPORT);
-    if stale.exists()
-        && let Err(e) = std::fs::remove_file(&stale)
-    {
+    // Beneath the workspace root, never through a symlinked tree
+    // (`crate::worker_files`): a tree that is one stops the attempt.
+    let ws = &plan.workspace;
+    let stale = ws.tree.join(BLOCKED_REPORT);
+    if let Err(e) = crate::worker_files::remove(&ws.root, &stale) {
         anyhow::bail!("cannot remove the stale {}: {e}", stale.display());
     }
     Ok(())
@@ -5917,7 +6078,7 @@ fn remove_stale_report(resume: Option<&ResumePlan>) -> anyhow::Result<()> {
 /// The worker's `BLOCKED.md`, if it wrote one: its bytes, read lossily.
 fn blocked_report(tree: &Path) -> std::io::Result<Option<String>> {
     let path = tree.join(BLOCKED_REPORT);
-    if !path.exists() {
+    if !crate::worker_files::left(tree.parent().unwrap_or(tree), &path) {
         return Ok(None);
     }
     read_report(&path).map(Some)
@@ -5954,7 +6115,7 @@ async fn hold_on_report(
     if !held {
         return Ok(false);
     }
-    std::fs::remove_file(ws.tree.join(BLOCKED_REPORT))?;
+    crate::worker_files::remove(&ws.root, &ws.tree.join(BLOCKED_REPORT))?;
     let message = format!(
         "#{fid} held: prerequisite; checkpoint retained at {}",
         ws.root.display()
@@ -6101,10 +6262,14 @@ enum FixOutcome {
     Unpublished { failure: String },
 }
 
-/// A worker's report file, read lossily: whatever bytes it wrote are its
-/// report. Only a file that cannot be read at all is an error.
+/// A worker's report file in its tree (`<root>/tree/<name>`), read
+/// lossily beneath the workspace root without following a symlink
+/// (`crate::worker_files`): whatever bytes it wrote are its report. Only
+/// a file that cannot be read at all (a symlink, a directory, too big) is
+/// an error.
 fn read_report(path: &Path) -> std::io::Result<String> {
-    Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
+    let root = path.parent().and_then(Path::parent).unwrap_or(path);
+    Ok(String::from_utf8_lossy(&crate::worker_files::read(root, path)?).into_owned())
 }
 
 /// A declined fix's report, as the finding will record it.
@@ -6215,7 +6380,7 @@ fn decline_report(kind: FindingType) -> &'static str {
 /// ([`review::Reviewed::concluded_on_report`]). An error leaves the claim
 /// to the caller, which releases it.
 async fn conclude_fix(
-    (cfg, backend): (&Config, &dyn Backend),
+    (cfg, backend, lane): (&Config, &dyn Backend, &mut Lane),
     start: &FixStart,
     (state, publish_only): (JobState, bool),
     reviewed: &mut review::Reviewed,
@@ -6225,10 +6390,11 @@ async fn conclude_fix(
     let worktree = &start.ws.tree;
     let decline_file = worktree.join(decline_report(finding.kind));
     let blocked_file = worktree.join(BLOCKED_REPORT);
-    let declined = decline_file.exists();
+    let root = &start.ws.root;
+    let declined = crate::worker_files::left(root, &decline_file);
     let report_file = if declined {
         Some(&decline_file)
-    } else if blocked_file.exists() {
+    } else if crate::worker_files::left(root, &blocked_file) {
         Some(&blocked_file)
     } else {
         None
@@ -6271,9 +6437,14 @@ async fn conclude_fix(
     // listed: either way nothing unreviewed is pushed.
     let ending = match &reviewed.ending {
         Some(ending) => ending.clone(),
+        // Its review found why ([`review::Reviewed::unready`]); git that
+        // could not answer ended the attempt on its failure above.
         None if state == JobState::Done => {
             return Ok(FixOutcome::Failed {
-                failure: review::unshippable(start).await,
+                failure: reviewed
+                    .unready
+                    .clone()
+                    .unwrap_or_else(|| "nothing to ship".to_owned()),
             });
         }
         None if state == JobState::Suspended => return Ok(FixOutcome::Suspended),
@@ -6283,11 +6454,11 @@ async fn conclude_fix(
             });
         }
     };
-    let ShipFailure { failure, at_forge } = match ship_pr(
-        &start.repo,
+    let ShipFailure { failure, at } = match ship_pr(
+        lane,
+        (&start.repo, &start.ws),
         &start.branch,
         &start.pinned,
-        worktree,
         state,
         &ending,
     )
@@ -6301,17 +6472,20 @@ async fn conclude_fix(
         // streak would turn three pauses of one healthy fix into "stuck".
         return Ok(FixOutcome::Suspended);
     }
-    if !at_forge {
-        return Ok(FixOutcome::Failed { failure });
-    }
     // Finished work only publishes: a fixer that finished, or a retry of
     // an attempt kept only to publish, which ships its verdict however its
     // own run ended. A fixer that failed or was killed partway (shipped
     // anyway with review off) is not finished, and is not kept as if it
-    // were. Kept to publish, refused or offline, the job is at its publish
-    // ([`review::Step::Publish`]): the retry ships this same verdict on
-    // this same tree, without reviewing it again.
+    // were. Kept to publish, refused, offline or failed on the daemon's
+    // side, the job is at its publish ([`review::Step::Publish`]): the
+    // retry ships this same verdict on this same tree, without reviewing
+    // it again and running no model.
     let finished = state == JobState::Done || publish_only;
+    match at {
+        ShipFailedAt::Daemon if finished => return Ok(FixOutcome::Unpublished { failure }),
+        ShipFailedAt::Work | ShipFailedAt::Daemon => return Ok(FixOutcome::Failed { failure }),
+        ShipFailedAt::Forge => {}
+    }
     if let Some(host) = forge_unreachable_now(cfg, &start.repo.url, backend).await {
         return Ok(FixOutcome::Offline {
             outage: Outage::Unreachable(host),
@@ -6412,33 +6586,6 @@ async fn record_fix_failure(
 /// How [`open_workspace`] reports a tree it could not make, and the
 /// failure a finding's work that hit it records in its streak.
 const TREE_NOT_MADE: &str = "workspace not created";
-
-/// End an engage whose tree's branch could not be read
-/// ([`engage_tree_branch`]): its job is failed unstarted, its tree
-/// released, and the failure counted as for a tree not made
-/// ([`count_unmade_engage_tree`]). Nothing is pushed or posted.
-async fn unreadable_branch(
-    store: &JobStore,
-    lane: &mut Lane,
-    (fid, ws, running): (i64, OpenWorkspace, RunningJob),
-    err: &str,
-) -> CycleSummary {
-    let job = running.id();
-    let detail = format!("tree branch unreadable: {err}");
-    log_write_failure(
-        running.fail_unstarted(&detail).await,
-        format_args!("job {job}: failing unstarted"),
-    );
-    close_workspace(lane, ws).await;
-    let failed = CycleSummary {
-        kind: Some(FindingJobKind::Engage.into()),
-        finding_id: Some(fid),
-        job_id: Some(job),
-        failure: Some(detail),
-        ..Default::default()
-    };
-    count_unmade_engage_tree(store, fid, job, failed).await
-}
 
 /// Count an engage whose tree could not be made ([`open_workspace`] has
 /// failed its job and logged why) as a failed engage under the fixed
@@ -6702,26 +6849,74 @@ async fn count_unrestored_tree(
 }
 
 /// Why a fix did not ship: the failure as the streak counts it, and
-/// whether it came from the forge (the push, the PR's creation), the
-/// failures a network that went away can cause.
+/// where it came from.
 struct ShipFailure {
     failure: String,
-    at_forge: bool,
+    at: ShipFailedAt,
+}
+
+/// Where a publish failed ([`ShipFailure`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShipFailedAt {
+    /// The work's own: nothing to ship (no commits, no description), or
+    /// commits that use Git LFS. Not kept.
+    Work,
+    /// The forge (the push, the PR's creation): the failures a network
+    /// that went away can cause.
+    Forge,
+    /// The daemon's side of the publish, with nothing wrong in the work: its
+    /// commits could not be fetched from the job repo, or not be checked
+    /// for Git LFS (a ref lock, a full disk, a timeout, bwrap failing).
+    /// Kept to publish, as a refused push is, under its fixed key.
+    Daemon,
 }
 
 impl ShipFailure {
     fn local(failure: String) -> Self {
         Self {
             failure,
-            at_forge: false,
+            at: ShipFailedAt::Work,
         }
     }
 
     fn forge(failure: String) -> Self {
         Self {
             failure,
-            at_forge: true,
+            at: ShipFailedAt::Forge,
         }
+    }
+
+    fn daemon(failure: String) -> Self {
+        Self {
+            failure,
+            at: ShipFailedAt::Daemon,
+        }
+    }
+}
+
+/// Before a worker's `commit`, fetched into `clone`, is pushed: an error
+/// ([`COMMITS_USE_LFS`]) where it uses Git LFS ([`crate::clones::uses_lfs`]),
+/// whatever the default branch does (a worker that brought LFS in), or
+/// ([`COMMITS_LFS_UNCHECKED`], the daemon's: [`ShipFailedAt::Daemon`]) where
+/// git cannot say.
+async fn lfs_free(clone: &Path, commit: &str) -> Result<(), ShipFailure> {
+    let (at, rev) = (clone.to_owned(), commit.to_owned());
+    // Named by its id (`commit` may be a ref the snapshot fetched into).
+    let (sha, found) = crate::child::spawn_blocking(move || {
+        let sha = crate::workspace::resolve(&at, &rev).unwrap_or(rev);
+        let found = crate::clones::uses_lfs(&at, &sha);
+        (sha, found)
+    })
+    .await
+    .unwrap_or_else(|_| (commit.to_owned(), Err("spawn error".to_owned())));
+    let short = sha.get(..12).unwrap_or(&sha);
+    match found {
+        Ok(None) => Ok(()),
+        Ok(Some(path)) => Err(ShipFailure::local(format!(
+            "{COMMITS_USE_LFS}: {path} assigns filter=lfs at {short}, which hunter does not \
+             support; nothing is pushed"
+        ))),
+        Err(e) => Err(ShipFailure::daemon(format!("{COMMITS_LFS_UNCHECKED}: {e}"))),
     }
 }
 
@@ -6733,51 +6928,80 @@ impl ShipFailure {
 /// ships: the commit (`HEAD` unless a reviewer moved it) and the note that
 /// follows the description in the PR body. The title is the worker's own
 /// ([`title_and_body`]), or the shipped commit's subject without one.
+///
+/// The commits are fetched from the job repo into the clone first
+/// ([`OpenWorkspace::snapshot`], under the clone's permit taken in
+/// `lane`), and listed, pushed and read from there: the real objects,
+/// with the clone's config and the operator's credentials, whatever the
+/// job repo's own config says.
 async fn ship_pr(
-    repo: &Repo,
+    lane: &mut Lane,
+    (repo, ws): (&Repo, &OpenWorkspace),
     branch: &str,
     pinned: &str,
-    worktree: &Path,
     state: JobState,
     ending: &review::Ending,
 ) -> Result<FixOutcome, ShipFailure> {
     let _phase = crate::activity::job_phase(JobPhase::Publishing);
     let db = repo.default_branch.clone();
-    let wt = worktree.to_owned();
-    let head = ending.head.as_deref();
-    let rev = head.unwrap_or("HEAD").to_owned();
+    let worktree = &ws.tree;
+    let clone = ws.clone.clone();
+    let wants: Vec<String> = ending.head.iter().cloned().collect();
+    let rev = ending.head.clone().unwrap_or_else(|| ws.fetched("HEAD"));
     // The worker's own commits: those on top of the commit its tree was
     // created at. Not `origin/<default>..HEAD`: that ref moves under a
     // running worker (fetch-ahead, a dependency scan's fetch), and after a
     // rewrite of the default branch it would name the dropped upstream
     // commits as the worker's and ship them as a PR.
     let range = format!("{pinned}..{rev}");
-    let (rc, commits) =
-        crate::child::spawn_blocking(move || Unheld::Commits { range: &range }.run(&wt, 30))
-            .await
-            .unwrap_or((127, String::new()));
+    let (rc, commits) = match ws.snapshot(lane, &wants).await {
+        Ok(()) => {
+            let c = clone.clone();
+            crate::child::spawn_blocking(move || Unheld::Commits { range: &range }.run(&c, 30))
+                .await
+                .unwrap_or((127, String::new()))
+        }
+        Err(e) => (128, e),
+    };
     let commits = commits.trim();
+    // Read beneath the workspace root, never through a symlink: one to a
+    // file of the operator's would be posted as the PR's body
+    // (`crate::worker_files`). One that cannot be read so is no
+    // description.
     let pr_desc = worktree.join("PR-DESCRIPTION.md");
-    if rc != 0 || commits.is_empty() || !pr_desc.exists() {
-        return Err(ShipFailure::local(if state == JobState::Done {
-            if commits.is_empty() {
-                "no commits".to_owned()
-            } else {
-                "no PR-DESCRIPTION.md".to_owned()
-            }
+    let description = crate::worker_files::read(&ws.root, &pr_desc)
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    // The daemon's failure first, whatever the run's state: whether that
+    // keeps the attempt is `conclude_fix`'s to say, by whether its work is
+    // finished (a publish-only retry ships its verdict however its own run
+    // ended), and a worker's state read first would hide it.
+    let Some(description) = description.filter(|_| rc == 0 && !commits.is_empty()) else {
+        return Err(if rc != 0 {
+            // Whole up to a snapshot's message, which keeps git's last 300
+            // bytes behind its own words.
+            ShipFailure::daemon(format!(
+                "{COMMITS_UNLISTED}: {}",
+                crate::util::tail(commits, 400)
+            ))
+        } else if state != JobState::Done {
+            ShipFailure::local(format!("worker {state}"))
+        } else if commits.is_empty() {
+            ShipFailure::local("no commits".to_owned())
         } else {
-            format!("worker {state}")
-        }));
-    }
+            ShipFailure::local("no PR-DESCRIPTION.md".to_owned())
+        });
+    };
+    lfs_free(&clone, &rev).await?;
 
     let f = forge::forge_for(repo.forge);
     // The URL as stored, which the clone fetches over too: whatever
     // credentials the operator set up for it (an https remote's credential
     // helper, an ssh remote's keys) are the ones that can push.
     let push_url = repo.url.clone();
-    let wt = worktree.to_owned();
-    // Always to the branch by name: a symbolic `HEAD` would push whatever
-    // ref the tree has checked out, and nothing at all from a detached one.
+    let from = clone.clone();
+    // Always to the branch by name, from the commit fetched into the
+    // clone ([`OpenWorkspace::fetched`]).
     let refspec = format!("{rev}:refs/heads/{branch}");
     let (prc, pout) = crate::child::spawn_blocking(move || {
         Unheld::Push {
@@ -6785,7 +7009,7 @@ async fn ship_pr(
             url: &push_url,
             refspec: &refspec,
         }
-        .run(&wt, 600)
+        .run(&from, 600)
     })
     .await
     .unwrap_or((127, "spawn error".to_owned()));
@@ -6799,7 +7023,6 @@ async fn ship_pr(
             repo.url
         )));
     }
-    let description = std::fs::read_to_string(&pr_desc).unwrap_or_default();
     let (title, body) = title_and_body(&description);
     let mut body = body.to_owned();
     if let Some(note) = &ending.note {
@@ -6809,8 +7032,7 @@ async fn ship_pr(
     let title = if let Some(title) = title {
         title.to_owned()
     } else {
-        let wt = worktree.to_owned();
-        crate::child::spawn_blocking(move || Unheld::Subject { rev: &rev }.run(&wt, 30))
+        crate::child::spawn_blocking(move || Unheld::Subject { rev: &rev }.run(&clone, 30))
             .await
             .map_or_else(|_| String::new(), |(_, out)| out)
     };
@@ -7146,15 +7368,22 @@ async fn record_failed_fix(
         .await;
         summary.failure = Some(failure.to_owned());
     } else {
+        let key = fix_failure_key(failure);
+        let detail = if key == failure {
+            tail.to_owned()
+        } else {
+            format!("{failure}\n\n{tail}")
+        };
         record_fix_failure(
             store,
             (fid, job, Some(step)),
-            failure,
-            tail,
+            key,
+            &detail,
             HoldReason::Stuck,
             summary,
         )
         .await;
+        summary.failure = Some(failure.to_owned());
     }
 }
 
@@ -7265,7 +7494,7 @@ pub async fn run_fix(
     // attempt then ended (a hold, offline, a pinned commit whose publish
     // failed): it is put back to the reviewed commit before any worker runs
     // in it, or none does.
-    if let Err(why) = review::put_back(lane, store, &start, &mut record).await {
+    if let Err(why) = review::put_back(store, &start, &mut record).await {
         return Ok(count_unrestored_tree(lane, store, (start, running, claim), &why).await);
     }
     // The fixer runs only at its implementation; every other step runs its
@@ -7413,8 +7642,13 @@ pub async fn run_fix(
         ..Default::default()
     };
     let publish_only = resume.is_some_and(ResumePlan::publish_only);
-    let concluded =
-        conclude_fix((cfg, backend), &start, (state, publish_only), &mut reviewed).await;
+    let concluded = conclude_fix(
+        (cfg, backend, lane),
+        &start,
+        (state, publish_only),
+        &mut reviewed,
+    )
+    .await;
     let outcome = match concluded {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -8013,9 +8247,6 @@ struct EngageStart {
     job: i64,
     ws: OpenWorkspace,
     pinned: String,
-    /// The branch the tree works on ([`engage_tree_branch`]): the one the
-    /// worker is told to commit on, and the one pushed to `head_ref`.
-    branch: String,
     cap: Option<i64>,
     /// The newest feedback the chain's worker was shown: read from the PR
     /// by a cold attempt, inherited by a resume (which is only told to
@@ -8259,14 +8490,6 @@ async fn start_engage(
         }
     };
     let seen_activity = engage_seen_activity(store, job, pr.as_ref()).await;
-    let branch = match engage_tree_branch(&ws.tree, &head_ref).await {
-        Ok(branch) => branch,
-        Err(e) => {
-            return Ok(Err(
-                unreadable_branch(store, lane, (fid, ws, running), &e).await
-            ));
-        }
-    };
     let shown_ps = engage_shown_ps(store, job, &ps, resume.is_none()).await;
     Ok(Ok((
         EngageStart {
@@ -8278,7 +8501,6 @@ async fn start_engage(
             job,
             ws,
             pinned,
-            branch,
             cap,
             seen_activity,
             shown_ps,
@@ -8338,6 +8560,46 @@ fn withdraw_on_forge(
         post_once(fg, start, reason, "withdraw")?;
     }
     fg.close_pr(&start.repo.url, start.pr_ref.number(), "")
+}
+
+/// The worker left a [`WITHDRAW_FILE`]: withdraw the PR on its reason
+/// ([`withdraw_pr`]), read beneath the workspace root without following a
+/// symlink ([`withdraw_reason`]). One the daemon cannot read, or that
+/// gives no reason, is the worker's failure ([`UNREADABLE_WITHDRAW`],
+/// counted as any failed engage, the attempt not kept): nothing goes to
+/// the forge and the PR stays open, as a lost reason must not become a
+/// silent close. `ran`: the worker's end and its output's tail. Returns
+/// [`withdraw_pr`]'s answer, `false` when nothing was withdrawn.
+async fn withdraw_as_asked(
+    store: &JobStore,
+    net: (&Config, &dyn Backend),
+    start: &EngageStart,
+    (finding, recorded): (&Finding, Option<RecordedJob>),
+    (state, tail): (JobState, &str),
+    summary: &mut CycleSummary,
+) -> bool {
+    match withdraw_reason(&start.ws.tree.join(WITHDRAW_FILE)) {
+        Ok(reason) => withdraw_pr(store, net, start, (finding, recorded), &reason, summary).await,
+        Err(fail) => {
+            let published = Published {
+                pushed: false,
+                pushed_before: false,
+                replied: Err(fail),
+                finished: state == JobState::Done,
+            };
+            record_engage(
+                store,
+                (net, finding),
+                start,
+                recorded,
+                published,
+                tail,
+                summary,
+            )
+            .await;
+            false
+        }
+    }
 }
 
 /// The worker asked to withdraw the PR (`WITHDRAW.md`): close it on the
@@ -8556,12 +8818,17 @@ struct Published {
 /// it continued an attempt kept only to publish ([`kept_to_publish`]) and
 /// did no metered work, which leaves the tree as that attempt finished it
 /// (a retry whose run failed before its first token, a rate limit).
-async fn push_and_reply(start: &EngageStart, state: JobState, publish_only: bool) -> Published {
+async fn push_and_reply(
+    lane: &mut Lane,
+    start: &EngageStart,
+    state: JobState,
+    publish_only: bool,
+) -> Published {
     let _phase = crate::activity::job_phase(JobPhase::Publishing);
     let finished = state == JobState::Done || (publish_only && state != JobState::Suspended);
     let (mut pushed, mut pushed_before) = (false, false);
     let replied = if finished {
-        push_then_reply(start, (&mut pushed, &mut pushed_before)).await
+        push_then_reply(lane, start, (&mut pushed, &mut pushed_before)).await
     } else {
         Err(format!("worker {state}"))
     };
@@ -8577,16 +8844,30 @@ async fn push_and_reply(start: &EngageStart, state: JobState, publish_only: bool
 /// so it holds even when a later step fails; `pushed_before` when the
 /// commits were already the PR's head, pushed by an earlier attempt.
 async fn push_then_reply(
+    lane: &mut Lane,
     start: &EngageStart,
     (pushed, pushed_before): (&mut bool, &mut bool),
 ) -> Result<bool, String> {
     let (repo, worktree, head_ref) = (&start.repo, &start.ws.tree, &start.head_ref);
     let fg = forge::forge_for(repo.forge);
+    // The reply first, before anything is pushed: one the worker left
+    // that cannot be read (a symlink, a directory, too big: never read
+    // through a symlink, `crate::worker_files`, or one to a file of the
+    // operator's would be posted) is the worker's failure, not the
+    // forge's ([`UNREADABLE_REPLY`]), and nothing goes out.
+    let reply = worktree.join("PR-REPLY.md");
+    let body = if std::fs::symlink_metadata(&reply).is_ok() {
+        let read = crate::worker_files::read(&start.ws.root, &reply)
+            .map_err(|e| format!("{UNREADABLE_REPLY}: {e}"))?;
+        Some(String::from_utf8_lossy(&read).into_owned())
+    } else {
+        None
+    };
     // What goes out is the PR branch as the worker left it
     // ([`branch_change`]), not where its `HEAD` is: a checkout elsewhere is
     // an inspection. Not compared with `origin/<head_ref>`: that ref moves
     // under a running worker (fetch-ahead, a dependency scan's fetch).
-    let local = branch_change(start).await?;
+    let local = branch_change(lane, start).await?;
     let changed = local.is_some();
     // Already pushed: the commit to push is the PR's head, or, when the
     // forge would not say, is the commit this chain itself last pushed
@@ -8608,7 +8889,11 @@ async fn push_then_reply(
         *pushed_before = true;
     } else if changed {
         let push_url = repo.url.clone();
-        let wt = worktree.clone();
+        // From the clone, where [`branch_change`] fetched the commit.
+        let clone = start.ws.clone.clone();
+        lfs_free(&clone, local.as_deref().unwrap_or_default())
+            .await
+            .map_err(|failed| failed.failure)?;
         let refspec = format!(
             "{}:refs/heads/{head_ref}",
             local.as_deref().unwrap_or_default()
@@ -8636,7 +8921,7 @@ async fn push_then_reply(
                 url: &push_url,
                 refspec: &refspec,
             }
-            .run(&wt, 600)
+            .run(&clone, 600)
         })
         .await
         .unwrap_or((127, "spawn error".to_owned()));
@@ -8649,10 +8934,8 @@ async fn push_then_reply(
             record_own_push(&start.ws.root, sha);
         }
     }
-    let reply = worktree.join("PR-REPLY.md");
     let mut replied = false;
-    if reply.exists() {
-        let body = std::fs::read_to_string(&reply).unwrap_or_default();
+    if let Some(body) = body {
         post_once(fg.as_ref(), start, &body, "reply").map_err(|e| {
             format!(
                 "PR comment failed: {}",
@@ -8686,14 +8969,14 @@ fn post_once(
         root.join(format!("{what}-posted")),
     );
     let mark = |path: &Path| {
-        if let Err(e) = std::fs::write(path, b"") {
+        if let Err(e) = crate::worker_files::write(root, path, b"") {
             tracing::warn!("recording the engage's {what} post: {e}");
         }
     };
-    if posted.exists() {
+    if crate::worker_files::is_file(root, &posted) {
         return Ok(());
     }
-    if let Some(since) = modified_ms(&tried) {
+    if let Some(since) = modified_ms(root, &tried) {
         let view = fg.view_pr_comments(url, pr, &forge::ReviewBots::default())?;
         if has_own_comment(&view, body, since) {
             mark(&posted);
@@ -8702,7 +8985,7 @@ fn post_once(
     }
     // The first try's time stays: a post that landed on it is older than
     // any later try.
-    if !tried.exists() {
+    if !crate::worker_files::is_file(root, &tried) {
         mark(&tried);
     }
     fg.comment_pr(url, pr, body)?;
@@ -8728,10 +9011,11 @@ fn has_own_comment(view: &PrView, body: &str, since: i64) -> bool {
         })
 }
 
-/// When the file at `path` was last written, epoch ms; `None` when it is
-/// not there.
-fn modified_ms(path: &Path) -> Option<i64> {
-    let at = std::fs::metadata(path).ok()?.modified().ok()?;
+/// When the file at `path` beneath the workspace root `root` was last
+/// written, epoch ms; `None` when it is not there, or not a regular file
+/// reached without a symlink (`crate::worker_files`).
+fn modified_ms(root: &Path, path: &Path) -> Option<i64> {
+    let at = crate::worker_files::metadata(root, path)?.modified().ok()?;
     let ms = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
     i64::try_from(ms).ok()
 }
@@ -8889,8 +9173,15 @@ async fn record_failed_engage(
     // Nothing reached the PR and its branch is where the attempt started:
     // the work is done and only its publishing failed, so the retry
     // continues this attempt instead of redoing it. Not an unfinished
-    // rewind ([`UNFINISHED_REWIND`]): its work is not done.
-    let kept = finished && !fail.starts_with(UNFINISHED_REWIND) && branch_unmoved(start).await;
+    // rewind ([`UNFINISHED_REWIND`]): its work is not done. Nor commits
+    // that use Git LFS ([`lfs_free`]), the worker's to redo; one git could
+    // not check for it is kept, as one that could not be fetched is.
+    let kept = finished
+        && !fail.starts_with(UNFINISHED_REWIND)
+        && !fail.starts_with(UNREADABLE_REPLY)
+        && !fail.starts_with(UNREADABLE_WITHDRAW)
+        && !fail.starts_with(COMMITS_USE_LFS)
+        && branch_unmoved(start).await;
     if kept {
         log_write_failure(
             store.keep_attempt_as_checkpoint(job, None).await,
@@ -8957,10 +9248,11 @@ async fn record_engage_answer(
 /// publish: what failed, without the forge's or git's text, which differs
 /// on every attempt (a 5xx names its request id) and would reset the
 /// streak each time (`PR/MR view failed: <tail>` counts as
-/// `PR/MR view failed`). Every refused publish step is [`PUBLISH_REFUSED`].
+/// `PR/MR view failed`). Every refused publish ([`kept_to_publish_keys`])
+/// is [`PUBLISH_REFUSED`].
 fn failure_key(fail: &str) -> &str {
     let step = fail.split(':').next().unwrap_or(fail).trim();
-    if PUBLISH_FAILURES.contains(&step) {
+    if kept_to_publish_keys().any(|key| key == step) {
         PUBLISH_REFUSED
     } else {
         step
@@ -8971,40 +9263,49 @@ fn failure_key(fail: &str) -> &str {
 /// not say (or has no such branch: empty).
 async fn remote_head(start: &EngageStart) -> Option<String> {
     let url = start.repo.url.clone();
-    let (tree, branch) = (start.ws.tree.clone(), start.head_ref.clone());
+    let (clone, branch) = (start.ws.clone.clone(), start.head_ref.clone());
     let (rc, out) = crate::child::spawn_blocking(move || {
         Unheld::RemoteHead {
             url: &url,
             branch: &branch,
         }
-        .run(&tree, 60)
+        .run(&clone, 60)
     })
     .await
     .unwrap_or((127, String::new()));
     (rc == 0).then(|| out.split_whitespace().next().unwrap_or_default().to_owned())
 }
 
-/// The commit `rev` names in `start`'s tree.
-async fn commit_of(start: &EngageStart, rev: &str) -> Option<String> {
-    let (tree, rev) = (start.ws.tree.clone(), rev.to_owned());
+/// The commit `rev` names in `start`'s clone, `None` when it names none,
+/// or [`COMMITS_UNLISTED`] when git could not say.
+async fn commit_of(start: &EngageStart, rev: &str) -> Result<Option<String>, String> {
+    let (clone, rev) = (start.ws.clone.clone(), rev.to_owned());
     let (rc, out) =
-        crate::child::spawn_blocking(move || Unheld::Commit { rev: &rev }.run(&tree, 30))
+        crate::child::spawn_blocking(move || Unheld::Commit { rev: &rev }.run(&clone, 30))
             .await
-            .unwrap_or((127, String::new()));
-    (rc == 0).then(|| out.trim().to_owned())
+            .unwrap_or_else(|e| (127, e.to_string()));
+    match rc {
+        0 => Ok(Some(out.trim().to_owned())),
+        // `--verify --quiet`: no such commit.
+        1 => Ok(None),
+        _ => Err(format!(
+            "{COMMITS_UNLISTED}: {}",
+            crate::util::tail(&out, 300)
+        )),
+    }
 }
 
-/// `merge-base --is-ancestor <ancestor> <rev>` in `start`'s tree: 0 when
+/// `merge-base --is-ancestor <ancestor> <rev>` in `start`'s clone: 0 when
 /// `rev` descends from `ancestor`, 1 when not, anything else when git
 /// cannot say.
 async fn ancestor_rc(start: &EngageStart, ancestor: &str, rev: &str) -> i32 {
-    let (tree, ancestor, rev) = (start.ws.tree.clone(), ancestor.to_owned(), rev.to_owned());
+    let (clone, ancestor, rev) = (start.ws.clone.clone(), ancestor.to_owned(), rev.to_owned());
     crate::child::spawn_blocking(move || {
         Unheld::IsAncestor {
             ancestor: &ancestor,
             rev: &rev,
         }
-        .run(&tree, 30)
+        .run(&clone, 30)
         .0
     })
     .await
@@ -9012,7 +9313,7 @@ async fn ancestor_rc(start: &EngageStart, ancestor: &str, rev: &str) -> i32 {
 }
 
 /// The commit the worker's change puts on the PR branch, if it changed it:
-/// the tree's own branch (`start.branch`) as the worker left it, where git
+/// the job repo's branch `head_ref` as the worker left it, where git
 /// records every deliberate change (a commit, an amend, a rebase or
 /// squash, a `reset --hard` that drops the PR's last commits), and that a
 /// checkout elsewhere (`HEAD~1` to show a test failing without the fix,
@@ -9025,6 +9326,11 @@ async fn ancestor_rc(start: &EngageStart, ancestor: &str, rev: &str) -> i32 {
 /// Commits made off the branch (on a detached `HEAD`) are not pushed:
 /// `engage.md` tells the worker that the branch is what goes out.
 ///
+/// Read in the clone, once the job repo's branches and `HEAD` are fetched
+/// there ([`OpenWorkspace::snapshot`], under the clone's permit taken in
+/// `lane`), which is also where the push goes from; an error when they
+/// cannot be.
+///
 /// A branch moved back with what it dropped still uncommitted in the tree
 /// (a `reset HEAD~1` or `--soft` to rework a commit, left unfinished) is no
 /// decision to take: pushing would drop the commit's changes from the PR,
@@ -9033,18 +9339,32 @@ async fn ancestor_rc(start: &EngageStart, ancestor: &str, rev: &str) -> i32 {
 /// Only changes to tracked files count: a file the dropped commits added
 /// and a build regenerates (a lockfile) is untracked after a `reset --hard`
 /// too, and cannot be told from one a mixed `reset` left.
-async fn branch_change(start: &EngageStart) -> Result<Option<String>, String> {
+async fn branch_change(lane: &mut Lane, start: &EngageStart) -> Result<Option<String>, String> {
+    start
+        .ws
+        .snapshot(lane, &[])
+        .await
+        .map_err(|e| format!("{COMMITS_UNLISTED}: {e}"))?;
     let pinned = start.pinned.as_str();
     let base = own_push(&start.ws.root).unwrap_or_else(|| pinned.to_owned());
-    let Some(branch) = commit_of(start, &format!("refs/heads/{}", start.branch)).await else {
+    let fetched = start.ws.fetched(&format!("heads/{}", start.head_ref));
+    let Some(branch) = commit_of(start, &fetched).await? else {
         return Ok(None);
     };
     if branch == base {
         return Ok((base != pinned).then_some(branch));
     }
-    if ancestor_rc(start, &branch, &base).await == 0
-        && commit_of(start, "HEAD").await.as_deref() == Some(branch.as_str())
-        && let Some(left) = dropped_left(start, &branch, &base).await
+    let rewound = match ancestor_rc(start, &branch, &base).await {
+        0 => true,
+        1 => false,
+        _ => return Err(format!("{COMMITS_UNLISTED}: {branch} against {base}")),
+    };
+    if rewound
+        && commit_of(start, &start.ws.fetched("HEAD"))
+            .await?
+            .as_deref()
+            == Some(branch.as_str())
+        && let Some(left) = dropped_left(start, &branch, &base).await?
     {
         return Err(format!(
             "{UNFINISHED_REWIND}: the branch was moved back to {branch} with what it dropped \
@@ -9060,61 +9380,73 @@ async fn branch_change(start: &EngageStart) -> Result<Option<String>, String> {
 /// next engage starts afresh from the PR.
 const UNFINISHED_REWIND: &str = "uncommitted changes on a rewound branch";
 
-/// The branch `tree`, an engage tree, works on: its private
-/// [`crate::workspace::tree_branch`] when it has one (the PR branch was
-/// checked out elsewhere when it was made), the PR branch `head_ref` when
-/// it has none (`rev-parse --verify --quiet` exits 1 exactly then). Any
-/// other failure (a timeout, a failed spawn) is an error: in a tree with a
-/// private branch, `head_ref` is another worktree's branch, which must not
-/// be taken for this tree's.
-async fn engage_tree_branch(tree: &Path, head_ref: &str) -> Result<String, String> {
-    let own = crate::workspace::tree_branch(tree);
-    let (tree, rev) = (tree.to_owned(), format!("refs/heads/{own}"));
-    let (rc, out) =
-        crate::child::spawn_blocking(move || Unheld::Commit { rev: &rev }.run(&tree, 30))
-            .await
-            .unwrap_or((127, "spawn error".to_owned()));
-    match rc {
-        0 => Ok(own),
-        1 => Ok(head_ref.to_owned()),
-        _ => Err(format!(
-            "looking up {own} exited {rc}: {}",
-            crate::util::tail(&out, 300)
-        )),
+/// The failure of an engage whose `PR-REPLY.md` is there but cannot be
+/// read ([`push_then_reply`]): the worker's, counted in the streak like a
+/// failed run, not a refused publish, and nothing pushed or posted. Not
+/// kept: a retry would only find the same file.
+const UNREADABLE_REPLY: &str = "unreadable PR-REPLY.md";
+
+/// The report an engage worker leaves to have its PR withdrawn.
+const WITHDRAW_FILE: &str = "WITHDRAW.md";
+
+/// The failure of an engage whose [`WITHDRAW_FILE`] the daemon cannot read
+/// (a symlink, a directory, too big) or that gives no reason: the
+/// worker's, like [`UNREADABLE_REPLY`]; nothing goes to the forge.
+const UNREADABLE_WITHDRAW: &str = "unreadable WITHDRAW.md";
+
+/// The withdrawal's reason, posted on the PR: the worker's
+/// [`WITHDRAW_FILE`] (`path`), read beneath the workspace root without
+/// following a symlink ([`read_report`]). One that cannot be read, or that
+/// says nothing, is [`UNREADABLE_WITHDRAW`].
+fn withdraw_reason(path: &Path) -> Result<String, String> {
+    let reason = read_report(path).map_err(|e| format!("{UNREADABLE_WITHDRAW}: {e}"))?;
+    if reason.trim().is_empty() {
+        return Err(format!("{UNREADABLE_WITHDRAW}: it gives no reason"));
     }
+    Ok(reason)
 }
 
-/// What of the commits dropped from the branch (`<branch>..<base>`) is
-/// still uncommitted in `start`'s tree: changes to tracked files at the
-/// paths they changed, as `git status --porcelain` lists them, or `None`
-/// when there are none. What git cannot list counts as left.
-async fn dropped_left(start: &EngageStart, branch: &str, base: &str) -> Option<String> {
-    let (tree, from, to) = (start.ws.tree.clone(), branch.to_owned(), base.to_owned());
+/// What of the commits dropped from the branch (`<branch>..<base>`, in
+/// the clone) is still uncommitted in `start`'s tree (asked in its jail):
+/// changes to tracked files at the paths they changed, as `git status
+/// --porcelain` lists them, or `None` when there are none; or
+/// [`COMMITS_UNLISTED`] when git could not say, the daemon's failure.
+async fn dropped_left(
+    start: &EngageStart,
+    branch: &str,
+    base: &str,
+) -> Result<Option<String>, String> {
+    let (clone, from, to) = (start.ws.clone.clone(), branch.to_owned(), base.to_owned());
     let (rc, paths) = crate::child::spawn_blocking(move || {
         Unheld::ChangedPaths {
             from: &from,
             to: &to,
             paths: &[],
         }
-        .run(&tree, 60)
+        .run(&clone, 60)
     })
     .await
-    .unwrap_or((127, String::new()));
+    .unwrap_or_else(|e| (127, e.to_string()));
     if rc != 0 {
-        return Some("its paths could not be listed".to_owned());
+        let said = crate::util::tail(&paths, 300);
+        return Err(format!(
+            "{COMMITS_UNLISTED}: the paths {branch}..{base} changed: {said}"
+        ));
     }
     let paths: Vec<String> = paths.lines().map(str::to_owned).collect();
     if paths.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let tree = start.ws.tree.clone();
-    let (_, out) = crate::child::spawn_blocking(move || {
-        Unheld::TrackedStatusOf { paths: &paths }.run(&tree, 60)
-    })
-    .await
-    .unwrap_or((127, "spawn error".to_owned()));
+    let repo = start.ws.job_repo();
+    let (rc, out) = crate::child::spawn_blocking(move || repo.tracked_status_of(&paths, 60))
+        .await
+        .unwrap_or_else(|e| (127, e.to_string()));
+    if rc != 0 {
+        let said = crate::util::tail(&out, 300);
+        return Err(format!("{COMMITS_UNLISTED}: the job repo's status: {said}"));
+    }
     let left: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
-    (!left.is_empty()).then(|| left.join(", "))
+    Ok((!left.is_empty()).then(|| left.join(", ")))
 }
 
 /// Whether the PR branch on the forge is where this chain left it, or the
@@ -9138,23 +9470,25 @@ async fn branch_unmoved(start: &EngageStart) -> bool {
 /// merely contains may be an older one the branch was rewound to.
 const OWN_PUSH_FILE: &str = "engage-pushed";
 
-/// The commit this chain last pushed ([`OWN_PUSH_FILE`]), if any.
+/// The commit this chain last pushed ([`OWN_PUSH_FILE`]), if any. The
+/// file is in the workspace root, which the worker can write, so only a
+/// commit id counts: anything else would reach git's command line.
 fn own_push(root: &Path) -> Option<String> {
-    let sha = std::fs::read_to_string(root.join(OWN_PUSH_FILE)).ok()?;
+    let sha = crate::worker_files::read_string(root, &root.join(OWN_PUSH_FILE)).ok()?;
     let sha = sha.trim();
-    (!sha.is_empty()).then(|| sha.to_owned())
+    crate::clones::is_commit_id(sha).then(|| sha.to_owned())
 }
 
 /// When this chain last pushed ([`OWN_PUSH_FILE`]'s time), epoch ms.
 fn own_push_at(root: &Path) -> Option<i64> {
-    modified_ms(&root.join(OWN_PUSH_FILE))
+    modified_ms(root, &root.join(OWN_PUSH_FILE))
 }
 
 /// Record `sha` as the commit this chain last pushed ([`OWN_PUSH_FILE`]).
 /// A record that cannot be written only costs a retry that adds to the
 /// push its lease, which is then refused and taken up cold.
 fn record_own_push(root: &Path, sha: &str) {
-    if let Err(e) = std::fs::write(root.join(OWN_PUSH_FILE), sha) {
+    if let Err(e) = crate::worker_files::write(root, &root.join(OWN_PUSH_FILE), sha.as_bytes()) {
         tracing::warn!("recording the engage's push {sha}: {e}");
     }
 }
@@ -9333,7 +9667,7 @@ fn engage_prompt(
         &cfg.root,
         finding,
         &start.ws.tree,
-        &start.branch,
+        &start.head_ref,
         &start.repo,
         pr,
         &start.ps,
@@ -9406,17 +9740,18 @@ pub async fn run_engage(
     // a merged PR's harvest, and one whose finding is still `pr_open`
     // would have its classification kept as if a human had set that
     // status while the PR is marked harvested all the same.
-    let withdraw = start.ws.tree.join("WITHDRAW.md");
+    let withdraw = start.ws.tree.join(WITHDRAW_FILE);
     // PR sync runs on the admin lane, beside this one, and may have recorded
     // the PR's merge or close while the worker ran. Then there is nothing
     // to withdraw and nothing to push or post to: the PR's end is the
     // harvest's now. A BLOCKED.md is still offered to the hold, which
     // refuses a finding out of the tier on its own (`engage_blocked`).
     let ended = pr_ended(store, fid, &start.pr_ref).await;
-    let closed_on_forge = if ended.is_none() && withdraw.exists() {
-        let reason = std::fs::read_to_string(&withdraw).unwrap_or_default();
-        let (net, subject) = ((cfg, backend), (finding, recorded));
-        withdraw_pr(store, net, &start, subject, &reason, &mut summary).await
+    let closed_on_forge = if ended.is_none() && crate::worker_files::left(&start.ws.root, &withdraw)
+    {
+        let net = (cfg, backend);
+        let ran = (state, rr.stdout_tail.as_str());
+        withdraw_as_asked(store, net, &start, (finding, recorded), ran, &mut summary).await
     } else if let Some(report) = blocked_report(&start.ws.tree)? {
         if let Err(e) = engage_blocked(store, fid, &start, &report, &mut summary).await {
             close_workspace(lane, start.ws).await;
@@ -9429,7 +9764,7 @@ pub async fn run_engage(
     } else {
         // Its tree is still the kept attempt's ([`push_and_reply`]).
         let publish_only = resume.is_some_and(ResumePlan::publish_only) && rr.tokens_new == 0;
-        let published = push_and_reply(&start, state, publish_only).await;
+        let published = push_and_reply(lane, &start, state, publish_only).await;
         record_engage(
             store,
             ((cfg, backend), finding),
@@ -9645,7 +9980,7 @@ async fn continue_into_harvest(
     // worker wrote in first. Engage no longer offers follow-ups, but a
     // leftover file would be filed as if the harvest had verified it.
     for stale in ["FOLLOW-UPS.json", "CLOSE-REASON.json"] {
-        let _ = std::fs::remove_file(ws.tree.join(stale));
+        let _ = crate::worker_files::remove(&ws.root, &ws.tree.join(stale));
     }
     let _ = store
         .log_event(
@@ -10043,7 +10378,7 @@ pub async fn run_harvest(
             }
             return Err(counted(anyhow::anyhow!("fetch failed: {tail}")));
         }
-        let rev = format!("origin/{db}");
+        let rev = format!("refs/remotes/origin/{db}");
         let tip = permit
             .blocking(move |hold| crate::workspace::resolve(hold.clone_dir(), &rev))
             .await
@@ -10099,7 +10434,7 @@ pub async fn run_harvest(
         TreeSpec::Detached {
             at: base
                 .clone()
-                .unwrap_or_else(|| format!("origin/{}", repo.default_branch)),
+                .unwrap_or_else(|| format!("refs/remotes/origin/{}", repo.default_branch)),
         },
         FindingJobKind::Harvest.into(),
         &format!("harvest #{fid}"),
@@ -10368,7 +10703,7 @@ pub async fn run_harvest(
             sha.clone()
         } else if resume.is_some() {
             let clone = PathBuf::from(&repo.path);
-            let tip = format!("origin/{}", repo.default_branch);
+            let tip = format!("refs/remotes/origin/{}", repo.default_branch);
             crate::child::spawn_blocking(move || crate::workspace::resolve(&clone, &tip))
                 .await
                 .ok()
@@ -10501,7 +10836,8 @@ fn read_close_reason(worktree: &Path) -> Result<CloseVerdict, CloseFailure> {
         detail,
     };
     let path = worktree.join("CLOSE-REASON.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let within = worktree.parent().unwrap_or(worktree);
+    let Ok(text) = crate::worker_files::read_string(within, &path) else {
         return Err(fail(
             "no CLOSE-REASON.json",
             "worker left no CLOSE-REASON.json".to_owned(),
@@ -11485,5 +11821,33 @@ mod publish_retry_tests {
         assert!(landed("2026-01-01T00:10:30Z"), "after the mark");
         assert!(landed("2026-01-01T00:08:30Z"), "90 s before: skew");
         assert!(!landed("2026-01-01T00:07:30Z"), "150 s before: earlier");
+    }
+}
+
+#[cfg(test)]
+mod fix_failure_key_tests {
+    use super::*;
+
+    /// Two failures of one kind that differ only in what changes from one
+    /// attempt to the next (commit ids, git's output) count under one
+    /// key, so their streak reaches the hold; any other failure counts
+    /// under its whole text.
+    #[test]
+    fn a_failure_naming_ids_counts_under_one_key() {
+        let moved =
+            |now: &str, bound: &str| format!("{}: HEAD is {now}, not {bound}", review::HEAD_MOVED);
+        let unlisted = |said: &str| format!("{COMMITS_UNLISTED}: {said}");
+        let (a, b) = (moved("1111", "2222"), moved("3333", "4444"));
+        let (c, d) = (unlisted("fatal: one"), unlisted("fatal: two"));
+
+        let lfs =
+            |sha: &str| format!("{COMMITS_USE_LFS}: .gitattributes assigns filter=lfs at {sha}");
+        let lfs_shas = (lfs("1111"), lfs("2222"));
+
+        assert_eq!(fix_failure_key(&a), fix_failure_key(&b));
+        assert_eq!(fix_failure_key(&c), fix_failure_key(&d));
+        assert_eq!(fix_failure_key(&lfs_shas.0), fix_failure_key(&lfs_shas.1));
+        assert_ne!(fix_failure_key(&a), fix_failure_key(&c));
+        assert_eq!(fix_failure_key("no commits"), "no commits");
     }
 }

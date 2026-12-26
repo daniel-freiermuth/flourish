@@ -136,14 +136,13 @@ async fn relative_project_root_creates_tree_at_worker_cwd() {
     );
 }
 
-/// Engage trees of several chains on one PR in one clone: the first takes
-/// the PR branch, every later one, finding it checked out there, a private
-/// branch of its own at the same commit. None fails for want of a branch.
+/// Engage trees of several chains on one PR in one clone: each is a
+/// repository of its own, so each has the PR branch itself, at the PR's
+/// head. None fails for want of a branch, and none works on another name.
 #[tokio::test]
-async fn engage_trees_sharing_a_pr_branch_each_get_a_branch() {
+async fn engage_trees_sharing_a_pr_branch_each_get_the_branch() {
     let _bins = FakeBins::acquire("ws-pr-head-shared");
     let f = fixture("ws-pr-head-shared", "main").await;
-    let mut branches = Vec::new();
     for id in 1..=3 {
         let spec = TreeSpec::PrHead {
             head_ref: "feature".to_owned(),
@@ -155,14 +154,12 @@ async fn engage_trees_sharing_a_pr_branch_each_get_a_branch() {
             pinned,
             "chain {id}"
         );
-        branches.push(
-            git(&tree, &["symbolic-ref", "--short", "HEAD"])
-                .trim()
-                .to_owned(),
+        assert_eq!(
+            git(&tree, &["symbolic-ref", "--short", "HEAD"]).trim(),
+            "feature",
+            "chain {id}"
         );
     }
-    assert_eq!(branches[0], "feature");
-    assert_ne!(branches[1], branches[2], "{branches:?}");
 }
 
 async fn job_state(pool: &SqlitePool, id: i64) -> (String, Option<String>, Option<String>) {
@@ -200,6 +197,8 @@ struct Seen {
     resume_from: Option<PathBuf>,
     /// The tree's HEAD while the worker ran.
     head: String,
+    /// The tree's `origin/main` while the worker ran.
+    origin: String,
     prompt: String,
 }
 
@@ -268,6 +267,9 @@ impl Backend for StagedBackend {
             session: ws.session.clone(),
             resume_from: resume_from.map(Path::to_path_buf),
             head: git(&ws.tree, &["rev-parse", "HEAD"]).trim().to_owned(),
+            origin: git(&ws.tree, &["rev-parse", "origin/main"])
+                .trim()
+                .to_owned(),
         });
         Ok((self.stage)(ws, resume_from))
     }
@@ -410,6 +412,24 @@ async fn a_resume_runs_in_its_origins_tree_and_session_untouched() {
     );
 }
 
+/// A resumed attempt sees upstream as the clone has it now: the default
+/// branch fetched into the clone while the chain waited is its tree's
+/// `origin/main` (a worker rebasing onto it rebases onto the tip), while
+/// its `HEAD` stays where the chain left it.
+#[tokio::test]
+async fn a_resume_sees_the_default_branch_as_the_clone_has_it_now() {
+    let f = fixture("ws-resume-refresh", "main").await;
+
+    let (pinned, moved, cold, warm, _) = suspend_then_resume_a_hunt(&f).await;
+
+    assert_eq!(cold.origin, pinned);
+    assert_eq!(
+        warm.origin, moved,
+        "the resumed tree's origin/main is the new tip"
+    );
+    assert_eq!(warm.head, pinned);
+}
+
 // -- invariant 3: the hunt watermark is the pinned commit --------------------
 
 /// A chain that finishes after the default branch moved marks as hunted
@@ -470,6 +490,10 @@ async fn the_sweep_releases_only_finished_chains_and_ages_out_their_sessions() {
         .await
         .unwrap();
     assert!(ws.tree.is_dir(), "a checkpoint's tree is its resume");
+    assert!(
+        !git(&f.clone, &["for-each-ref", "refs/hunter/chains/10"]).is_empty(),
+        "and keeps its commit pinned in the clone"
+    );
 
     // The work item lets go of it: given up, superseded, or the repo's
     // work started over. The row stays `suspended`, as it ended.
@@ -480,9 +504,8 @@ async fn the_sweep_releases_only_finished_chains_and_ages_out_their_sessions() {
     assert_eq!(report.trees_released, 1);
     assert!(!ws.tree.exists(), "a finished chain's tree is released");
     assert!(
-        !git(&f.clone, &["worktree", "list", "--porcelain"])
-            .contains(ws.tree.to_string_lossy().as_ref()),
-        "and unregistered from the clone"
+        git(&f.clone, &["for-each-ref", "refs/hunter/chains/10"]).is_empty(),
+        "and its refs in the clone go with it"
     );
     assert!(
         ws.session.join("session.jsonl").is_file(),
@@ -511,6 +534,62 @@ async fn the_sweep_releases_only_finished_chains_and_ages_out_their_sessions() {
     assert!(
         f.clone.join(".git").is_dir(),
         "the clone itself is never touched"
+    );
+}
+
+/// A tree is the worker's, which may leave a directory nobody may enter:
+/// releasing it removes it all the same, with no git run in it.
+#[tokio::test]
+async fn the_sweep_releases_a_tree_its_worker_locked_up() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = fixture("ws-locked-up", "main").await;
+    let now = hunter::util::now_ms();
+    let ws = made_workspace(&f, 10, "done", now - 1_000).await;
+    let locked = ws.tree.join("locked/deeper");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("file"), "x\n").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::set_permissions(
+        ws.tree.join("locked"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+
+    let report = workspace::sweep(&support::admin(&f.store), &f.cfg.work_root, now, None)
+        .await
+        .unwrap();
+
+    assert_eq!(report.trees_released, 1);
+    assert!(!ws.tree.exists(), "the locked-up tree is gone");
+}
+
+/// The refs of a chain whose tree is gone (a daemon that died between
+/// removing a tree and its refs) go with the sweep's next pass over the
+/// clone; those of a chain whose tree is there stay.
+#[tokio::test]
+async fn the_sweep_drops_the_refs_of_a_chain_whose_tree_is_gone() {
+    let f = fixture("ws-orphan-refs", "main").await;
+    let now = hunter::util::now_ms();
+    let kept = made_workspace(&f, 10, "suspended", now - 1_000).await;
+    support::point_repo_checkpoint(&f.pool, 1, "hunt", Some(10)).await;
+    let head = git(&f.clone, &["rev-parse", "origin/main"]);
+    git(
+        &f.clone,
+        &["update-ref", "refs/hunter/chains/99/pinned", head.trim()],
+    );
+
+    workspace::sweep(&support::admin(&f.store), &f.cfg.work_root, now, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        git(&f.clone, &["for-each-ref", "refs/hunter/chains/99"]),
+        ""
+    );
+    assert!(kept.tree.is_dir());
+    assert_ne!(
+        git(&f.clone, &["for-each-ref", "refs/hunter/chains/10"]),
+        ""
     );
 }
 
@@ -760,137 +839,6 @@ async fn a_release_with_no_lease_of_its_own_keeps_a_leased_tree() {
     assert!(released && !ws.tree.exists(), "and released once unleased");
 }
 
-/// Every tree is registered locked: a worker sees only its own chain's
-/// tree, so another chain's is missing to it, and its `git worktree prune`
-/// (run here in chain 10's tree while chain 11's is moved away, as it is
-/// hidden in the worker's sandbox) leaves that registration alone. The
-/// sweep still releases both trees, lock and all.
-#[tokio::test]
-async fn a_workers_prune_leaves_the_other_chains_trees_registered() {
-    let f = fixture("ws-locked-trees", "main").await;
-    let done = hunter::util::now_ms() - 1_000;
-    let mine = made_workspace(&f, 10, "suspended", done).await;
-    let theirs = made_workspace(&f, 11, "suspended", done).await;
-    let hidden = f.dir.join("hidden-tree");
-
-    std::fs::rename(&theirs.tree, &hidden).unwrap();
-    git(&mine.tree, &["worktree", "prune"]);
-    std::fs::rename(&hidden, &theirs.tree).unwrap();
-
-    let listed = git(&f.clone, &["worktree", "list", "--porcelain"]);
-    assert!(
-        listed.contains(theirs.tree.to_string_lossy().as_ref()),
-        "{listed}"
-    );
-    git(&theirs.tree, &["status", "--porcelain"]);
-
-    sqlx::query("UPDATE jobs SET state = 'done' WHERE id IN (10, 11)")
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let report = workspace::sweep(
-        &support::admin(&f.store),
-        &f.cfg.work_root,
-        hunter::util::now_ms(),
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(report.trees_released, 2);
-    let listed = git(&f.clone, &["worktree", "list", "--porcelain"]);
-    assert!(
-        !listed.contains(f.cfg.work_root.join("jobs").to_string_lossy().as_ref()),
-        "{listed}"
-    );
-}
-
-/// A tree made before trees were added locked is locked by the sweep, so
-/// from then on no worker's prune drops it either.
-#[tokio::test]
-async fn the_sweep_locks_a_tree_made_unlocked() {
-    let f = fixture("ws-lock-old", "main").await;
-    let ws = made_workspace(&f, 10, "running", hunter::util::now_ms()).await;
-    git(&f.clone, &["worktree", "unlock", ws.tree.to_str().unwrap()]);
-    // A tree of someone else's, outside the work root: not the sweep's.
-    let elsewhere = TempDir::hidden("ws-lock-old-elsewhere");
-    let theirs = elsewhere.join("tree");
-    git(
-        &f.clone,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            theirs.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
-
-    workspace::sweep(
-        &support::admin(&f.store),
-        &f.cfg.work_root,
-        hunter::util::now_ms(),
-        None,
-    )
-    .await
-    .unwrap();
-
-    let listed = git(&f.clone, &["worktree", "list", "--porcelain"]);
-    let record = listed
-        .split("\n\n")
-        .find(|r| r.contains(ws.tree.to_string_lossy().as_ref()))
-        .unwrap_or_else(|| panic!("the live chain's tree stays: {listed}"));
-    assert!(record.contains("\nlocked"), "{record}");
-    let record = listed
-        .split("\n\n")
-        .find(|r| r.contains(theirs.to_string_lossy().as_ref()))
-        .unwrap_or_else(|| panic!("their tree stays: {listed}"));
-    assert!(!record.contains("\nlocked"), "not locked: {record}");
-}
-
-/// A worker may add a worktree of its own in its private `/tmp` or `$HOME`,
-/// which is missing to the daemon: the sweep does not prune while a chain
-/// of the repo holds a lease (a worker may run), and prunes once none does.
-#[tokio::test]
-async fn the_sweep_prunes_no_registration_while_a_chain_of_the_repo_is_leased() {
-    let f = fixture("ws-prune-leased", "main").await;
-    let ws = made_workspace(&f, 10, "running", hunter::util::now_ms()).await;
-    let private = f.dir.join("worker-tmp").join("mine");
-    git(
-        &ws.tree,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            private.to_str().unwrap(),
-            "HEAD",
-        ],
-    );
-    let hidden = f.dir.join("hidden-private");
-    std::fs::rename(&private, &hidden).unwrap();
-    let lease = permit(&f).await.lease(&chain(&f, 10).await).unwrap();
-    let registered = || {
-        git(&f.clone, &["worktree", "list", "--porcelain"])
-            .contains(private.to_string_lossy().as_ref())
-    };
-    let sweep = || async {
-        workspace::sweep(
-            &support::admin(&f.store),
-            &f.cfg.work_root,
-            hunter::util::now_ms(),
-            None,
-        )
-        .await
-        .unwrap()
-    };
-
-    sweep().await;
-    assert!(registered(), "kept while a worker of the repo may run");
-
-    drop(lease);
-    sweep().await;
-    assert!(!registered(), "pruned once no chain is leased");
-}
-
 /// What a release that already ran leaves of chain `id`: its transcript,
 /// and no tree, registration or branch in the clone.
 async fn released_workspace(f: &Fixture, id: i64, finished_at: i64) -> Workspace {
@@ -909,34 +857,23 @@ async fn released_workspace(f: &Fixture, id: i64, finished_at: i64) -> Workspace
     ws
 }
 
-/// Where the real `git` is, for a fake one that records and runs it.
-fn real_git() -> String {
-    let out = std::process::Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
-
 /// Nearly every directory under `jobs/` is a finished chain whose tree
 /// was released long ago, thousands of them on a daemon that has run a
 /// while. The sweep runs no git for those: what it runs per clone stays
 /// the same however many there are, while a chain that still has its
-/// tree is released as before, branch and all.
+/// tree is released as before, its refs in the clone and all.
 #[tokio::test]
 async fn the_sweep_runs_no_git_for_a_chain_whose_tree_is_gone() {
     let f = fixture("ws-sweep-treeless", "main").await;
     let now = hunter::util::now_ms();
     let ws = made_workspace(&f, 10, "done", now - 1_000).await;
-    let branch = workspace::tree_branch(&ws.tree);
-    git(&ws.tree, &["checkout", "-q", "-b", &branch]);
     let mut recent = Vec::new();
     let mut old = Vec::new();
     for id in 100..120 {
         recent.push(released_workspace(&f, id, now - 1_000).await);
         old.push(released_workspace(&f, id + 100, now - SESSION_RETENTION_MS - 60_000).await);
     }
-    let real = real_git();
+    let real = support::real_git();
     let bins = FakeBins::acquire("ws-sweep-treeless");
     bins.script("git", &format!("exec '{real}' \"$@\""));
 
@@ -952,7 +889,7 @@ async fn the_sweep_runs_no_git_for_a_chain_whose_tree_is_gone() {
         calls.len()
     );
     for treeless in recent.iter().chain(&old) {
-        let name = workspace::tree_branch(&treeless.tree);
+        let name = format!("refs/hunter/chains/{}", treeless.origin_id);
         let root = treeless.root.to_string_lossy();
         assert!(
             !calls
@@ -980,21 +917,21 @@ async fn the_sweep_runs_no_git_for_a_chain_whose_tree_is_gone() {
             .contains(ws.tree.to_string_lossy().as_ref()),
         "and unregistered from the clone"
     );
-    assert!(
-        git(&f.clone, &["branch", "--list", &branch])
-            .trim()
-            .is_empty(),
-        "and its branch deleted"
+    assert_eq!(
+        git(&f.clone, &["for-each-ref", "refs/hunter/chains/10"]),
+        "",
+        "and its refs deleted"
     );
 }
 
 /// A tree removed by hand, or by a daemon killed between removing it and
-/// deleting its branch, leaves the chain's [`workspace::tree_branch`] in
-/// the clone. The sweep deletes it once per clone, also when the chain's
-/// whole workspace has aged out since, but never a live chain's.
+/// its refs, leaves the chain's refs in the clone, and a chain of before
+/// job repos maybe its private `hunter/tree-<origin>` branch. The sweep
+/// deletes both once per clone, also when the chain's whole workspace has
+/// aged out since, but never a live chain's.
 #[tokio::test]
-async fn the_sweep_deletes_the_branch_of_a_tree_gone_without_it() {
-    let f = fixture("ws-sweep-stray-branch", "main").await;
+async fn the_sweep_deletes_the_refs_of_a_tree_gone_without_them() {
+    let f = fixture("ws-sweep-stray-refs", "main").await;
     let now = hunter::util::now_ms();
     let done = made_workspace(&f, 30, "done", now - 1_000).await;
     let live = made_workspace(&f, 31, "suspended", now - 1_000).await;
@@ -1002,8 +939,12 @@ async fn the_sweep_deletes_the_branch_of_a_tree_gone_without_it() {
     let aged = made_workspace(&f, 32, "done", now - 1_000).await;
     for ws in [&done, &live, &aged] {
         git(
-            &ws.tree,
-            &["checkout", "-q", "-b", &workspace::tree_branch(&ws.tree)],
+            &f.clone,
+            &[
+                "branch",
+                &format!("hunter/tree-{}", ws.origin_id),
+                "origin/main",
+            ],
         );
         std::fs::remove_dir_all(&ws.tree).unwrap();
     }
@@ -1013,16 +954,26 @@ async fn the_sweep_deletes_the_branch_of_a_tree_gone_without_it() {
         .await
         .unwrap();
 
-    let left = git(&f.clone, &["branch", "--list", "hunter/tree-*"]);
+    let left = git(
+        &f.clone,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/hunter/",
+            "refs/heads/hunter/",
+        ],
+    );
     for gone in [&done, &aged] {
+        let id = gone.origin_id;
         assert!(
-            !left.contains(&workspace::tree_branch(&gone.tree)),
-            "a finished chain's stray branch goes: {left}"
+            !left.contains(&format!("refs/hunter/chains/{id}/"))
+                && !left.contains(&format!("hunter/tree-{id}")),
+            "a finished chain's stray refs go: {left}"
         );
     }
     assert!(
-        left.contains(&workspace::tree_branch(&live.tree)),
-        "a live chain's is kept: {left}"
+        left.contains("refs/hunter/chains/31/pinned") && left.contains("hunter/tree-31"),
+        "a live chain's are kept: {left}"
     );
 }
 
@@ -1344,11 +1295,7 @@ async fn a_stop_during_the_sweep_leaves_the_clones_it_has_not_reached() {
     .await
     .unwrap();
     let caches = [add_build_caches(&f.clone), add_build_caches(&second)];
-    let real_git = std::process::Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap();
-    let real_git = String::from_utf8(real_git.stdout).unwrap();
+    let real_git = support::real_git();
     let (measuring, release) = (f.dir.join("measuring"), f.dir.join("release"));
     let bins = FakeBins::acquire("ws-cache-stop");
     // Bounded, so a failing test's sweep does not wait on forever.
@@ -1358,7 +1305,7 @@ async fn a_stop_during_the_sweep_leaves_the_clones_it_has_not_reached() {
             "case \" $* \" in *' --others '*) touch '{}'; for _ in $(seq 1 900); do [ -f '{}' ] && break; sleep 0.05; done ;; esac\nexec '{}' \"$@\"",
             measuring.display(),
             release.display(),
-            real_git.trim()
+            real_git
         ),
     );
 
@@ -1575,6 +1522,439 @@ async fn a_new_clone_starts_with_automatic_maintenance_off() {
     );
 }
 
+/// What a worker could leave in the clone's git directory while it still
+/// committed in a worktree of it (hooks, a `core.sshCommand`, a filter
+/// its attributes name) runs no more once the daemon has started: startup
+/// writes the clone's config anew, keeping the committer and the row's
+/// origin, and removes the hooks and attributes, before any git runs
+/// there.
+#[tokio::test]
+async fn startup_leaves_nothing_planted_in_a_clone_to_run() {
+    let f = fixture("ws-reset-clone", "main").await;
+    let ran = f.dir.subdir("ran");
+    let marker = |name: &str| ran.join(name).display().to_string();
+    let git_dir = f.clone.join(".git");
+    for hook in ["pre-push", "reference-transaction"] {
+        let path = git_dir.join("hooks").join(hook);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\ntouch '{}'\n", marker(hook))).unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+    let ssh = format!("touch '{}'; exit 1 #", marker("ssh"));
+    let filter = format!("touch '{}'; cat", marker("filter"));
+    for (key, value) in [
+        ("core.sshCommand", ssh.as_str()),
+        ("filter.plant.clean", filter.as_str()),
+        ("user.name", "The \"Operator\""),
+        ("user.email", "op@example.invalid"),
+    ] {
+        git(&f.clone, &["config", key, value]);
+    }
+    std::fs::create_dir_all(git_dir.join("info")).unwrap();
+    std::fs::write(git_dir.join("info/attributes"), "* filter=plant\n").unwrap();
+
+    workspace::quiet_clones(f.store.test_lane()).await.unwrap();
+
+    let origin = f.repo.origin.to_string_lossy().into_owned();
+    git(
+        &f.clone,
+        &["update-ref", "refs/heads/planted-check", "HEAD"],
+    );
+    git(
+        &f.clone,
+        &["push", "-q", &origin, "HEAD:refs/heads/planted-check"],
+    );
+    std::fs::write(f.clone.join("planted.txt"), "x\n").unwrap();
+    git(&f.clone, &["add", "planted.txt"]);
+    let _ = std::process::Command::new("git")
+        .args(["ls-remote", "ssh://hunter.invalid/x"])
+        .current_dir(&f.clone)
+        .env_remove("GIT_SSH_COMMAND")
+        .env_remove("GIT_SSH")
+        .output()
+        .unwrap();
+    for name in ["pre-push", "reference-transaction", "ssh", "filter"] {
+        assert!(!Path::new(&marker(name)).exists(), "the planted {name} ran");
+    }
+    assert_eq!(
+        git(&f.clone, &["config", "--local", "user.name"]).trim(),
+        "The \"Operator\""
+    );
+    assert_eq!(
+        git(&f.clone, &["config", "--local", "remote.origin.url"]).trim(),
+        origin
+    );
+    assert_eq!(
+        git(&f.clone, &["config", "--local", "maintenance.auto"]).trim(),
+        "false"
+    );
+    git(&f.clone, &["fetch", "-q", "origin"]);
+}
+
+/// Startup resets a clone moved to another disk (`repos/repo-<id>` a
+/// symlink) where it is, leaving the link a link; a repo whose clone is
+/// not made yet gets none made, and a directory there that is no clone is
+/// left as it is.
+#[tokio::test]
+async fn startup_resets_a_moved_clone_and_leaves_what_is_no_clone_alone() {
+    let f = fixture("ws-reset-where", "main").await;
+    let moved = f.dir.path().join("other-disk");
+    std::fs::rename(&f.clone, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &f.clone).unwrap();
+    let hook = moved.join(".git/hooks/pre-push");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    let repos = f.dir.path().join("repos");
+    let not_a_clone = repos.join("repo-3");
+    std::fs::create_dir_all(&not_a_clone).unwrap();
+    std::fs::write(not_a_clone.join("notes"), "mine\n").unwrap();
+    for id in [2, 3] {
+        sqlx::query(
+            "INSERT INTO repos (id, name, url, path, forge, default_branch, enabled, added_at) \
+             VALUES (?1, ?2, ?3, '', 'github', 'main', 1, 1000)",
+        )
+        .bind(id)
+        .bind(format!("r{id}"))
+        .bind(f.repo.origin.to_string_lossy().to_string())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+
+    workspace::quiet_clones(f.store.test_lane()).await.unwrap();
+
+    assert!(
+        std::fs::symlink_metadata(&f.clone)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!hook.exists(), "reset where the clone is");
+    assert_eq!(
+        git(&moved, &["config", "--local", "maintenance.auto"]).trim(),
+        "false"
+    );
+    assert!(!repos.join("repo-2").exists(), "no clone made");
+    let left: Vec<_> = std::fs::read_dir(&not_a_clone)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["notes"], "no clone, left alone");
+    assert_eq!(
+        std::fs::read_to_string(not_a_clone.join("notes")).unwrap(),
+        "mine\n"
+    );
+}
+
+/// A clone's `.git/info` that is a symlink (to a directory elsewhere,
+/// with an `attributes` file of its own) is removed as the link: nothing
+/// is removed through it, and the directory it led to is as it was.
+#[tokio::test]
+async fn startup_removes_a_symlinked_info_as_the_link() {
+    let f = fixture("ws-reset-info-link", "main").await;
+    let elsewhere = f.dir.subdir("elsewhere");
+    std::fs::write(elsewhere.join("attributes"), "* filter=plant\n").unwrap();
+    let info = f.clone.join(".git/info");
+    let _ = std::fs::remove_dir_all(&info);
+    std::os::unix::fs::symlink(&elsewhere, &info).unwrap();
+
+    workspace::quiet_clones(f.store.test_lane()).await.unwrap();
+
+    assert!(
+        std::fs::symlink_metadata(&info).is_err(),
+        "the link is gone"
+    );
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.join("attributes")).unwrap(),
+        "* filter=plant\n",
+        "nothing removed through it"
+    );
+}
+
+/// Startup resets a clone whatever stands where its config and hooks
+/// are: a config that is a symlink (to a file elsewhere, never read nor
+/// changed through it), missing, or a directory, and hooks that are a
+/// file. Each ends a config of hunter's and no hooks.
+#[tokio::test]
+async fn startup_resets_whatever_stands_in_place_of_a_clones_config() {
+    let f = fixture("ws-reset-odd-config", "main").await;
+    let git_dir = f.clone.join(".git");
+    let config = git_dir.join("config");
+    let elsewhere = f.dir.path().join("elsewhere-config");
+    std::fs::write(&elsewhere, "[user]\n\tname = Elsewhere\n").unwrap();
+    let url = f.repo.origin.to_string_lossy().into_owned();
+    let set_up: [&dyn Fn(); 3] = [
+        &|| {
+            std::fs::remove_file(&config).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &config).unwrap();
+        },
+        &|| std::fs::remove_file(&config).unwrap(),
+        &|| {
+            std::fs::remove_file(&config).unwrap();
+            std::fs::create_dir_all(config.join("inside")).unwrap();
+        },
+    ];
+    for (n, set_up) in set_up.iter().enumerate() {
+        set_up();
+        let hooks = git_dir.join("hooks");
+        let _ = std::fs::remove_dir_all(&hooks);
+        std::fs::write(&hooks, "not a directory\n").unwrap();
+
+        let given = url.clone();
+        let reset = permit(&f)
+            .await
+            .blocking(move |hold| hold.reset_git_dir(&given))
+            .await
+            .unwrap();
+
+        assert!(reset.is_ok(), "{n}: {reset:?}");
+        assert!(std::fs::symlink_metadata(&config).unwrap().is_file(), "{n}");
+        assert_eq!(
+            git(&f.clone, &["config", "--local", "remote.origin.url"]).trim(),
+            url,
+            "{n}"
+        );
+        assert!(
+            !std::fs::read_to_string(&config)
+                .unwrap()
+                .contains("Elsewhere"),
+            "{n}: not read through the link"
+        );
+        assert!(std::fs::symlink_metadata(&hooks).is_err(), "{n}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&elsewhere).unwrap(),
+        "[user]\n\tname = Elsewhere\n",
+        "not changed through the link"
+    );
+}
+
+/// What cannot be removed from a clone's `.git` (here its `info`
+/// unreadable) fails its reset: the clone is not taken for one hunter's
+/// config and hooks alone make run nothing.
+#[tokio::test]
+async fn a_reset_that_cannot_look_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture("ws-reset-unreadable", "main").await;
+    let info = f.clone.join(".git/info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::set_permissions(&info, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let url = f.repo.origin.to_string_lossy().into_owned();
+
+    let reset = permit(&f)
+        .await
+        .blocking(move |hold| hold.reset_git_dir(&url))
+        .await
+        .unwrap();
+
+    std::fs::set_permissions(&info, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(reset.is_err(), "{reset:?}");
+}
+
+/// A hook planted where the daemon could not write (`.git/hooks` mode
+/// 555, a file in it) goes at startup all the same, with the rest of the
+/// reset: the daemon's next fetch runs nothing of it.
+#[tokio::test]
+async fn startup_removes_a_hooks_directory_it_may_not_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture("ws-reset-locked-hooks", "main").await;
+    let marker = f.dir.path().join("hook-ran");
+    let hooks = f.clone.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("reference-transaction");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    workspace::quiet_clones(f.store.test_lane()).await.unwrap();
+
+    assert!(
+        std::fs::symlink_metadata(&hooks).is_err(),
+        "the hooks are gone"
+    );
+    let (rc, out) = permit(&f)
+        .await
+        .blocking(|hold| workspace::fetch(hold, &["main"], 60, false))
+        .await
+        .unwrap();
+    assert_eq!(rc, 0, "{out}");
+    git(&f.clone, &["update-ref", "refs/heads/after-reset", "HEAD"]);
+    assert!(!marker.exists(), "the planted hook ran");
+}
+
+/// The daemon's fetch of `main` into the fixture's clone.
+async fn fetch_main(f: &Fixture) -> (i32, String) {
+    permit(f)
+        .await
+        .blocking(|hold| workspace::fetch(hold, &["main"], 60, false))
+        .await
+        .unwrap()
+}
+
+/// A clone startup could not reset (its `.git` one the daemon may not
+/// write) gets no git of the daemon's: a fetch is refused, saying why, and
+/// the hook left there never runs. The next start resets it once it can
+/// be, and the daemon's git runs there again.
+#[tokio::test]
+async fn a_clone_startup_could_not_reset_gets_no_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture("ws-reset-refused", "main").await;
+    let marker = f.dir.path().join("hook-ran");
+    let git_dir = f.clone.join(".git");
+    let hook = git_dir.join("hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    workspace::quiet_clones(f.store.test_lane()).await.unwrap();
+    let (rc, out) = fetch_main(&f).await;
+
+    std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(rc, 0);
+    assert!(out.contains("could not be reset"), "{out}");
+    assert!(!marker.exists(), "the planted hook ran");
+
+    workspace::quiet_clones(f.store.test_lane()).await.unwrap();
+    let (rc, out) = fetch_main(&f).await;
+    assert_eq!(rc, 0, "{out}");
+    assert!(!hook.exists());
+    assert!(!marker.exists(), "the planted hook ran");
+}
+
+/// A step of the reset that fails (here the config's, the old config one
+/// the daemon may not read) keeps none of the later ones from running: the hooks
+/// go all the same, and the clone gets no git.
+#[tokio::test]
+async fn a_failed_reset_step_still_removes_the_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture("ws-reset-step-fails", "main").await;
+    let git_dir = f.clone.join(".git");
+    let hook = git_dir.join("hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = git_dir.join("config");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    workspace::quiet_clones(f.store.test_lane()).await.unwrap();
+    let (rc, out) = fetch_main(&f).await;
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert!(!hook.exists(), "the hooks are gone");
+    assert_ne!(rc, 0);
+    assert!(out.contains("could not be reset"), "{out}");
+}
+
+/// The clone of a repo flagged deleted, which stays until it is reaped
+/// and in which the sweep still runs git, is reset at startup too.
+#[tokio::test]
+async fn startup_resets_the_clone_of_a_repo_flagged_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture("ws-reset-deleted", "main").await;
+    let hook = f.clone.join(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sqlx::query("UPDATE repos SET deleted_at = 1 WHERE id = 1")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    workspace::quiet_clones(f.store.test_lane()).await.unwrap();
+
+    assert!(!hook.exists(), "reset");
+}
+
+/// A clone made after startup starts as startup leaves one: the
+/// operator's git template (`init.templateDir`) puts no hook in it, not
+/// even the `post-checkout` its own checkout would run.
+#[tokio::test]
+async fn a_new_clone_takes_no_hook_from_the_operators_template() {
+    let bins = FakeBins::acquire("ws-clone-template");
+    let f = fixture("ws-clone-template", "main").await;
+    let template = f.dir.subdir("template");
+    let ran = f.dir.path().join("post-checkout-ran");
+    let hook = template.join("hooks").join("post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let _template = bins.env("GIT_TEMPLATE_DIR", &template);
+    let fresh = f.dir.subdir("repos").join("repo-2");
+    sqlx::query(
+        "INSERT INTO repos (id, name, url, path, forge, default_branch, enabled, added_at) \
+         VALUES (2, 'beta', ?1, ?2, 'github', 'main', 1, 1000)",
+    )
+    .bind(f.repo.origin.to_string_lossy().to_string())
+    .bind(fresh.to_string_lossy().to_string())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let url = f.repo.origin.to_string_lossy().into_owned();
+
+    let (rc, out) = f
+        .store
+        .test_lane()
+        .lock_clone(2)
+        .await
+        .unwrap()
+        .blocking(move |hold| hold.clone_from(&url, 60))
+        .await
+        .unwrap();
+
+    assert_eq!(rc, 0, "{out}");
+    assert!(!ran.exists(), "the template's post-checkout ran");
+    assert!(!fresh.join(".git/hooks").exists());
+    // Its config is hunter's, as startup writes it: no key `git clone`
+    // adds of its own (`branch.<default>.*`).
+    let keys = git(&fresh, &["config", "--local", "--name-only", "--list"]);
+    assert!(
+        keys.lines().all(|key| {
+            [
+                "core.",
+                "extensions.",
+                "remote.origin.",
+                "maintenance.",
+                "user.",
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        }),
+        "{keys}"
+    );
+}
+
+/// A snapshot removes the stale ref locks under its chain's refs however
+/// deep (`heads/<branch>.lock`, left by a daemon killed mid-fetch), so its
+/// fetch goes through, and nothing else there: the chain's pin stays.
+#[tokio::test]
+async fn a_snapshot_clears_only_its_chains_stale_ref_locks() {
+    let f = fixture("ws-chain-locks", "main").await;
+    let ws = a_job_repo(&f, 7).await;
+    git(&ws.tree, &["branch", "lock-check"]);
+    let chain = f.clone.join(".git/refs/hunter/chains/7");
+    assert!(chain.join("pinned").is_file(), "the pin is a loose ref");
+    let pinned = git(&f.clone, &["rev-parse", "refs/hunter/chains/7/pinned"]);
+    let lock = chain.join("heads").join("lock-check.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, "").unwrap();
+    let repo = ws.job_repo();
+
+    let snapshot = permit(&f)
+        .await
+        .blocking(move |hold| hold.snapshot(&repo, 7, &[], 60))
+        .await
+        .unwrap();
+
+    assert_eq!(snapshot.0, 0, "{snapshot:?}");
+    assert!(!lock.exists(), "the stale lock is gone");
+    assert_eq!(
+        git(&f.clone, &["rev-parse", "refs/hunter/chains/7/pinned"]),
+        pinned
+    );
+}
+
 /// A fetch writes no config: a clone whose config cannot be rewritten
 /// (a `config.lock` a killed `git config` left behind) still fetches.
 #[tokio::test]
@@ -1591,51 +1971,1068 @@ async fn a_fetch_works_in_a_clone_whose_config_is_locked() {
     assert_eq!(rc, 0, "the fetch failed on the locked config: {out}");
 }
 
-/// Under one repo's permit, git runs only in trees of that repo's clone. A
-/// chain's tree path names no clone, so a tree of another clone would be
-/// changed under a permit that does not cover it.
+/// A chain's tree is a repository of its own: it borrows the clone's
+/// objects, has `origin/<branch>` as the clone had it and the clone's
+/// upstream as its `origin` (no credential comes with it), and shares
+/// nothing else with the clone. What its worker does
+/// there -- commits, refs, config, a branch -- stays in the tree, and the
+/// clone keeps the chain's commit pinned.
 #[tokio::test]
-async fn a_hold_runs_git_only_in_trees_of_its_own_clone() {
-    let f = fixture("ws-git-in-foreign", "main").await;
-    let stranger = f.dir.subdir("stranger");
-    git(&stranger, &["init", "-q"]);
-    std::fs::write(stranger.join("README.md"), "not repo 1\n").unwrap();
-    git(&stranger, &["add", "-A"]);
-    git(&stranger, &["commit", "-q", "-m", "seed"]);
-    let foreign = f.dir.join("foreign-tree");
-    let own = f.dir.join("own-tree");
-    let (ft, ot) = (
-        foreign.to_string_lossy().into_owned(),
-        own.to_string_lossy().into_owned(),
+async fn a_tree_is_a_repository_of_its_own_borrowing_the_clones_objects() {
+    let f = fixture("ws-job-repo", "main").await;
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    let pinned = create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let tree = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7).tree;
+
+    assert!(tree.join(".git").is_dir(), "a repository, not a worktree");
+    assert!(!workspace::is_worktree(&tree));
+    assert_eq!(
+        std::fs::read_to_string(tree.join(".git/objects/info/alternates"))
+            .unwrap()
+            .trim(),
+        std::fs::canonicalize(f.clone.join(".git/objects"))
+            .unwrap()
+            .to_string_lossy(),
     );
-    git(
-        &stranger,
-        &["worktree", "add", "-q", "--detach", &ft, "HEAD"],
+    assert_eq!(
+        git(&tree, &["remote", "get-url", "origin"]),
+        git(&f.clone, &["remote", "get-url", "origin"]),
+        "the clone's upstream"
     );
-    git(
-        &f.clone,
-        &["worktree", "add", "-q", "--detach", &ot, "origin/main"],
+    assert_eq!(git(&tree, &["rev-parse", "origin/main"]).trim(), pinned);
+    assert_eq!(
+        git(&tree, &["symbolic-ref", "--short", "HEAD"]).trim(),
+        "fix/own"
+    );
+    assert_eq!(
+        git(&f.clone, &["rev-parse", "refs/hunter/chains/7/pinned"]).trim(),
+        pinned
     );
 
-    let (foreign_rc, own_rc) = permit(&f)
+    std::fs::write(tree.join("FIX.md"), "fixed\n").unwrap();
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-q", "-m", "fix"]);
+    git(&tree, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&tree, &["config", "core.hooksPath", "/nowhere"]);
+    let commit = git(&tree, &["rev-parse", "HEAD"]);
+
+    assert_eq!(
+        git(&f.clone, &["rev-parse", "origin/main"]).trim(),
+        pinned,
+        "the clone's refs are its own"
+    );
+    let in_clone = std::process::Command::new("git")
+        .args(["cat-file", "-e", commit.trim()])
+        .current_dir(&f.clone)
+        .status()
+        .unwrap();
+    assert!(!in_clone.success(), "the commit is the tree's alone");
+    assert!(!git(&f.clone, &["config", "--list", "--local"]).contains("hookspath"));
+    assert!(
+        !git(&f.clone, &["branch", "--list", "fix/own"]).contains("fix/own"),
+        "and so is its branch"
+    );
+}
+
+/// A job repo has its clone's object format, whatever the operator's
+/// own defaults say: a SHA-1 clone under an operator defaulting to
+/// SHA-256 (`init.defaultObjectFormat`, `GIT_DEFAULT_HASH`), and a SHA-256
+/// clone. The worker's commit in it is fetched into the clone either way.
+#[tokio::test]
+async fn a_job_repo_has_its_clones_object_format() {
+    for format in ["sha1", "sha256"] {
+        let label = format!("ws-object-format-{format}");
+        let bins = FakeBins::acquire(&label);
+        let f = fixture(&label, "main").await;
+        if format == "sha256" {
+            std::fs::remove_dir_all(&f.clone).unwrap();
+            let c = f.clone.to_string_lossy().into_owned();
+            git(f.dir.path(), &["init", "-q", "--object-format=sha256", &c]);
+            std::fs::write(f.clone.join("README.md"), "seed\n").unwrap();
+            git(&f.clone, &["add", "-A"]);
+            git(&f.clone, &["commit", "-q", "-m", "seed"]);
+            git(
+                &f.clone,
+                &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            );
+        }
+        let global = f.dir.join("operator.gitconfig");
+        std::fs::write(&global, "[init]\n\tdefaultObjectFormat = sha256\n").unwrap();
+        let _global = bins.env("GIT_CONFIG_GLOBAL", &global);
+        let _hash = bins.env("GIT_DEFAULT_HASH", std::path::Path::new("sha256"));
+        let spec = TreeSpec::Branch {
+            name: "fix/own".to_owned(),
+            at: "origin/main".to_owned(),
+        };
+
+        create(&f, &f.cfg.work_root, 7, spec)
+            .await
+            .unwrap_or_else(|e| panic!("{format}: {e}"));
+
+        let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+        assert_eq!(
+            git(&ws.tree, &["rev-parse", "--show-object-format"]).trim(),
+            format
+        );
+        std::fs::write(ws.tree.join("FIX.md"), "fixed\n").unwrap();
+        git(&ws.tree, &["add", "-A"]);
+        git(&ws.tree, &["commit", "-q", "-m", "fix"]);
+        let head = git(&ws.tree, &["rev-parse", "HEAD"]);
+        let repo = ws.job_repo();
+        let (rc, out) = permit(&f)
+            .await
+            .blocking(move |hold| hold.snapshot(&repo, 7, &[], 60))
+            .await
+            .unwrap();
+        assert_eq!(rc, 0, "{format}: {out}");
+        assert_eq!(
+            git(&f.clone, &["rev-parse", "refs/hunter/chains/7/HEAD"]),
+            head,
+            "{format}"
+        );
+    }
+}
+
+/// A submodule at a relative URL (`../sub.git`) resolves in the job repo
+/// as in the clone, against the upstream the clone fetches from, not
+/// against the job's own directory.
+#[tokio::test]
+async fn a_relative_submodule_resolves_against_the_clones_upstream() {
+    let f = fixture("ws-submodule", "main").await;
+    let sub = f.dir.join("sub.git");
+    let s = sub.to_string_lossy().into_owned();
+    git(f.dir.path(), &["init", "-q", "--bare", "-b", "main", &s]);
+    let seed = f.dir.join("sub-work");
+    let w = seed.to_string_lossy().into_owned();
+    git(f.dir.path(), &["clone", "-q", &s, &w]);
+    std::fs::write(seed.join("LIB.md"), "lib\n").unwrap();
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-q", "-m", "lib"]);
+    git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+    let file_ok = ["-c", "protocol.file.allow=always"];
+    let mut add = file_ok.to_vec();
+    add.extend(["submodule", "add", "-q", "../sub.git", "sub"]);
+    git(&f.clone, &add);
+    git(&f.clone, &["commit", "-q", "-m", "vendor sub"]);
+    git(&f.clone, &["push", "-q", "origin", "main"]);
+    git(&f.clone, &["fetch", "-q", "origin"]);
+    let spec = TreeSpec::Detached {
+        at: "origin/main".to_owned(),
+    };
+    create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let tree = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7).tree;
+
+    let mut update = file_ok.to_vec();
+    update.extend(["submodule", "update", "-q", "--init"]);
+    git(&tree, &update);
+
+    assert_eq!(
+        std::fs::read_to_string(tree.join("sub/LIB.md")).unwrap(),
+        "lib\n"
+    );
+}
+
+/// A job repo uses the files ref backend whatever the operator's default
+/// (`init.defaultRefFormat` in config, `GIT_DEFAULT_REF_FORMAT`): the
+/// daemon's git there, which reads its own config, finds its refs.
+#[tokio::test]
+async fn a_job_repo_has_files_refs_whatever_the_operators_default() {
+    for by in ["config", "env"] {
+        let label = format!("ws-ref-format-{by}");
+        let bins = FakeBins::acquire(&label);
+        let f = fixture(&label, "main").await;
+        let env = |key, value| bins.env(key, Path::new(value));
+        let _guards = if by == "config" {
+            vec![
+                env("GIT_CONFIG_COUNT", "1"),
+                env("GIT_CONFIG_KEY_0", "init.defaultRefFormat"),
+                env("GIT_CONFIG_VALUE_0", "reftable"),
+            ]
+        } else {
+            vec![env("GIT_DEFAULT_REF_FORMAT", "reftable")]
+        };
+        let spec = TreeSpec::Branch {
+            name: "fix/own".to_owned(),
+            at: "origin/main".to_owned(),
+        };
+        create(&f, &f.cfg.work_root, 7, spec)
+            .await
+            .unwrap_or_else(|e| panic!("{by}: {e}"));
+        let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+        let head = git(&ws.tree, &["rev-parse", "HEAD"]);
+        let format = git(&ws.tree, &["rev-parse", "--show-ref-format"]);
+        let repo = ws.job_repo();
+
+        let jailed = permit(&f)
+            .await
+            .blocking(move |_| repo.head(30))
+            .await
+            .unwrap();
+
+        assert_eq!(format.trim(), "files", "{by}");
+        assert_eq!(jailed.as_deref(), Some(head.trim()), "{by}: jailed git");
+    }
+}
+
+/// What a worker writes into its job repo's own config takes no effect in
+/// any git the daemon runs there: a hook defined in config
+/// (`hook.<name>.command`, here on `reference-transaction`), a required
+/// filter driver its attributes name, and an `include` of a file that
+/// defines another hook. The daemon's reads, a write that moves refs and
+/// checks files out (`reset --hard`), the ref refresh and the snapshot all
+/// run, and none of the three leaves its mark; the repo's config is still
+/// the worker's.
+#[tokio::test]
+async fn nothing_in_a_job_repos_own_config_runs_in_the_daemons_git() {
+    let f = fixture("ws-planted-config", "main").await;
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+    std::fs::write(ws.tree.join(".gitattributes"), "*.md filter=plant\n").unwrap();
+    std::fs::write(ws.tree.join("NOTE.md"), "note\n").unwrap();
+    git(&ws.tree, &["add", "-A"]);
+    git(&ws.tree, &["commit", "-q", "-m", "a note"]);
+    let head = git(&ws.tree, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        ws.tree.join(".git").join("included"),
+        "[hook \"included\"]\n\tcommand = touch planted-include\n\
+         \tevent = reference-transaction\n",
+    )
+    .unwrap();
+    let config = ws.tree.join(".git").join("config");
+    let mut own = std::fs::read_to_string(&config).unwrap();
+    own.push_str(
+        "[hook \"plant\"]\n\tcommand = touch planted-hook\n\tevent = reference-transaction\n\
+         [filter \"plant\"]\n\tclean = touch planted-clean; cat\n\
+         \tsmudge = touch planted-smudge; cat\n\trequired = true\n\
+         [include]\n\tpath = included\n",
+    );
+    std::fs::write(&config, &own).unwrap();
+    std::fs::write(ws.tree.join("NOTE.md"), "changed\n").unwrap();
+    let repo = ws.job_repo();
+
+    let ((jailed, status, reset), refreshed, (rc, out)) = permit(&f)
         .await
         .blocking(move |hold| {
-            (
-                hold.git_in(&foreign, &["checkout", "-q", "-B", "intruder"], 30)
-                    .0,
-                hold.git_in(&own, &["checkout", "-q", "-B", "mine"], 30).0,
-            )
+            let read = (
+                repo.head(30),
+                repo.status(30),
+                repo.change(&["reset", "--hard", "--quiet"], 30),
+            );
+            let refreshed = hold.refresh_job_repo(&repo, 30);
+            (read, refreshed, hold.snapshot(&repo, 7, &[], 60))
         })
         .await
         .unwrap();
 
-    assert_ne!(foreign_rc, 0, "git ran in a tree of another clone");
-    assert!(
-        !git(&stranger, &["branch", "--list", "intruder"]).contains("intruder"),
-        "the other clone got a branch under repo 1's permit"
+    assert_eq!(jailed.as_deref(), Some(head.trim()), "jailed git");
+    assert_eq!(status.0, 0, "{status:?}");
+    assert_eq!(reset.0, 0, "{reset:?}");
+    assert_eq!(refreshed, Ok(()));
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(ws.tree.join("NOTE.md")).unwrap(),
+        "note\n",
+        "the reset ran"
     );
-    assert_eq!(own_rc, 0, "a tree of the held clone is refused");
-    assert!(git(&f.clone, &["branch", "--list", "mine"]).contains("mine"));
+    for mark in [
+        "planted-hook",
+        "planted-include",
+        "planted-clean",
+        "planted-smudge",
+    ] {
+        assert!(!ws.tree.join(mark).exists(), "{mark}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        own,
+        "the worker's config"
+    );
+}
+
+/// A chain's job repo, made at `origin/main` on its own branch.
+async fn a_job_repo(f: &Fixture, id: i64) -> Workspace {
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    create(f, &f.cfg.work_root, id, spec).await.unwrap();
+    Workspace::for_chain(&f.cfg.work_root, &f.clone, id)
+}
+
+/// Only a full commit id is fetched by id from a job repo: a ref name,
+/// `HEAD` or a branch the worker named in hex (`deadbeef`), is refused
+/// before any git runs, and nothing lands in the clone under its name.
+#[tokio::test]
+async fn a_snapshot_fetches_by_commit_id_alone() {
+    let f = fixture("ws-snapshot-ids", "main").await;
+    let ws = a_job_repo(&f, 7).await;
+    git(&ws.tree, &["branch", "deadbeef"]);
+    let repo = ws.job_repo();
+
+    let answers = permit(&f)
+        .await
+        .blocking(move |hold| {
+            ["HEAD", "deadbeef"].map(|want| hold.snapshot(&repo, 7, &[want], 60).0)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(answers, [128, 128]);
+    let fetched = git(
+        &f.clone,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/hunter/chains/7/commits/",
+        ],
+    );
+    assert_eq!(fetched, "", "nothing fetched under a name");
+}
+
+/// A tree a worker replaced by a symlink is refused, never followed: the
+/// daemon's git, even the one that may write, works on nothing the link
+/// names, whether the clone itself (an absolute link to a path the jail
+/// has: it shows the clone's objects there; the clone has an uncommitted
+/// edit) or another repository beside the tree in the workspace (a
+/// relative link, which would resolve inside the jail).
+#[tokio::test]
+async fn a_tree_replaced_by_a_symlink_is_refused() {
+    let f = fixture("ws-tree-symlink", "main").await;
+    let ws = a_job_repo(&f, 7).await;
+    let listed = git(&f.clone, &["ls-files"]);
+    let tracked = f.clone.join(listed.lines().next().unwrap());
+    std::fs::write(&tracked, "the operator's edit\n").unwrap();
+    let beside = ws.root.join("beside");
+    std::fs::rename(&ws.tree, &beside).unwrap();
+
+    for target in [f.clone.clone(), PathBuf::from("beside")] {
+        std::os::unix::fs::symlink(&target, &ws.tree).unwrap();
+        let repo = ws.job_repo();
+        let (head, reset) = permit(&f)
+            .await
+            .blocking(move |_| (repo.head(30), repo.change(&["reset", "--hard", "-q"], 30)))
+            .await
+            .unwrap();
+        std::fs::remove_file(&ws.tree).unwrap();
+
+        assert_eq!(head, None, "{target:?}");
+        assert_ne!(reset.0, 0, "{target:?}: {reset:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&tracked).unwrap(),
+        "the operator's edit\n"
+    );
+}
+
+/// The daemon's config for a job repo, what its jailed git reads in place
+/// of the repo's own, names the clone's upstream as `origin` and runs no
+/// hooks.
+#[tokio::test]
+async fn a_job_repos_daemon_config_names_the_clones_origin_and_no_hooks() {
+    let f = fixture("ws-job-config", "main").await;
+    let ws = a_job_repo(&f, 7).await;
+    git(&ws.tree, &["config", "core.hooksPath", "planted-hooks"]);
+    let repo = ws.job_repo();
+
+    let (url, hooks) = permit(&f)
+        .await
+        .blocking(move |_| {
+            let get = |key: &str| repo.read(&["config", "--get", key], 30).1;
+            (get("remote.origin.url"), get("core.hooksPath"))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        url,
+        git(&f.clone, &["config", "--get", "remote.origin.url"])
+    );
+    assert_eq!(hooks.trim(), "/dev/null");
+}
+
+/// hunter's database in a directory the system part shows whole (as
+/// `/usr`, here a test directory shown so), outside the work root: the
+/// jail covers the file (`/dev/null`, which no one opens there), as a
+/// worker's sandbox does, and its git reads the rest of that directory as
+/// it is.
+#[tokio::test]
+async fn a_jail_covers_the_database_a_system_directory_shows() {
+    let bins = FakeBins::acquire("ws-jail-db");
+    let f = fixture("ws-jail-db", "main").await;
+    let system = f.dir.subdir("system");
+    let (db, beside) = (system.join("hunter.db"), system.join("beside"));
+    std::fs::write(&db, "database\n").unwrap();
+    std::fs::write(&beside, "beside\n").unwrap();
+    let _system = bins.env(hunter::sandbox::TEST_SYSTEM_DIRS_ENV, &system);
+    hunter::sandbox::check(&f.cfg.work_root, std::slice::from_ref(&db), "sh", &[]).unwrap();
+    let ws = a_job_repo(&f, 7).await;
+    let repo = ws.job_repo();
+    let paths = [db, beside.clone()];
+
+    let read = permit(&f)
+        .await
+        .blocking(move |_| {
+            paths.map(|path| {
+                let path = path.to_string_lossy().into_owned();
+                repo.read(&["hash-object", "--", &path], 30)
+            })
+        })
+        .await
+        .unwrap();
+
+    assert_ne!(read[0].0, 0, "the database read: {read:?}");
+    let host = git(&f.clone, &["hash-object", "--", beside.to_str().unwrap()]);
+    assert_eq!(read[1], (0, host), "{read:?}");
+}
+
+/// A work root in a directory the system part shows whole (as `/usr`,
+/// here a test directory shown so): the job repo's jailed git works there
+/// (the repo, the clone's objects and the daemon's config for it land in
+/// the tmpfs hiding the work root), and reads nothing else of hunter's:
+/// not the database, not `config.json`.
+#[tokio::test]
+async fn a_jail_under_a_system_directory_shows_its_job_only() {
+    let bins = FakeBins::acquire("ws-jail-hidden");
+    let f = fixture("ws-jail-hidden", "main").await;
+    let _system = bins.env(hunter::sandbox::TEST_SYSTEM_DIRS_ENV, f.dir.path());
+    let ws = a_job_repo(&f, 7).await;
+    let config = f.cfg.root.join("config.json");
+    std::fs::write(&config, "{}\n").unwrap();
+    let db = f.dir.path().join("ws.db");
+    assert!(db.exists());
+    let head = git(&ws.tree, &["rev-parse", "HEAD"]);
+    let repo = ws.job_repo();
+
+    let (seen_head, status, read) = permit(&f)
+        .await
+        .blocking(move |_| {
+            let read = [db, config].map(|path| {
+                let path = path.to_string_lossy().into_owned();
+                repo.read(&["hash-object", "--", &path], 30).0
+            });
+            (repo.head(30), repo.status(30).0, read)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(seen_head.as_deref(), Some(head.trim()), "the jail works");
+    assert_eq!(status, 0);
+    assert!(
+        read.iter().all(|&rc| rc != 0),
+        "hunter's files read: {read:?}"
+    );
+}
+
+/// A refresh brings the job repo the clone's new tags, but never moves or
+/// deletes one it has: the worker's own (`before-rebase`, one the clone
+/// never had), one of a name the clone also has (`mine`, kept at the
+/// worker's commit), and a clone tag that would clash with one of the
+/// worker's as a directory (`ns/x` beside `ns`) is left out rather than
+/// failing the refresh.
+#[tokio::test]
+async fn a_refresh_keeps_the_workers_tags() {
+    let f = fixture("ws-refresh-tags", "main").await;
+    let main = git(&f.clone, &["rev-parse", "refs/remotes/origin/main"]);
+    let main = main.trim();
+    let ws = a_job_repo(&f, 7).await;
+    let own = git(
+        &f.clone,
+        &[
+            "commit-tree",
+            &format!("{main}^{{tree}}"),
+            "-p",
+            main,
+            "-m",
+            "own",
+        ],
+    );
+    let own = own.trim();
+    for tag in ["before-rebase", "mine", "ns"] {
+        git(&ws.tree, &["update-ref", &format!("refs/tags/{tag}"), own]);
+    }
+    for tag in ["released", "mine", "ns/x"] {
+        git(&f.clone, &["update-ref", &format!("refs/tags/{tag}"), main]);
+    }
+    let repo = ws.job_repo();
+
+    let refreshed = permit(&f)
+        .await
+        .blocking(move |hold| hold.refresh_job_repo(&repo, 30))
+        .await
+        .unwrap();
+
+    assert_eq!(refreshed, Ok(()));
+    let tags = git(
+        &ws.tree,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname)",
+            "refs/tags/",
+        ],
+    );
+    for kept in ["before-rebase", "mine", "ns"] {
+        assert!(tags.contains(&format!("{kept} {own}")), "{kept}: {tags}");
+    }
+    assert!(tags.contains(&format!("released {main}")), "{tags}");
+    assert!(!tags.contains("ns/x"), "{tags}");
+}
+
+/// A refresh brings the job repo's remote refs up to the clone's when a
+/// ref the clone no longer has stands where one it now has goes, either
+/// way round (`feat` deleted and `feat/x` made upstream, or `feat/x`
+/// deleted and `feat` made): every ref moves, the default branch too.
+#[tokio::test]
+async fn a_refresh_survives_a_branch_turned_into_a_directory_and_back() {
+    for (before, after) in [("feat", "feat/x"), ("feat/x", "feat")] {
+        let label = format!("ws-refresh-df-{}", before.replace('/', "-"));
+        let f = fixture(&label, "main").await;
+        let main = git(&f.clone, &["rev-parse", "refs/remotes/origin/main"]);
+        let main = main.trim();
+        let remote = |name: &str| format!("refs/remotes/origin/{name}");
+        git(&f.clone, &["update-ref", &remote(before), main]);
+        let ws = a_job_repo(&f, 7).await;
+        git(&f.clone, &["update-ref", "-d", &remote(before)]);
+        git(&f.clone, &["update-ref", &remote(after), main]);
+        let moved = git(
+            &f.clone,
+            &[
+                "commit-tree",
+                &format!("{main}^{{tree}}"),
+                "-p",
+                main,
+                "-m",
+                "moved",
+            ],
+        );
+        git(&f.clone, &["update-ref", &remote("main"), moved.trim()]);
+        let repo = ws.job_repo();
+
+        let refreshed = permit(&f)
+            .await
+            .blocking(move |hold| hold.refresh_job_repo(&repo, 30))
+            .await
+            .unwrap();
+
+        assert_eq!(refreshed, Ok(()), "{before} -> {after}");
+        let refs = git(
+            &ws.tree,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/remotes/origin/",
+            ],
+        );
+        assert!(
+            refs.contains(&format!("{} {main}", remote(after))),
+            "{refs}"
+        );
+        assert!(!refs.contains(&format!("{} ", remote(before))), "{refs}");
+        assert!(
+            refs.contains(&format!("{} {}", remote("main"), moved.trim())),
+            "{refs}"
+        );
+    }
+}
+
+/// A work root and clone reached through a symlink (`hunter/data ->
+/// /mnt/big/data`): the job repo's alternates name the clone's objects
+/// where the clone resolves to, and the jail shows them there, so git
+/// reads the repo's history in it and a snapshot fetches from it.
+#[tokio::test]
+async fn a_job_repo_under_a_symlinked_work_root_works_in_its_jail() {
+    let f = fixture("ws-linked-root", "main").await;
+    let links = TempDir::new("ws-linked-root-links");
+    let data = links.path().join("data");
+    std::os::unix::fs::symlink(f.dir.path(), &data).unwrap();
+    let clone = data.join("repos").join("repo-1");
+    sqlx::query("UPDATE repos SET path = ?1 WHERE id = 1")
+        .bind(clone.to_string_lossy().to_string())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let work_root = data.clone();
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    create(&f, &work_root, 7, spec).await.unwrap();
+    let ws = Workspace::for_chain(&work_root, &clone, 7);
+    let main = git(&f.clone, &["rev-parse", "refs/remotes/origin/main"]);
+    git(
+        &ws.tree,
+        &[
+            "-c",
+            "user.name=w",
+            "-c",
+            "user.email=w@w.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "worked",
+        ],
+    );
+    let repo = ws.job_repo();
+
+    let (head, log, snapshot) = permit(&f)
+        .await
+        .blocking(move |hold| {
+            let head = repo.head(30);
+            let log = repo.change(&["log", "--format=%H", "-2"], 30);
+            let snapshot = hold.snapshot(&repo, 7, &[], 60);
+            (head, log, snapshot)
+        })
+        .await
+        .unwrap();
+
+    let worked = git(&ws.tree, &["rev-parse", "HEAD"]);
+    assert_eq!(head.as_deref(), Some(worked.trim()));
+    assert_eq!(log.0, 0, "{}", log.1);
+    assert!(log.1.ends_with(&main), "{}", log.1);
+    assert_eq!(snapshot.0, 0, "{}", snapshot.1);
+    assert_eq!(
+        git(&f.clone, &["cat-file", "-t", worked.trim()]).trim(),
+        "commit"
+    );
+}
+
+/// A job repo borrows from one store, hunter's clone's objects, and hunter
+/// makes no clone that borrows in turn: an alternates file in the clone
+/// (one a worker of an earlier version, which saw the clone's `.git`,
+/// could have planted) names stores no sandbox or jail shows, so the
+/// clone gets no job repo, rather than one whose git misses objects, and
+/// the file is left as it is.
+#[tokio::test]
+async fn a_clone_that_borrows_objects_gets_no_job_repo() {
+    let f = fixture("ws-borrowing", "main").await;
+    let lender = TempDir::new("ws-borrowing-lender");
+    let alternates = f.clone.join(".git/objects/info/alternates");
+    std::fs::write(&alternates, format!("{}\n", lender.path().display())).unwrap();
+    let spec = TreeSpec::Detached {
+        at: "origin/main".to_owned(),
+    };
+
+    let made = create(&f, &f.cfg.work_root, 7, spec).await;
+
+    let err = made.unwrap_err();
+    assert!(err.contains("borrows objects from elsewhere"), "{err}");
+    let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+    assert!(!ws.tree.exists(), "nothing is left");
+    assert!(alternates.exists(), "the file is left as it is");
+}
+
+/// The operator's `core.untrackedCache`, or `feature.manyFiles` (which
+/// sets it), in force at the daemon's checkout puts no untracked cache in
+/// the job repo's index: one records the tree's host path, and git in the
+/// jail, which shows the tree elsewhere, would warn on every status. Nor
+/// does git in the jail warn about one the worker's own git made.
+#[tokio::test]
+async fn an_untracked_cache_never_reads_as_a_change_in_the_jail() {
+    let untracked_cache = |tree: &Path| {
+        std::fs::read(tree.join(".git/index"))
+            .unwrap()
+            .windows(4)
+            .any(|w| w == b"UNTR")
+    };
+    for (name, setting) in [
+        ("untracked", "[core]\n\tuntrackedCache = true\n"),
+        ("many-files", "[feature]\n\tmanyFiles = true\n"),
+    ] {
+        let label = format!("ws-untracked-cache-{name}");
+        let f = fixture(&label, "main").await;
+        let bins = FakeBins::acquire(&label);
+        let global = f.dir.path().join("gitconfig");
+        std::fs::write(&global, setting).unwrap();
+        let _global = bins.env("GIT_CONFIG_GLOBAL", &global);
+
+        let ws = a_job_repo(&f, 7).await;
+
+        assert!(!untracked_cache(&ws.tree), "{name}: none at the checkout");
+        let repo = ws.job_repo();
+        assert_eq!(repo.status(30), (0, String::new()), "{name}");
+        git(
+            &ws.tree,
+            &["-c", "core.untrackedCache=true", "status", "--porcelain"],
+        );
+        assert!(
+            untracked_cache(&ws.tree),
+            "{name}: the worker's git made one"
+        );
+        assert_eq!(
+            repo.change(&["--no-optional-locks", "status", "--porcelain"], 30),
+            (0, String::new()),
+            "{name}: no warning about it either"
+        );
+    }
+}
+
+/// What git says on stderr is no line of what the daemon parses: a branch
+/// a worker named `HEAD` has every status warn that `HEAD` is ambiguous,
+/// and the clean tree still reads clean.
+#[tokio::test]
+async fn a_warning_on_stderr_is_no_line_of_a_jailed_status() {
+    let f = fixture("ws-stderr-apart", "main").await;
+    let ws = a_job_repo(&f, 7).await;
+    git(&ws.tree, &["update-ref", "refs/heads/HEAD", "HEAD"]);
+    let warned = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&ws.tree)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&warned.stderr).contains("ambiguous"),
+        "git warns"
+    );
+
+    let status = ws.job_repo().status(30);
+
+    assert_eq!(status, (0, String::new()));
+}
+
+/// The jail binds the daemon's config over the repo's `.git/config`, a
+/// path in the worker's repository: a symlink there (which bwrap before
+/// 0.12 follows out of the sandbox) is replaced by a file of the repo's
+/// own before bwrap runs, and nothing is made where it pointed; a `.git`
+/// that is a symlink is refused, and nothing is made where it points.
+#[tokio::test]
+async fn a_jail_follows_no_symlink_the_worker_left_at_its_mount_points() {
+    let f = fixture("ws-mount-points", "main").await;
+    let ws = a_job_repo(&f, 7).await;
+    let outside = TempDir::new("ws-mount-points-outside");
+    let planted = outside.path().join("planted");
+    let config = ws.tree.join(".git").join("config");
+    std::fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink(&planted, &config).unwrap();
+
+    let head = ws.job_repo().head(30);
+
+    assert!(head.is_some(), "the jail ran");
+    assert!(std::fs::symlink_metadata(&config).unwrap().is_file());
+    assert!(!planted.exists());
+
+    let moved = outside.path().join("git");
+    std::fs::rename(ws.tree.join(".git"), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, ws.tree.join(".git")).unwrap();
+    let before: Vec<_> = std::fs::read_dir(&moved).unwrap().collect();
+
+    let head = ws.job_repo().head(30);
+
+    assert_eq!(head, None, "refused");
+    assert_eq!(std::fs::read_dir(&moved).unwrap().count(), before.len());
+    assert!(
+        std::fs::symlink_metadata(ws.tree.join(".git"))
+            .unwrap()
+            .is_symlink()
+    );
+}
+
+/// Forgetting a chain deletes every ref the clone keeps for it, and says
+/// so: what a snapshot fetched and the chain's pin.
+#[tokio::test]
+async fn forgetting_a_chain_deletes_its_refs_in_the_clone() {
+    let f = fixture("ws-forget-chain", "main").await;
+    let ws = a_job_repo(&f, 7).await;
+    let repo = ws.job_repo();
+    let refs = |f: &Fixture| {
+        git(
+            &f.clone,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/hunter/chains/7/",
+            ],
+        )
+    };
+
+    let (snapshot, forgotten) = permit(&f)
+        .await
+        .blocking(move |hold| {
+            let snapshot = hold.snapshot(&repo, 7, &[], 60);
+            (snapshot, hold.forget_chain(7, 30))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(snapshot.0, 0, "{snapshot:?}");
+    assert_eq!(forgotten, Ok(()));
+    assert_eq!(refs(&f), "");
+}
+
+/// Every history override goes, whatever another does: a directory at
+/// `.git/shallow` (with a file in it, and a mode-000 directory below) is
+/// removed with all in it, and a `.git/commondir` beside it goes too; a
+/// replace ref is deleted. Nothing is left to report as not removed.
+#[tokio::test]
+async fn every_history_override_goes_whatever_another_does() {
+    let f = fixture("ws-drop-overrides", "main").await;
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+    let git_dir = ws.tree.join(".git");
+    let head = git(&ws.tree, &["rev-parse", "HEAD"]);
+    git(
+        &ws.tree,
+        &[
+            "update-ref",
+            &format!("refs/replace/{}", head.trim()),
+            head.trim(),
+        ],
+    );
+    let shallow = git_dir.join("shallow");
+    std::fs::create_dir_all(shallow.join("deep/locked")).unwrap();
+    std::fs::write(shallow.join("deep/file"), "x\n").unwrap();
+    std::fs::set_permissions(
+        shallow.join("deep/locked"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    std::fs::write(git_dir.join("commondir"), "elsewhere\n").unwrap();
+    let repo = ws.job_repo();
+
+    let (dropped, failed) = permit(&f)
+        .await
+        .blocking(move |_| repo.drop_overrides(30))
+        .await
+        .unwrap();
+
+    assert_eq!(failed, Vec::<String>::new());
+    assert!(!git_dir.join("commondir").exists(), "{dropped:?}");
+    assert!(!shallow.exists(), "{dropped:?}");
+    assert_eq!(
+        dropped,
+        [
+            ".git/shallow".to_owned(),
+            ".git/commondir".to_owned(),
+            format!("refs/replace/{}", head.trim()),
+        ]
+    );
+}
+
+/// A job repo's `.git/commondir`, naming another directory, does not
+/// make the daemon's git read that directory's config (git's refs
+/// backend still follows it to that directory's refs, the worker's
+/// either way); a `.git` file in place of the directory, pointing
+/// elsewhere, is no repository to it.
+#[tokio::test]
+async fn neither_a_commondir_nor_a_git_file_leads_the_daemons_git_elsewhere() {
+    let f = fixture("ws-planted-commondir", "main").await;
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+    let head = git(&ws.tree, &["rev-parse", "HEAD"]).trim().to_owned();
+    let git_dir = ws.tree.join(".git");
+    let common = git_dir.join("common");
+    git(
+        ws.tree.parent().unwrap(),
+        &["init", "-q", "--bare", common.to_str().unwrap()],
+    );
+    std::fs::write(
+        common.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\
+         [hook \"common\"]\n\tcommand = touch planted-common\n\
+         \tevent = reference-transaction\n",
+    )
+    .unwrap();
+    std::fs::write(git_dir.join("commondir"), "common\n").unwrap();
+    let repo = ws.job_repo();
+    let at = head.clone();
+    let moved = permit(&f)
+        .await
+        .blocking(move |_| repo.change(&["update-ref", "refs/heads/moved", &at], 30))
+        .await
+        .unwrap();
+    assert_eq!(moved.0, 0, "{moved:?}");
+    assert!(
+        !ws.tree.join("planted-common").exists(),
+        "the commondir's config hook ran"
+    );
+
+    std::fs::remove_file(git_dir.join("commondir")).unwrap();
+    std::fs::rename(&git_dir, ws.tree.parent().unwrap().join("moved.git")).unwrap();
+    std::fs::write(&git_dir, "gitdir: ../moved.git\n").unwrap();
+    let repo = ws.job_repo();
+    let jailed = permit(&f)
+        .await
+        .blocking(move |_| repo.head(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        jailed, None,
+        "a .git file is no repository to the daemon's git"
+    );
+}
+
+/// Join a new session keyring named `name` on this thread and put a user
+/// key in it: the key's serial. A process this thread starts inherits
+/// that keyring, unless it is confined in one of its own.
+fn a_key_in_a_new_session_keyring(name: &std::ffi::CStr) -> i64 {
+    // SAFETY: NUL-terminated strings and a payload of the length given.
+    #[allow(unsafe_code)]
+    let (joined, serial) = unsafe {
+        let joined = libc::syscall(libc::SYS_keyctl, 1, name.as_ptr());
+        let serial = libc::syscall(
+            libc::SYS_add_key,
+            c"user".as_ptr(),
+            c"hunter-test-secret".as_ptr(),
+            b"s3cret".as_ptr(),
+            6usize,
+            -3i64,
+        );
+        (joined, serial)
+    };
+    assert!(
+        joined > 0 && serial > 0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    serial
+}
+
+/// Every git the daemon runs in a job repo's jail, and the snapshot's
+/// fetch that starts the jailed upload-pack, runs confined as a worker
+/// does: in a Landlock domain, so a process it starts signals nothing
+/// outside it, and in a session keyring of its own, so it reads no key of
+/// the daemon's. Seen from a stand-in bwrap, which runs on the host,
+/// outside the jail's namespaces: `kill -0` of the test process fails
+/// there, and so does `keyctl print` of a key in the daemon's session
+/// keyring.
+#[tokio::test]
+async fn the_git_jail_runs_confined_as_a_worker_does() {
+    let bins = FakeBins::acquire("ws-jail-landlock");
+    let real_bwrap = std::process::Command::new("sh")
+        .args(["-c", "command -v bwrap"])
+        .output()
+        .unwrap();
+    let real_bwrap = String::from_utf8(real_bwrap.stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let f = fixture("ws-jail-landlock", "main").await;
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+    let reached = f.dir.join("reached");
+    let key = f.dir.join("key");
+    bins.script(
+        "bwrap",
+        &format!(
+            "kill -0 {pid} 2>/dev/null && echo signalled >> '{r}' || echo refused >> '{r}'\n\
+             keyctl print \"$(cat '{k}')\" >/dev/null 2>&1 && echo key-read >> '{r}' \
+             || echo key-hidden >> '{r}'\n\
+             exec '{real_bwrap}' \"$@\"",
+            pid = std::process::id(),
+            r = reached.display(),
+            k = key.display(),
+        ),
+    );
+    let head = git(&ws.tree, &["rev-parse", "HEAD"]);
+    let repo = ws.job_repo();
+
+    let (jailed, (rc, out)) = permit(&f)
+        .await
+        .blocking(move |hold| {
+            let serial = a_key_in_a_new_session_keyring(c"hunter-test-daemon");
+            std::fs::write(&key, serial.to_string()).unwrap();
+            (repo.head(30), hold.snapshot(&repo, 7, &[], 60))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(jailed.as_deref(), Some(head.trim()), "jailed git");
+    assert_eq!(rc, 0, "{out}");
+    let reached = std::fs::read_to_string(&reached).unwrap();
+    let lines: Vec<&str> = reached.lines().collect();
+    assert!(
+        !lines.is_empty() && lines.iter().all(|l| matches!(*l, "refused" | "key-hidden")),
+        "{reached}"
+    );
+    assert!(lines.contains(&"key-hidden"), "{reached}");
+}
+
+/// What the daemon reads of a job repo it reads in the clone, once
+/// fetched there: the worker's `HEAD` and branches, and a commit asked
+/// for by id, under the chain's refs. A branch the worker deleted goes
+/// from there too, and a ref the worker made outside its branches (one
+/// of `refs/remotes/`) is not fetched. The serving side runs jailed, so
+/// the job repo's config runs nothing of the daemon's.
+#[tokio::test]
+async fn a_snapshot_fetches_the_job_repos_commits_into_the_clone() {
+    let f = fixture("ws-snapshot", "main").await;
+    let spec = TreeSpec::Branch {
+        name: "fix/own".to_owned(),
+        at: "origin/main".to_owned(),
+    };
+    let pinned = create(&f, &f.cfg.work_root, 7, spec).await.unwrap();
+    let ws = Workspace::for_chain(&f.cfg.work_root, &f.clone, 7);
+    let tree = ws.tree.clone();
+    let commit = |name: &str| {
+        std::fs::write(tree.join(name), "x\n").unwrap();
+        git(&tree, &["add", "-A"]);
+        git(&tree, &["commit", "-q", "-m", name]);
+        git(&tree, &["rev-parse", "HEAD"]).trim().to_owned()
+    };
+    let first = commit("ONE.md");
+    git(&tree, &["branch", "doomed"]);
+    let second = commit("TWO.md");
+    git(&tree, &["update-ref", "refs/remotes/origin/main", &second]);
+    let snapshot = async |wants: Vec<String>| {
+        let repo = ws.job_repo();
+        permit(&f)
+            .await
+            .blocking(move |hold| {
+                let wants: Vec<&str> = wants.iter().map(String::as_str).collect();
+                hold.snapshot(&repo, 7, &wants, 60)
+            })
+            .await
+            .unwrap()
+    };
+    let fetched = |name: &str| {
+        git(
+            &f.clone,
+            &["rev-parse", &format!("refs/hunter/chains/7/{name}")],
+        )
+    };
+
+    let (rc, out) = snapshot(Vec::new()).await;
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(fetched("HEAD").trim(), second);
+    assert_eq!(fetched("heads/fix/own").trim(), second);
+    assert_eq!(fetched("heads/doomed").trim(), first);
+    assert_eq!(git(&f.clone, &["rev-parse", "origin/main"]).trim(), pinned);
+
+    git(&tree, &["reset", "-q", "--hard", &pinned]);
+    git(&tree, &["branch", "-D", "doomed"]);
+    let (rc, out) = snapshot(vec![second.clone()]).await;
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(fetched("HEAD").trim(), pinned);
+    assert_eq!(fetched(&format!("commits/{second}")).trim(), second);
+    assert!(
+        git(
+            &f.clone,
+            &["for-each-ref", "refs/hunter/chains/7/heads/doomed"]
+        )
+        .is_empty(),
+        "a deleted branch goes"
+    );
+
+    let (rc, _) = snapshot(vec!["HEAD:refs/heads/main".to_owned()]).await;
+    assert_eq!(rc, 128, "only a commit id is a want");
 }
 
 /// A `worktree add` under way looks exactly like the killed one above: a

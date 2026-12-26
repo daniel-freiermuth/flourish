@@ -888,6 +888,81 @@ async fn a_first_round_with_nothing_to_review_is_recorded_not_retried() {
     assert!(!matches!(pick, Some(Candidate::Pr { .. })), "{pick:?}");
 }
 
+/// The jail failing on a PR review's reads of its tree (`failing`, the
+/// branch reads it fails) is neither a changed tree nor a failed round:
+/// before the reviewer, none runs; after it, asked twice, a round that
+/// gave nothing is no verdict. Nothing is recorded or counted, and the
+/// review is due again.
+async fn unread_pr_review_round(label: &str, failing: &[u32]) {
+    let real = support::real_bwrap();
+    let bins = FakeBins::acquire(label);
+    let f = fixture(label).await;
+    gh(&bins, &f, true);
+    let counter = f.cfg.work_root.join("branch-reads");
+    support::bwrap_failing_branch_reads(&bins, &real, &counter, failing);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    let id = request(&f, &head, true).await;
+    let backend = ScriptedBackend::seeing(|run| {
+        std::fs::write(run.tree.parent().unwrap().join("pr-review.json"), "[]").unwrap();
+        support::done()
+    });
+
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+
+    assert!(
+        summary
+            .skipped
+            .as_deref()
+            .is_some_and(|s| s.starts_with("git could not answer")),
+        "{summary:?}"
+    );
+    assert_eq!(backend.runs().len(), failing.len() - 1);
+    let review = f.store.get_pr_review(id).await.unwrap().unwrap();
+    assert_eq!(review.failures, 0, "{review:?}");
+    assert!(f.store.list_pr_review_rounds().await.unwrap().is_empty());
+    let pick = pick_next(&support::scope(&f.store), &f.cfg, None)
+        .await
+        .unwrap();
+    assert!(matches!(pick, Some(Candidate::Pr { .. })), "{pick:?}");
+}
+
+#[tokio::test]
+async fn an_unread_tree_before_a_pr_review_is_no_failed_round() {
+    unread_pr_review_round("prr-unread-before", &[1]).await;
+}
+
+#[tokio::test]
+async fn an_unread_tree_after_a_pr_review_is_no_failed_round() {
+    unread_pr_review_round("prr-unread-after", &[2, 3]).await;
+}
+
+/// The jail failing once on the read of a PR review's tree after its
+/// reviewer ran: read once more, it answers, and the round stands, clean
+/// as the reviewer found it.
+#[tokio::test]
+async fn an_unread_tree_after_a_pr_review_is_read_again() {
+    let real = support::real_bwrap();
+    let bins = FakeBins::acquire("prr-reread");
+    let f = fixture("prr-reread").await;
+    gh(&bins, &f, true);
+    let counter = f.cfg.work_root.join("branch-reads");
+    support::bwrap_failing_branch_reads(&bins, &real, &counter, &[2]);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    request(&f, &head, true).await;
+    // Nothing to report: only a tree read unchanged makes that a verdict.
+    let backend = ScriptedBackend::seeing(|run| {
+        std::fs::write(run.tree.parent().unwrap().join("pr-review.json"), "[]").unwrap();
+        support::done()
+    });
+
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
+    assert_eq!(f.store.list_pr_review_rounds().await.unwrap().len(), 1);
+}
+
 /// A watched PR force-pushed back to its merge-base has a new head with
 /// no commits: its round is that head's, not one for replies, so with
 /// nothing to review it runs no reviewer and is recorded as an empty

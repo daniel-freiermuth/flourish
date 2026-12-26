@@ -1043,6 +1043,28 @@ async fn fetch_ahead_skips_a_repo_whose_sync_is_held() {
     assert_eq!((done.fetched, done.held), (0, 1), "{done:?}");
 }
 
+/// A clone startup could not reset gets no fetch ahead; once it can be,
+/// the fetch-ahead's sync resets it first, and fetches.
+#[tokio::test]
+async fn fetch_ahead_resets_a_clone_startup_could_not_first() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, store, _cfg, _fid) = fixture("lanes-fetch-unreset").await;
+    let git_dir = dir.path().join("repos/repo-1/.git");
+    std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    hunter::workspace::quiet_clones(store.test_lane())
+        .await
+        .unwrap();
+    let (_keep, running_on) = tokio::sync::watch::channel(false);
+    let admin = support::admin(&store);
+
+    let refused = hunter::scheduler::fetch_ahead(&admin, Duration::ZERO, &running_on).await;
+    std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let done = hunter::scheduler::fetch_ahead(&admin, Duration::ZERO, &running_on).await;
+
+    assert_eq!((refused.fetched, refused.failed), (0, 1), "{refused:?}");
+    assert_eq!((done.fetched, done.failed), (1, 0), "{done:?}");
+}
+
 /// Push a commit to `url`, a local origin, from a clone of it under
 /// `dir`: the sha a fetch would now bring.
 fn advance_origin(dir: &TempDir, url: &str) -> String {

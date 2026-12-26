@@ -256,7 +256,7 @@ pub(super) async fn run_pr_review(
     let resolved = permit
         .blocking(move |hold| {
             let head = crate::workspace::resolve(hold.clone_dir(), &pr_ref)?;
-            let upstream = format!("origin/{base_ref}");
+            let upstream = format!("refs/remotes/origin/{base_ref}");
             let (rc, out) = hold.git(&["merge-base", &upstream, &head], 60);
             if rc != 0 {
                 return None;
@@ -386,8 +386,8 @@ pub(super) async fn run_pr_review(
 
     let out = ws.root.join("pr-review.json");
     let earlier_out = ws.root.join("pr-review-earlier.json");
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(&earlier_out);
+    let _ = crate::worker_files::remove_beside(&out);
+    let _ = crate::worker_files::remove_beside(&earlier_out);
     let prompt = playbooks::build_pr_review_prompt(
         &cfg.root,
         &repo,
@@ -420,7 +420,37 @@ pub(super) async fn run_pr_review(
             return Err(e);
         }
     };
-    let before = tree_state(&ws.tree).await;
+    // A tree git could not read (the jail not starting, say) has nothing
+    // to hold the reviewer against: none runs, nothing is counted against
+    // the review, and the round is due again.
+    let before = match tree_state(&ws).await {
+        Ok(before) => before,
+        Err(why) => {
+            let why = why.to_string();
+            log_write_failure(
+                running.fail_unstarted(&why).await,
+                format_args!("job {job}: failing unstarted"),
+            );
+            close_workspace(lane, ws).await;
+            let _ = store
+                .log_event(
+                    EVENT,
+                    &format!("{label}: {why}; reviewed again next"),
+                    Some(job),
+                    None,
+                )
+                .await;
+            return Ok(CycleSummary {
+                kind: Some(KIND),
+                repo: Some(repo.name.clone()),
+                job_id: Some(job),
+                state: Some(JobState::Failed),
+                pr_number: Some(n),
+                skipped: Some(why),
+                ..Default::default()
+            });
+        }
+    };
     let model = cfg.model_for("fix");
     let work = WorkOf::Pr {
         review: &review,
@@ -437,7 +467,11 @@ pub(super) async fn run_pr_review(
             return denied.ok_or(e);
         }
     };
-    let after = tree_state(&ws.tree).await;
+    // Asked once more before the paid run is given up for it.
+    let after = match tree_state(&ws).await {
+        Err(_) => tree_state(&ws).await,
+        read => read,
+    };
     let running = match held_unstarted(store, cfg, backend, &repo.url, (work, running), &rr).await {
         ControlFlow::Continue(running) => running,
         ControlFlow::Break(denied) => {
@@ -456,7 +490,7 @@ pub(super) async fn run_pr_review(
     // that changed it needs no undo. What it wrote on a tree it changed is
     // still about the PR's commits, as a stopped reviewer's is; only its
     // silence is no verdict (below).
-    let changed = !before.readable() || before != after;
+    let changed = after.as_ref().is_ok_and(|after| *after != before);
     let stopped = state == JobState::Suspended;
     let verdict = match (state, parse_review(&out)) {
         (JobState::Done, Ok((issues, dropped))) if dropped > 0 && issues.is_empty() => {
@@ -484,6 +518,33 @@ pub(super) async fn run_pr_review(
     let gave = |issues: &[ReportedIssue]| {
         !issues.is_empty() || matches!(&judged, Some(Ok(v)) if !v.is_empty())
     };
+    // Nothing given on a tree git could not read after it ran: neither a
+    // clean round nor a failed one, nothing counted; the round is due
+    // again and its reviewer runs again.
+    if let Err(why) = &after
+        && matches!(&verdict, Ok(issues) if !gave(issues))
+    {
+        close_workspace(lane, ws).await;
+        let why = why.to_string();
+        let _ = store
+            .log_event(
+                EVENT,
+                &format!("{label}: {why}; reviewed again next"),
+                Some(job),
+                None,
+            )
+            .await;
+        return Ok(CycleSummary {
+            kind: Some(KIND),
+            repo: Some(repo.name.clone()),
+            job_id: Some(job),
+            state: Some(state),
+            tokens_new: Some(rr.tokens_new),
+            pr_number: Some(n),
+            skipped: Some(why),
+            ..Default::default()
+        });
+    }
     let verdict = match verdict {
         Ok(issues) if stopped && !gave(&issues) => Err(format!("worker {state}")),
         Ok(issues) if changed && !gave(&issues) => {

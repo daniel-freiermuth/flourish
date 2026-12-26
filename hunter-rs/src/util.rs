@@ -48,6 +48,34 @@ pub fn join_pipes(so: JoinHandle<Vec<u8>>, se: JoinHandle<Vec<u8>>) -> String {
 /// Command output and worker logs are arbitrary UTF-8, so indexing a tail
 /// by byte offset panics whenever the cut lands inside a codepoint. The
 /// result is always a suffix and never longer than `max_bytes`.
+/// `text` with the user and password of every URL in it dropped
+/// (`https://user:token@host/…` reads `https://host/…`): for what the
+/// daemon passes on to a worker of git's or a forge's words (a hold's
+/// detail in a resume prompt), which may name a URL as the operator
+/// stored it, credentials and all.
+pub fn redact_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| {
+                c == '/' || c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>')
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        out.push_str(
+            authority
+                .rfind('@')
+                .map_or(authority, |at| &authority[at + 1..]),
+        );
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn tail(s: &str, max_bytes: usize) -> &str {
     let mut start = s.len().saturating_sub(max_bytes);
     while start < s.len() && !s.is_char_boundary(start) {
@@ -75,13 +103,25 @@ pub fn run_cmd(argv: &[&str], timeout_s: u64) -> (i32, String) {
 /// not: the fix landed four times, one of them two rounds late. There is
 /// one body now, so there is one place to get it right.
 pub fn run_cmd_in(argv: &[&str], cwd: Option<&Path>, timeout_s: u64) -> (i32, String) {
-    run_cmd_fed(argv, cwd, None, timeout_s)
+    run_cmd_fed(argv, cwd, None, false, timeout_s)
 }
 
 /// [`run_cmd`] with `input` written to the command's stdin, for a request
 /// body too structured for flags (`gh api --input -`).
 pub fn run_cmd_input(argv: &[&str], input: &str, timeout_s: u64) -> (i32, String) {
-    run_cmd_fed(argv, None, Some(input), timeout_s)
+    run_cmd_fed(argv, None, Some(input), false, timeout_s)
+}
+
+/// [`run_cmd`], with `input` on the command's stdin if any, confined as a
+/// worker's sandbox is (`crate::child::Command::confine`): in a session
+/// keyring of its own, which links none of the daemon's keys, and a
+/// Landlock domain scoped to abstract unix sockets and signals
+/// (`crate::landlock::scoped_ruleset`), so what it starts can neither
+/// connect to an abstract socket made outside it nor signal a process
+/// outside it. The git jail's commands
+/// (`crate::sandbox::jail`), which run on what a worker left.
+pub fn run_cmd_scoped(argv: &[&str], input: Option<&str>, timeout_s: u64) -> (i32, String) {
+    run_cmd_fed(argv, None, input, true, timeout_s)
 }
 
 /// A file in memory for a command's stdout or stderr.
@@ -105,24 +145,32 @@ fn written(file: &mut File) -> Vec<u8> {
     bytes
 }
 
-/// The one body behind every `run_cmd*` (see [`run_cmd_in`]).
-fn run_cmd_fed(
+/// The one body behind every `run_cmd*` (see [`run_cmd_in`]), stdout and
+/// stderr apart.
+fn run_cmd_apart(
     argv: &[&str],
     cwd: Option<&Path>,
     input: Option<&str>,
+    scoped: bool,
     timeout_s: u64,
-) -> (i32, String) {
+) -> Ran {
+    let failed = |why: String| Ran {
+        code: 127,
+        lead: why,
+        out: Vec::new(),
+        err: Vec::new(),
+    };
     let Some((prog, rest)) = argv.split_first() else {
-        return (127, "empty argv".to_owned());
+        return failed("empty argv".to_owned());
     };
     let outputs = output_file().and_then(|out| Ok((out.try_clone()?, out, output_file()?)));
     let (out_end, mut out, mut err) = match outputs {
         Ok((out_end, out, err)) => (out_end, out, err),
-        Err(e) => return (127, format!("no file for the output of {prog}: {e}")),
+        Err(e) => return failed(format!("no file for the output of {prog}: {e}")),
     };
     let err_end = match err.try_clone() {
         Ok(end) => end,
-        Err(e) => return (127, format!("no file for the output of {prog}: {e}")),
+        Err(e) => return failed(format!("no file for the output of {prog}: {e}")),
     };
     let mut cmd = crate::child::command(prog);
     cmd.args(rest)
@@ -136,9 +184,15 @@ fn run_cmd_fed(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    if scoped {
+        match crate::landlock::scoped_ruleset() {
+            Ok(ruleset) => cmd.confine(ruleset),
+            Err(e) => return failed(format!("no Landlock domain for {prog}: {e}")),
+        };
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (127, e.to_string()),
+        Err(e) => return failed(e.to_string()),
     };
     // Fed from a thread: a child that answers before reading all of its
     // input would otherwise block us on a full stdin pipe while we never
@@ -152,32 +206,86 @@ fn run_cmd_fed(
             let _ = stdin.write_all(input.as_bytes());
         });
     }
-    // stdout first, then stderr: the merged output util.py produced with
-    // `stderr=STDOUT`, decoded lossily once.
-    let merged = |out: &mut File, err: &mut File| {
-        let mut bytes = written(out);
-        bytes.extend(written(err));
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    match child.wait_timeout(Duration::from_secs(timeout_s)) {
+    let (code, lead) = match child.wait_timeout(Duration::from_secs(timeout_s)) {
         // What the command left is its unit's to end (module docs).
-        Ok(Some(status)) => (status.code().unwrap_or(-1), merged(&mut out, &mut err)),
+        Ok(Some(status)) => (status.code().unwrap_or(-1), String::new()),
         Ok(None) => {
             child.kill_tree();
-            let out = merged(&mut out, &mut err);
-            (124, format!("timeout after {timeout_s}s\n{out}"))
+            (124, format!("timeout after {timeout_s}s\n"))
         }
         Err(e) => {
             child.kill_tree();
-            let out = merged(&mut out, &mut err);
-            (127, format!("{e}\n{out}"))
+            (127, format!("{e}\n"))
         }
+    };
+    Ran {
+        code,
+        lead,
+        out: written(&mut out),
+        err: written(&mut err),
     }
+}
+
+fn run_cmd_fed(
+    argv: &[&str],
+    cwd: Option<&Path>,
+    input: Option<&str>,
+    scoped: bool,
+    timeout_s: u64,
+) -> (i32, String) {
+    let ran = run_cmd_apart(argv, cwd, input, scoped, timeout_s);
+    // What stopped it first, then stdout, then stderr: the merged output
+    // util.py produced with `stderr=STDOUT`, decoded lossily once.
+    let mut bytes = ran.lead.into_bytes();
+    bytes.extend(ran.out);
+    bytes.extend(ran.err);
+    (ran.code, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// What a command left ([`run_cmd_apart`]): its exit code, its stdout and
+/// its stderr, each as written, and what kept it from running or
+/// finishing (a timeout), if anything.
+struct Ran {
+    code: i32,
+    lead: String,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+/// [`run_cmd_scoped`], its stdout apart from its stderr: for output that is
+/// parsed, which a warning on stderr would otherwise join. The stderr
+/// comes back with what stopped the command, if anything, leading it.
+pub fn run_cmd_scoped_apart(
+    argv: &[&str],
+    input: Option<&str>,
+    timeout_s: u64,
+) -> (i32, String, String) {
+    let ran = run_cmd_apart(argv, None, input, true, timeout_s);
+    let mut err = ran.lead.into_bytes();
+    err.extend(ran.err);
+    (
+        ran.code,
+        String::from_utf8_lossy(&ran.out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user and password of every URL in a text go, an ssh user's
+    /// too; the rest of the text is as it was.
+    #[test]
+    fn credentials_in_urls_are_redacted() {
+        let said = "fatal: unable to access 'https://x-access-token:SECRET@github.com/a/b.git/': \
+                    403\nTo ssh://git@host/a.git and https://host/c";
+        assert_eq!(
+            redact_userinfo(said),
+            "fatal: unable to access 'https://github.com/a/b.git/': 403\nTo ssh://host/a.git \
+             and https://host/c"
+        );
+    }
 
     #[test]
     fn test_run_cmd_outlives_a_full_pipe_buffer() {
