@@ -111,8 +111,8 @@ async fn seeded_store(dir: &support::TempDir) -> Store {
 async fn test_state() -> TestState {
     let dir = support::TempDir::new("post");
     dir.subdir("ui");
-    let store = seeded_store(&dir).await;
     let config = support::test_config(dir.path());
+    let store = seeded_store(&dir).await.with_work_root(&config.work_root);
     TestState {
         state: AppState {
             store: Arc::new(store),
@@ -1340,6 +1340,37 @@ async fn a_reclaimed_id_is_never_reissued() {
     );
 }
 
+/// Deleting a repo deletes its sandbox home layer with its clone, overlay
+/// work directories (mode 000) included.
+#[tokio::test]
+async fn a_reaped_repo_takes_its_home_layer_along() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let state = test_state().await;
+    let (status, body) = post(
+        &state,
+        "/api/repos",
+        json!({ "name": "layered", "url": "https://example.com/l.git" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let rid = body["repo"]["id"].as_i64().unwrap();
+    let layer = hunter::sandbox::home_layer(&state.config.work_root, rid);
+    let work = layer.join("overlays/.rustup/work/work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (status, _) = post(&state, "/api/repo/delete", json!({ "id": rid })).await;
+    assert_eq!(status, StatusCode::OK);
+    hunter::server::reap_deleted_repos(
+        &support::admin(&state.store),
+        &state.config.work_root,
+        &state.repo_notes,
+    )
+    .await;
+
+    assert!(!layer.exists(), "{} survived the repo", layer.display());
+}
+
 /// Changing a repo's URL must not strand its clone.
 ///
 /// `sync_repo` refuses to work in a directory whose origin is not the
@@ -1691,16 +1722,11 @@ async fn changing_the_url_leaves_an_unrelated_clone_untouched() {
     );
 }
 
-/// The clone that gets repointed is the one the scheduler actually uses.
-///
-/// Migration 007 left any path that did not end in the repo's name
-/// exactly as it was — an operator-edited one — and every scheduler
-/// runner syncs `repo.path`. A repoint that derived the directory from
-/// the id would rewrite nothing for such a row while `sync_repo` kept
-/// finding the old origin, which is the permanent refusal this is meant
-/// to avoid.
+/// A URL change repoints hunter's own clone (`repos/repo-<id>`), never a
+/// checkout an older row's `path` names (migration 007 left any path that
+/// did not end in the repo's name as it was): hunter never looks there.
 #[tokio::test]
-async fn the_repoint_follows_an_operator_edited_path() {
+async fn the_repoint_leaves_a_checkout_a_row_names_alone() {
     let state = test_state().await;
     let (status, body) = post(
         &state,
@@ -1757,8 +1783,8 @@ async fn the_repoint_follows_an_operator_edited_path() {
     let (_, out) = hunter::util::run_cmd(&["git", "-C", &cs, "remote", "get-url", "origin"], 30);
     assert_eq!(
         out.trim(),
-        "https://example.com/new.git",
-        "the clone named by repo.path is the one the scheduler syncs"
+        "https://example.com/old.git",
+        "a checkout the row names is never repointed"
     );
 }
 
@@ -2881,4 +2907,36 @@ async fn a_repos_hold_is_released_through_the_hold_endpoint() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "a released hold is gone");
+}
+
+/// A clone moved to another disk, `repos/repo-<id>` a link to it: deleting
+/// the repo removes the link, never what it leads to, which stays the
+/// operator's to delete.
+#[tokio::test]
+async fn deleting_a_repo_whose_clone_is_a_link_removes_only_the_link() {
+    let state = test_state().await;
+    let (status, body) = post(
+        &state,
+        "/api/repos",
+        json!({ "name": "moved", "url": "https://example.com/m.git" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let rid = body["repo"]["id"].as_i64().expect("new repo id");
+    let repo_dir = std::path::PathBuf::from(body["repo"]["path"].as_str().unwrap());
+    let disk = state.dir.subdir("other-disk").join("clone");
+    std::fs::create_dir_all(disk.join(".git")).unwrap();
+    std::fs::write(disk.join(".git/config"), "[remote]").unwrap();
+    std::fs::create_dir_all(repo_dir.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&disk, &repo_dir).unwrap();
+
+    let (status, body) = post(&state, "/api/repo/delete", json!({ "id": rid })).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(run_woken_reaper(&state).await, 1);
+
+    assert!(
+        std::fs::symlink_metadata(&repo_dir).is_err(),
+        "the link goes"
+    );
+    assert!(disk.join(".git/config").is_file(), "what it led to stays");
 }

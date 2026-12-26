@@ -61,9 +61,11 @@
 //! multiplexed over it, while `core.sshCommand` and an operator's own
 //! `GIT_SSH_COMMAND` keep choosing keys and options.
 //!
-//! No user namespace: children run as the operator, see root's files as
-//! root's, and ssh, signing and set-user-ID programs work as without
-//! hunter.
+//! No user namespace here: the daemon's own tools run as the operator,
+//! see root's files as root's, and ssh, signing and set-user-ID programs
+//! work as without hunter. A worker is different: it runs in bwrap's
+//! sandbox (`crate::sandbox`), a [`Command`] like any other, whose
+//! program is bwrap.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -235,7 +237,7 @@ impl Drop for Claimed {
                     .is_some_and(|name| name != DAEMON_LEAF && is_ours(name))
             })
             .collect();
-        end_cgroups(&units);
+        end_cgroups(&units, || {});
         if units.iter().any(|unit| unit.exists()) {
             return;
         }
@@ -610,19 +612,53 @@ fn remove_cgroup(dir: &Path) -> io::Result<()> {
     fs::remove_dir(dir)
 }
 
-/// The value of `key` in the cgroup's `cgroup.events` is 1. A cgroup that
-/// is gone reads as neither populated nor frozen.
-fn event(dir: &Path, key: &str) -> bool {
-    fs::read_to_string(dir.join("cgroup.events")).is_ok_and(|events| {
-        events
-            .lines()
-            .any(|line| line.strip_prefix(key).is_some_and(|v| v.trim() == "1"))
-    })
+/// Whether the value of `key` in the cgroup's `cgroup.events` is 1: a
+/// cgroup that is gone reads as neither populated nor frozen; `None` when
+/// the file is there but cannot be read. A worker's own cgroup is bound
+/// into its sandbox read-write and the worker has the uid that owns its
+/// files, so it may make them unreadable: that is not an empty cgroup.
+fn event(dir: &Path, key: &str) -> Option<bool> {
+    match fs::read_to_string(dir.join("cgroup.events")) {
+        Ok(events) => Some(
+            events
+                .lines()
+                .any(|line| line.strip_prefix(key).is_some_and(|v| v.trim() == "1")),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
-/// Whether any process is in the cgroup `dir` or below it.
+/// Whether any process may be in the cgroup `dir` or below it: unless it
+/// reads as empty ([`event`]).
 fn populated(dir: &Path) -> bool {
-    event(dir, "populated")
+    event(dir, "populated") != Some(false)
+}
+
+/// Give the daemon back the cgroup `dir` and the cgroups below it: the
+/// modes the kernel gives a cgroup's directory and the files the end of
+/// it uses. A worker may have changed them in its own cgroup ([`event`]):
+/// `cgroup.events` or `cgroup.procs` unreadable, `cgroup.kill` or
+/// `cgroup.freeze` unwritable, a cgroup it made unlistable. The daemon,
+/// the same uid, may change them back. A worker that keeps changing them
+/// can still win this race; the SIGKILL to the program itself at the end
+/// of the grace ([`Child::kill_tree`], [`Leash::cut`]) does not depend on
+/// them.
+fn reclaim(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |mode| fs::Permissions::from_mode(mode);
+    let _ = fs::set_permissions(dir, mode(0o755));
+    for (file, bits) in [
+        ("cgroup.events", 0o444),
+        ("cgroup.procs", 0o644),
+        ("cgroup.freeze", 0o644),
+        ("cgroup.kill", 0o200),
+    ] {
+        let _ = fs::set_permissions(dir.join(file), mode(bits));
+    }
+    for sub in subdirs(dir) {
+        reclaim(&sub);
+    }
 }
 
 /// SIGKILL every process in the cgroup `dir` and below it, at once.
@@ -635,7 +671,7 @@ fn kill_cgroup(dir: &Path) {
 fn await_event(dir: &Path, key: &str, on: bool, within: Duration) -> bool {
     let until = Instant::now() + within;
     loop {
-        if event(dir, key) == on {
+        if event(dir, key) == Some(on) {
             return true;
         }
         if Instant::now() >= until {
@@ -655,6 +691,7 @@ fn await_event(dir: &Path, key: &str, on: bool, within: Duration) -> bool {
 /// pending (a child inherits none); only the deadline's `cgroup.kill`
 /// ends it.
 fn terminate(dir: &Path) {
+    reclaim(dir);
     if !populated(dir) {
         return;
     }
@@ -672,8 +709,9 @@ fn terminate(dir: &Path) {
 
 /// End the cgroups `dirs` together (module docs): one SIGTERM to each
 /// process, up to [`TERM_GRACE`] for all of them to empty, then SIGKILL
-/// to what is left; then remove them.
-fn end_cgroups(dirs: &[PathBuf]) {
+/// to what is left, and `on_kill` (a cgroup that cannot be told to: the
+/// spawned program itself); then remove them.
+fn end_cgroups(dirs: &[PathBuf], mut on_kill: impl FnMut()) {
     for dir in dirs {
         terminate(dir);
     }
@@ -682,11 +720,14 @@ fn end_cgroups(dirs: &[PathBuf]) {
         let left = deadline.saturating_duration_since(Instant::now());
         // A zombie is no member: nothing needs reaping first.
         if !await_event(dir, "populated", false, left) {
+            reclaim(dir);
             kill_cgroup(dir);
+            on_kill();
             await_event(dir, "populated", false, KILLED_WAIT);
         }
     }
     for dir in dirs {
+        reclaim(dir);
         if let Err(e) = remove_cgroup(dir) {
             tracing::warn!("cgroup {} left in place: {e}", dir.display());
         }
@@ -737,7 +778,7 @@ impl Unit {
     /// End everything in the unit and remove its cgroup. Blocking: up to
     /// [`TERM_GRACE`] and a little more.
     pub fn end(&self) {
-        end_cgroups(std::slice::from_ref(&self.0.0));
+        end_cgroups(std::slice::from_ref(&self.0.0), || {});
     }
 }
 
@@ -834,6 +875,13 @@ pub fn install_ssh_wrapper(work_root: &Path) {
     }
 }
 
+/// The directory holding the ssh wrapper every process started finds
+/// first on its `PATH`, once [`install_ssh_wrapper`] has written it: the
+/// worker sandbox shows it read-only (`crate::sandbox`).
+pub fn ssh_wrapper_dir() -> Option<PathBuf> {
+    lock(&SSH_WRAPPER).clone()
+}
+
 /// [`install_ssh_wrapper`]'s work: the ssh it wraps, if there is one.
 fn write_ssh_wrapper(dir: &Path) -> io::Result<Option<PathBuf>> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -869,9 +917,18 @@ pub struct Command {
     /// Whether the environment was cleared ([`Self::env_clear`]): its
     /// `PATH` is then only the one it was given.
     cleared: bool,
-    /// Whether the program gets SIGTERM when its spawner ends
+    /// Whether the program gets a signal when its spawner ends
     /// ([`Self::die_with_spawner`]).
     dies_with_spawner: bool,
+    /// Whether the program starts with SIGTERM ignored
+    /// ([`Self::ignore_term`]).
+    ignores_term: bool,
+    /// The Landlock ruleset and the seccomp filter the program restricts
+    /// itself with before its exec, in a session keyring of its own
+    /// ([`Self::confine`]).
+    confine: Option<(std::os::fd::OwnedFd, crate::seccomp::KeyringFilter)>,
+    /// Its cgroup, once made before the spawn ([`Self::cgroup`]).
+    cgroup: Option<Cgroup>,
 }
 
 /// `program`, to be started in a cgroup of its own, in the current unit,
@@ -894,6 +951,9 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
         label,
         cleared: false,
         dies_with_spawner: false,
+        ignores_term: false,
+        confine: None,
+        cgroup: None,
     }
 }
 
@@ -936,6 +996,68 @@ impl Command {
     pub fn die_with_spawner(&mut self) -> &mut Self {
         self.dies_with_spawner = true;
         self
+    }
+
+    /// Start the program with SIGTERM ignored, a disposition it keeps
+    /// across `exec` and hands on to what it starts: for a launcher that
+    /// must outlive the SIGTERM an end sends every process in its cgroup,
+    /// and exit only once its program has handled it (the worker
+    /// sandbox's bwrap, `crate::sandbox`, whose program resets it). Its
+    /// parent-death signal ([`Self::die_with_spawner`]) is then SIGKILL,
+    /// which it cannot ignore.
+    pub fn ignore_term(&mut self) -> &mut Self {
+        self.ignores_term = true;
+        self
+    }
+
+    /// Confine the program, as the last steps before its exec, so what it
+    /// starts is confined too (the worker sandbox's bwrap,
+    /// `crate::sandbox`):
+    ///
+    /// - a new anonymous session keyring of its own, rather than the
+    ///   daemon's, which under a systemd user service links the
+    ///   operator's user keyring (`_uid.<uid>`), whose keys a process in
+    ///   it possesses and may read. The daemon's own tools keep the
+    ///   operator's, which a Kerberos `KEYRING:` cache may need;
+    /// - `ruleset`'s Landlock domain (`crate::landlock::scoped_ruleset`),
+    ///   with no-new-privileges set;
+    /// - a seccomp filter under which the keyring's system calls fail
+    ///   ([`crate::seccomp::KeyringFilter`]): the operator's user keyring
+    ///   lets a process of the same uid link it into its own keyring.
+    pub fn confine(&mut self, ruleset: std::os::fd::OwnedFd) -> &mut Self {
+        self.confine = Some((ruleset, crate::seccomp::KeyringFilter::new()));
+        self
+    }
+
+    /// The cgroup the program will run in, made now if it is not yet:
+    /// for a caller that has to name it in the program's arguments (the
+    /// worker sandbox shows a worker its own cgroup and no other,
+    /// `crate::sandbox`). In the current unit, as [`Self::spawn`] makes
+    /// it; removed unused if the command is dropped unspawned.
+    pub fn cgroup(&mut self) -> io::Result<PathBuf> {
+        let made = match self.cgroup.take() {
+            Some(made) => made,
+            None => self.make_cgroup()?,
+        };
+        let dir = made.dir.clone();
+        self.cgroup = Some(made);
+        Ok(dir)
+    }
+
+    /// A new cgroup for the program, in the current unit.
+    fn make_cgroup(&self) -> io::Result<Cgroup> {
+        let unit = if let Some(unit) = current() {
+            unit.0.0.clone()
+        } else {
+            let other = units_root()?.join(OTHER_UNIT);
+            // Made by the first spawn outside a unit, or an earlier run.
+            let _ = fs::create_dir(&other);
+            other
+        };
+        Ok(Cgroup {
+            // The number first: a program's name may not start a cgroup's.
+            dir: make_cgroup(&unit, |n| format!("{n}-{}", self.label))?,
+        })
     }
 
     pub fn current_dir(&mut self, dir: impl AsRef<Path>) -> &mut Self {
@@ -992,30 +1114,41 @@ impl Command {
                 self.cmd.env("PATH", joined);
             }
         }
-        let unit = if let Some(unit) = current() {
-            unit.0.0.clone()
-        } else {
-            let other = units_root()?.join(OTHER_UNIT);
-            // Made by the first spawn outside a unit, or an earlier run.
-            let _ = fs::create_dir(&other);
-            other
-        };
-        let cgroup = Cgroup {
-            // The number first: a program's name may not start a cgroup's.
-            dir: make_cgroup(&unit, |n| format!("{n}-{}", self.label))?,
+        let cgroup = match self.cgroup.take() {
+            Some(made) => made,
+            None => self.make_cgroup()?,
         };
         let procs = CString::new(cgroup.dir.join("cgroup.procs").as_os_str().as_bytes())
             .map_err(io::Error::other)?;
         let spawner = self.dies_with_spawner.then(nix::unistd::getpid);
-        // SAFETY: `enter` and `die_with` run between fork and exec, where
-        // only async-signal-safe calls are allowed: `enter` makes three,
+        let ignores_term = self.ignores_term;
+        let death = death_signal(ignores_term);
+        let confine = self.confine.take();
+        // SAFETY: what runs here runs between fork and exec, where only
+        // async-signal-safe calls are allowed: `enter` makes three,
         // open(2), write(2) and close(2), on a path made before the fork,
-        // `die_with` two, prctl(2) and getppid(2), and neither allocates.
+        // the ignore one, sigaction(2), `die_with` two, prctl(2) and
+        // getppid(2), `join_own_session_keyring` one, keyctl(2),
+        // `restrict_self` two, prctl(2) and landlock_restrict_self(2) on a
+        // ruleset made before the fork, `install` one, prctl(2) on a
+        // filter made before the fork, and none allocates.
         #[allow(unsafe_code)]
         unsafe {
             self.cmd.pre_exec(move || {
                 enter(&procs)?;
-                spawner.map_or(Ok(()), die_with)
+                if ignores_term {
+                    signal::signal(Signal::SIGTERM, signal::SigHandler::SigIgn)?;
+                }
+                if let Some(spawner) = spawner {
+                    die_with(spawner, death)?;
+                }
+                // The keyring first, while keyctl(2) is still allowed;
+                // the filter last, once Landlock set no-new-privileges.
+                confine.as_ref().map_or(Ok(()), |(ruleset, filter)| {
+                    join_own_session_keyring()?;
+                    crate::landlock::restrict_self(std::os::fd::AsFd::as_fd(ruleset))?;
+                    filter.install()
+                })
             });
         }
         // On an error `cgroup` is dropped, and removed, unused.
@@ -1047,16 +1180,52 @@ fn enter(procs: &CStr) -> io::Result<()> {
     Ok(())
 }
 
-/// SIGTERM the calling process when the thread that forked it ends
+/// The parent-death signal of a program spawned with
+/// [`Command::die_with_spawner`]: SIGTERM, or SIGKILL for one that starts
+/// with SIGTERM ignored ([`Command::ignore_term`]), where SIGTERM would
+/// do nothing.
+const fn death_signal(ignores_term: bool) -> Signal {
+    if ignores_term {
+        Signal::SIGKILL
+    } else {
+        Signal::SIGTERM
+    }
+}
+
+/// Send the calling process `death` when the thread that forked it ends
 /// ([`Command::die_with_spawner`]); an error if the process `spawner`
 /// is no longer its parent, having died before the `prctl` took hold.
 /// Async-signal-safe: prctl(2) and getppid(2) only.
-fn die_with(spawner: nix::unistd::Pid) -> io::Result<()> {
-    nix::sys::prctl::set_pdeathsig(Signal::SIGTERM)?;
+fn die_with(spawner: nix::unistd::Pid, death: Signal) -> io::Result<()> {
+    nix::sys::prctl::set_pdeathsig(death)?;
     if nix::unistd::getppid() != spawner {
         return Err(io::Error::from(nix::errno::Errno::ESRCH));
     }
     Ok(())
+}
+
+/// `KEYCTL_JOIN_SESSION_KEYRING`.
+const KEYCTL_JOIN_SESSION_KEYRING: libc::c_long = 1;
+
+/// Replace the calling process's session keyring with a new anonymous
+/// one (`keyctl(KEYCTL_JOIN_SESSION_KEYRING, NULL)`), which links
+/// nothing: the keys of the keyring it had, and of what that one linked,
+/// are no longer the process's. A kernel without keys (`ENOSYS`) has
+/// none to hand on. Async-signal-safe: keyctl(2) only.
+fn join_own_session_keyring() -> io::Result<()> {
+    // SAFETY: a null name asks for a new anonymous keyring.
+    #[allow(unsafe_code)]
+    let joined = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            KEYCTL_JOIN_SESSION_KEYRING,
+            std::ptr::null::<libc::c_char>(),
+        )
+    };
+    match nix::errno::Errno::result(joined) {
+        Ok(_) | Err(nix::errno::Errno::ENOSYS) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// A process's cgroup, removed when dropped if it is empty by then; one
@@ -1160,24 +1329,35 @@ impl Child {
     /// remove the cgroup (module docs: one SIGTERM each, up to
     /// [`TERM_GRACE`], then SIGKILL). On a program that has ended, this is
     /// how what it left gets its SIGTERM and grace; on an empty cgroup it
-    /// only reaps.
+    /// only reaps. At the deadline the program itself gets a SIGKILL too,
+    /// whatever its cgroup's files say: a worker may make them unreadable
+    /// or unwritable ([`reclaim`]), and bwrap's PID namespace and
+    /// `--die-with-parent` take every process of the sandbox with it.
     ///
     /// The wait is for the whole cgroup, not the program: a descendant
     /// still alive holds the inherited stdout and stderr, so a caller
     /// reading them to EOF would block past the deadline this enforces.
     pub fn kill_tree(&mut self) {
         if let Some(cgroup) = &self.cgroup {
-            end_cgroups(std::slice::from_ref(&cgroup.dir));
+            let program = &mut self.inner;
+            // `Child::kill` signals only a program not yet reaped, whose
+            // pid no other process can have.
+            end_cgroups(std::slice::from_ref(&cgroup.dir), || {
+                let _ = program.kill();
+            });
         }
         let _ = self.inner.wait();
         self.release();
     }
 
-    /// Let go of the cgroup, and the leash's hold on it first: a cut never
-    /// writes to a cgroup that is gone, or to a new one of the same name.
+    /// Let go of the cgroup, and the leash's hold on it and on the program
+    /// first: a cut never writes to a cgroup that is gone, or to a new one
+    /// of the same name.
     fn release(&mut self) {
         if let Some(leash) = &self.leash {
-            lock(&leash.0).cgroup = None;
+            let mut tether = lock(&leash.0);
+            tether.cgroup = None;
+            tether.program = None;
         }
         self.cgroup = None;
     }
@@ -1188,7 +1368,11 @@ impl Drop for Child {
         if let Some(cgroup) = &self.cgroup
             && matches!(self.inner.try_wait(), Ok(None))
         {
+            reclaim(&cgroup.dir);
             kill_cgroup(&cgroup.dir);
+            // Not only through the cgroup, which a worker may have made
+            // unwritable: the wait below would never end.
+            let _ = self.inner.kill();
             let _ = self.inner.wait();
             await_event(&cgroup.dir, "populated", false, KILLED_WAIT);
         }
@@ -1210,6 +1394,10 @@ struct Tether {
     cut: bool,
     /// The leashed child's cgroup, until the child lets go of it.
     cgroup: Option<PathBuf>,
+    /// The leashed program itself (a pidfd: signalled from another thread
+    /// than the one that reaps it, a pid could name another process by
+    /// then), until the child lets go of it.
+    program: Option<rustix::fd::OwnedFd>,
 }
 
 impl Leash {
@@ -1220,25 +1408,35 @@ impl Leash {
         if let Some(cgroup) = &child.cgroup {
             if tether.cut {
                 kill_cgroup(&cgroup.dir);
+                let _ = child.inner.kill();
             } else {
                 tether.cgroup = Some(cgroup.dir.clone());
+                tether.program = rustix::process::pidfd_open(
+                    rustix::process::Pid::from_child(&child.inner),
+                    rustix::process::PidfdFlags::empty(),
+                )
+                .ok();
             }
         }
         child.leash = Some(self.clone());
     }
 
-    /// SIGKILL everything in the leashed child's cgroup, and any child
-    /// leashed from now on; whether there was anything to kill. The
-    /// child's own thread still reaps it.
+    /// SIGKILL everything in the leashed child's cgroup, the program
+    /// itself included (whatever a worker did to its cgroup's files,
+    /// [`reclaim`]), and any child leashed from now on; whether there was
+    /// anything to kill. The child's own thread still reaps it.
     pub fn cut(&self) -> bool {
         let mut tether = lock(&self.0);
         tether.cut = true;
-        tether
-            .cgroup
-            .as_deref()
-            .filter(|dir| populated(dir))
-            .inspect(|dir| kill_cgroup(dir))
-            .is_some()
+        let Some(dir) = tether.cgroup.as_deref().filter(|dir| populated(dir)) else {
+            return false;
+        };
+        reclaim(dir);
+        kill_cgroup(dir);
+        if let Some(program) = &tether.program {
+            let _ = rustix::process::pidfd_send_signal(program, rustix::process::Signal::KILL);
+        }
+        true
     }
 
     /// A guard that cuts this leash when dropped.
@@ -1320,5 +1518,15 @@ mod tests {
         for theirs in ["test-x-1", "foreign", "cycles", "init.scope"] {
             assert!(!is_ours(theirs), "{theirs}");
         }
+    }
+
+    /// A program that ignores SIGTERM dies of SIGKILL with its spawner;
+    /// every other of SIGTERM, which it may handle. bwrap, the one that
+    /// ignores it, would itself arm SIGKILL only once its namespaces are
+    /// set up: before that, this is all there is.
+    #[test]
+    fn a_program_ignoring_sigterm_dies_of_sigkill_with_its_spawner() {
+        assert_eq!(death_signal(true), Signal::SIGKILL);
+        assert_eq!(death_signal(false), Signal::SIGTERM);
     }
 }

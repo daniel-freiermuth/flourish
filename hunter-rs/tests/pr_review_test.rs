@@ -72,6 +72,8 @@ async fn fixture(label: &str) -> Fixture {
         .await
         .unwrap();
     std::fs::rename(&repo.work, Store::repo_dir(&repos_root, rid)).unwrap();
+    // The row names a checkout elsewhere, which hunter never looks at.
+    support::point_row_elsewhere(&db, rid, &Store::repo_dir(&repos_root, rid)).await;
     // A second clone to author the PR's commits from.
     let origin_work = dir.join("author");
     git(
@@ -94,7 +96,7 @@ async fn fixture(label: &str) -> Fixture {
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     Fixture {
         cfg,
         store,
@@ -433,6 +435,7 @@ async fn a_round_answers_the_requests_it_read_the_pr_after() {
     let answered = row().await;
     assert_eq!(answered.round_requested_at, None, "{answered:?}");
     assert_eq!(answered.due_at(), None, "{answered:?}");
+    support::assert_repo_elsewhere_untouched(&f.store, f.rid);
 }
 
 /// What a request waits for is written by requests alone: a head the PR
@@ -1577,6 +1580,45 @@ async fn three_failed_rounds_hold_the_review_until_retried() {
         matches!(pick, Some(Candidate::Pr { review_id, .. }) if review_id == id),
         "{pick:?}"
     );
+}
+
+/// A PR whose head alone uses Git LFS (its default branch does not): its
+/// round fails before a reviewer starts, counted against the review as
+/// any failure is, and the repo is left alone: its `sync` counts nothing,
+/// so the rest of its work goes on.
+#[tokio::test]
+async fn a_pr_head_using_git_lfs_fails_its_round_and_leaves_the_repo_alone() {
+    let bins = FakeBins::acquire("prr-lfs");
+    let f = fixture("prr-lfs").await;
+    gh(&bins, &f, true);
+    std::fs::write(
+        f.origin_work.join(".gitattributes"),
+        "*.psd filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    let head = push_to_pr(&f, "LFS.md");
+    set_view(&f, "OPEN", &head, "outsider");
+    let id = request(&f, &head, true).await;
+    let backend = ScriptedBackend::new(|_| panic!("no reviewer may start on a head using LFS"));
+
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("retry"), "{summary:?}");
+    assert!(
+        summary
+            .failure
+            .as_deref()
+            .is_some_and(|why| why.contains("uses Git LFS (.gitattributes")),
+        "{summary:?}"
+    );
+    let review = f.store.get_pr_review(id).await.unwrap().unwrap();
+    assert_eq!(review.failures, 1, "{review:?}");
+    let sync = f
+        .store
+        .repo_work_streak(f.rid, hunter::domain::RepoWorkKind::Sync)
+        .await
+        .unwrap();
+    assert_eq!((sync.streak, sync.last_failure), (0, None));
 }
 
 /// A failed round leaves its request waiting, but the review is due again
@@ -5165,7 +5207,7 @@ async fn gitlab_posts_a_moved_on_round_on_the_version_it_read() {
         glab_posting(&bins, &f, "newer");
         let id = gitlab_review(&f, "newer").await;
         let repo_id = f.store.get_pr_review(id).await.unwrap().unwrap().repo_id;
-        let gl_clone = Store::repo_dir(&f.dir.path().join("gl-repos"), repo_id);
+        let gl_clone = f.store.clone_dir(repo_id);
         git(
             f.dir.path(),
             &[
@@ -9775,4 +9817,69 @@ async fn the_sync_records_a_deleted_thread_gone() {
         f.store.posted_pr_review_issues(id).await.unwrap(),
         [(a, "C1".to_owned())]
     );
+}
+
+/// A PR whose head uses Git LFS on a repo whose default branch uses it
+/// too stops the repo, not the round: no reviewer, the repo's `sync` held,
+/// and no failure counted against the review.
+#[tokio::test]
+async fn a_pr_review_of_a_repo_using_git_lfs_holds_the_repo_and_counts_nothing() {
+    let bins = FakeBins::acquire("prr-lfs-repo");
+    let f = fixture("prr-lfs-repo").await;
+    gh(&bins, &f, true);
+    std::fs::write(
+        f.origin_work.join(".gitattributes"),
+        "*.psd filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    git(&f.origin_work, &["add", "-A"]);
+    git(&f.origin_work, &["commit", "-q", "-m", "use LFS"]);
+    git(
+        &f.origin_work,
+        &["push", "-q", "-f", "origin", "HEAD:refs/heads/main"],
+    );
+    let head = push_to_pr(&f, "LFS.md");
+    set_view(&f, "OPEN", &head, "outsider");
+    let id = request(&f, &head, true).await;
+    let backend = ScriptedBackend::new(|_| panic!("no reviewer may start on a repo using LFS"));
+
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+
+    assert!(
+        summary
+            .skipped
+            .as_deref()
+            .is_some_and(|s| s.starts_with("uses Git LFS: ")),
+        "{summary:?}"
+    );
+    let review = f.store.get_pr_review(id).await.unwrap().unwrap();
+    assert_eq!(review.failures, 0, "{review:?}");
+    assert!(
+        f.store
+            .active_repo_holds()
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.repo_id == f.rid && h.kind == hunter::domain::RepoWorkKind::Sync),
+        "the repo's sync is held"
+    );
+}
+
+/// With no clone at all, a PR review round clones it before fetching the
+/// PR's head, and reviews.
+#[tokio::test]
+async fn a_pr_review_with_no_clone_clones_it_and_reviews() {
+    let bins = FakeBins::acquire("prr-no-clone");
+    let f = fixture("prr-no-clone").await;
+    gh(&bins, &f, true);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    request(&f, &head, true).await;
+    let _route = bins.remove_clone(&f.store, f.rid).await;
+
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &reporting(), None).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
+    support::assert_cloned(&f.store, f.rid);
+    support::assert_repo_elsewhere_untouched(&f.store, f.rid);
 }

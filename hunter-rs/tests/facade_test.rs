@@ -2145,7 +2145,9 @@ async fn run_reports_how_far_the_long_window_moved_during_the_job() {
     let (_after_dir, after_db) =
         make_agent_db(&[("anthropic:7d", Some(0.42), "ok", Some(resets), now - 1_000)]).await;
     let dir = TempDir::new("facade-run");
-    let omp = dir.join("omp");
+    // In a directory of its own: the sandbox shows the program's
+    // directory, which may not hold the work root.
+    let omp = dir.subdir("bin").join("omp");
     std::fs::write(
         &omp,
         format!(
@@ -2159,8 +2161,13 @@ async fn run_reports_how_far_the_long_window_moved_during_the_job() {
 
     let mut config = cfg_with(1800.0, omp.to_str().unwrap());
     config.work_root = dir.subdir("work-root");
+    // hunter's own directories, which no worker sees, apart from the
+    // program's: the default project root is `/tmp` here.
+    config.root = dir.subdir("project");
+    config.db_path = config.root.join("hunter.db");
     config.poll_s = 0.02;
-    let ws = hunter::workspace::Workspace::for_chain(&config.work_root, &dir.subdir("clone"), 1);
+    let ws = hunter::workspace::Workspace::for_chain(&config.work_root, &dir.subdir("clone"), 1)
+        .of_repo(1);
     std::fs::create_dir_all(&ws.tree).unwrap();
     let b = OmpScavengeBackend {
         cfg: config,
@@ -2198,13 +2205,16 @@ async fn dropping_a_run_kills_its_worker() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new("facade-run-dropped");
-    let omp = dir.join("omp");
+    let omp = dir.subdir("bin").join("omp");
     std::fs::write(&omp, "#!/bin/sh\ntouch started\nexec sleep 300\n").unwrap();
     std::fs::set_permissions(&omp, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut config = cfg_with(1800.0, omp.to_str().unwrap());
     config.work_root = dir.subdir("work-root");
+    config.root = dir.subdir("project");
+    config.db_path = config.root.join("hunter.db");
     config.poll_s = 0.02;
-    let ws = hunter::workspace::Workspace::for_chain(&config.work_root, &dir.subdir("clone"), 1);
+    let ws = hunter::workspace::Workspace::for_chain(&config.work_root, &dir.subdir("clone"), 1)
+        .of_repo(1);
     std::fs::create_dir_all(&ws.tree).unwrap();
     let b = make_backend_with(FakeLedger::new(0, 0), config, FakeProber::new(0));
     let started = async {

@@ -32,7 +32,7 @@ async fn fixture(label: &str) -> (TempDir, Store, Config) {
     .unwrap();
     pool.close().await;
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     cfg.min_free_disk_bytes = 0;
     let store = Store::connect(&path).await.unwrap();
     (dir, store, cfg)
@@ -141,7 +141,7 @@ async fn abandoning_hunt(
     pool.close().await;
     let store = Store::connect(&path).await.unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     cfg.min_free_disk_bytes = 0;
     (dir, path, store, cfg)
 }

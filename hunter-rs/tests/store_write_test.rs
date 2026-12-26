@@ -665,7 +665,11 @@ async fn add_repo_defaults_and_update_repo_partial_fields() {
     let r = store.get_repo_by_id(id).await.unwrap().unwrap();
     assert_eq!(r.name, "gamma");
     assert_eq!(r.url, "https://example.com/g.git");
-    assert_eq!(r.path, format!("/tmp/wr/repos/repo-{id}"));
+    assert_eq!(
+        std::path::Path::new(&r.path),
+        store.clone_dir(id),
+        "a repo reads its clone at `repos/repo-<id>` beside the database"
+    );
     assert_eq!(r.forge, ForgeName::Github);
     assert_eq!(r.default_branch, "main");
     assert_eq!(r.enabled, 1, "enabled defaults to 1 (schema default)");

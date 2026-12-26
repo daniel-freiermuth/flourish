@@ -1514,13 +1514,9 @@ async fn write_url(
 /// it fresh. Failure is logged for the operator rather than surfaced to
 /// the caller, whose write did succeed.
 ///
-/// The clone is the permit's: `repo.path`, not a path derived from the
-/// id. They agree for every row migration 007 rewrote, but 007
-/// deliberately left alone any path that did not end in the repo's name
-/// — an operator-edited one — and the scheduler syncs whatever
-/// `repo.path` says. Deriving the directory here would repoint nothing
-/// for those rows and leave the old origin exactly where `sync_repo`
-/// looks, which is the permanent refusal this function exists to prevent.
+/// The clone is the permit's: hunter's own `<work_root>/repos/repo-<id>`
+/// ([`Store::clone_dir`]), the one every runner syncs. A checkout an
+/// older row's `path` names is never looked at, so never repointed.
 async fn repoint_clone_origin(permit: &ClonePermit<'_>, old_url: &str, new_url: &str) {
     let (rid, dir) = (permit.repo_id(), permit.clone_dir());
     if !dir.join(".git").exists() {
@@ -1807,12 +1803,19 @@ async fn reap_in(
     // for the id, not whatever path the row names: a row an operator
     // pointed elsewhere (migration 007 kept such paths) names their own
     // checkout, which deleting the repo must not destroy. The permit is
-    // keyed by the id either way, so it covers this directory too.
+    // keyed by the id either way, so it covers this directory too. The
+    // repo's sandbox home layer (`crate::sandbox`) goes with it.
     let dir = Store::repo_dir(repos_dir, rid);
+    let layer = repos_dir
+        .parent()
+        .map(|work_root| crate::sandbox::home_layer(work_root, rid));
     let removed = permit
-        .blocking(move |_| match std::fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
+        .blocking(move |_| {
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+            layer.map_or(Ok(()), |layer| crate::sandbox::remove_layer(&layer))
         })
         .await
         .map_err(std::io::Error::other)?;

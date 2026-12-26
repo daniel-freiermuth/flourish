@@ -51,9 +51,15 @@ impl Fixture {
         let dir = TempDir::new(label);
         let mut cfg = support::test_config(dir.path());
         cfg.work_root = dir.subdir("work_root");
+        // hunter's own directory, which no worker sees, apart from the
+        // program's.
+        cfg.root = dir.subdir("project");
+        cfg.db_path = cfg.root.join("hunter.db");
         cfg.poll_s = 0.02;
         let rec = dir.subdir("rec");
-        let omp = dir.join("omp");
+        // In a directory of its own: the sandbox shows the program's
+        // directory, which may not hold the work root.
+        let omp = dir.subdir("bin").join("omp");
         std::fs::write(
             &omp,
             format!(
@@ -106,7 +112,8 @@ impl Fixture {
             &self.cfg.work_root,
             &self.dir.subdir("clone"),
             7,
-        );
+        )
+        .of_repo(1);
         std::fs::create_dir_all(&ws.tree).unwrap();
         backend
             .run(&ws, "prompt", Some(1_000_000), 30, JobClass::Hunt, None)

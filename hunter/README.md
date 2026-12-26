@@ -40,7 +40,20 @@ authenticated for whatever repos you register. The daemon runs every
 process it starts in a cgroup (v2) of its own, so it needs a cgroup it
 may manage: run it as the systemd unit (§ Running as a service) or under
 `systemd-run --user --scope -p Delegate=yes` as below. Without one it
-refuses to start and says so.
+refuses to start and says so. It also runs every worker in a bwrap
+sandbox (§ Worker sandbox), so it needs bubblewrap 0.11 or later
+(0.12 or later recommended: before it bwrap follows symlinks while it
+makes mount points, CVE-2026-87766; hunter makes every mount point in
+what a worker writes itself beforehand, following none, so an older
+one, or a distribution's backport, is safe here), not
+setuid, and `setpriv` (util-linux), where unprivileged user namespaces
+are allowed (on Ubuntu: `sysctl
+kernel.apparmor_restrict_unprivileged_userns=0`), on a kernel with
+Landlock ABI 6 or later (Linux 6.12, `landlock` in the `lsm=` list);
+without a sandbox that
+works, and in which the `ompBin` workers run is there to run, it refuses
+to start as well. For now it runs only with
+`backend.llmProvider: anthropic` (§ Configuration).
 
 ```sh
 cp hunter/config.anthropic.example.json hunter/config.json  # or config.openai-codex.example.json / config.github-copilot.example.json
@@ -1132,6 +1145,7 @@ hunter-rs/src/
 │                   run_harvest/run_recheck/pick_next/run_cycle
 ├── server.rs       axum JSON API + serves ui/
 ├── child.rs        every spawn: a cgroup per process inside its unit of work's, ending them, the startup check
+├── sandbox.rs      the bwrap sandbox every worker runs in, the per-repo home layers, its startup probe
 └── util.rs         shared subprocess helpers
 
 hunter/
@@ -1238,16 +1252,32 @@ quota source for one installation.
 - `--root` may be relative. The loader resolves it to an absolute path
   before resolving `workRoot`, `dbPath`, playbooks, and UI paths, so Git's
   clone-relative working directory cannot relocate worker worktrees.
+- `sandbox.extraPaths` (default `[]`) — directories a worker sees
+  copy-on-write, exactly as named, beside the caches the sandbox shows
+  anyway: your home is private unless named, and outside it a tool's
+  install prefix is not shown unasked (§ Tools from your home).
+  Absolute paths or `~/…`, in your home or not, e.g.
+  `["~/.local/share/uv"]` for uv-managed Pythons or
+  `["/home/linuxbrew/.linuxbrew"]` for Homebrew. Their writes stay in the
+  repo's home layer and count toward `repoCacheCapGiB`. An entry that
+  lies inside or holds a credential path (`~/.ssh`, `~/.config/gh`, …),
+  or lies inside the work root or hunter's project directory (or is
+  the database), is refused when the config loads; one merely holding
+  them is shown without them (below).
 - `repoCacheCapGiB` (default 10) — how much disk each repo clone's
-  untracked files may take (`<workRoot>/repos/repo-<id>`). Workers build
-  in the clone's shared caches (cargo's `target/` via `CARGO_TARGET_DIR`,
-  and whatever else a build leaves there, like Gradle's `build/`), which
-  nothing else trims. Everything git does not track in a clone counts as
-  cache: once it passes the cap, the workspace sweep that runs every five
-  minutes removes all of it (`git clean -ffdx`; tracked files stay) unless
-  a job of that repo is running there, and the next build starts cold.
-  The sweep at startup leaves caches alone, so it never holds up a start.
-  A repo whose path is your own checkout is never cleaned.
+  untracked files and its sandbox home layer may take together
+  (`<workRoot>/repos/repo-<id>`, `<workRoot>/homes/repo-<id>`). Workers
+  build in the clone's shared caches (cargo's `target/` via
+  `CARGO_TARGET_DIR`, and whatever else a build leaves there, like
+  Gradle's `build/`), and keep what they write to their home, the tool
+  caches overlaid on it included, in the repo's home layer (§ Worker
+  sandbox); nothing else trims either. Everything git does not track in
+  a clone counts as cache: once the two pass the cap, the workspace sweep
+  that runs every five minutes removes all of it (`git clean -ffdx`;
+  tracked files stay) and the home layer unless a job of that repo is
+  running there, and the next build starts cold. The sweep at startup
+  leaves caches alone, so it never holds up a start. Only hunter's own
+  clones are cleaned (§ Where clones are).
 - `hunt`/`fix` settings apply to their whole job family (hunt also covers
   test\_gap/dep\_update/refactor/modernization/recheck; fix also covers
   engage/harvest/apply\_\*), except `hunt.intervalDays` and
@@ -1261,7 +1291,12 @@ quota source for one installation.
   shared `scan.intervalDays` is retired: a config that still sets it
   loads with a warning in the log, and the value is ignored.
 - `budget.deny5hAbove` / `staleAfterS` — see § Budget policy.
-- `models` — fuzzy names, anything omp's `--model` flag accepts. `default`
+- `models` — anything omp's `--model` flag accepts; name the exact model
+  (`anthropic/claude-opus-5-5`, not `opus`). A worker runs in its
+  sandbox with an omp state of its own, not yours, and a short name
+  resolves there to whatever omp's built-in list matches first
+  (`anthropic/opus` to `claude-opus-4-0`, which the gateway refuses); the
+  daemon warns at startup about a name that looks short. `default`
   applies to all workers; `smol` is for lightweight helper tasks; `hunt`/
   `fix` override per job family; `null` inherits `default`. The pre-PR
   reviewer runs with the `fix` model. With `backend.llmProvider:
@@ -1283,7 +1318,11 @@ quota source for one installation.
   a whole is bounded by the rounds and the token grant, and a stopping
   daemon starts none of its runs.
 - `backend.llmProvider` selects the OMP quota source: `anthropic` (default),
-  `openai-codex`, or `github-copilot`. It must match the provider selected
+  `openai-codex`, or `github-copilot`. Only `anthropic` starts for now:
+  sandboxed workers have no omp login of their own and reach their
+  provider only through hunter's auth gateway, which serves Anthropic so
+  far; the daemon refuses the other two at startup until the gateway
+  serves them. It must match the provider selected
   by `models`. The Copilot template uses provider-qualified model names
   to avoid fuzzy matching a model from another provider. Authenticate
   with `omp login github-copilot`; inspect quota with
@@ -1344,7 +1383,11 @@ clippy, `check-sql.sh` and nextest — the same commands CI runs). The
 frontend lives in `ui-svelte/`; Vite writes the bundle into the generated
 `ui/` (`ui-svelte/vite.config.ts:15`), which `just build` in `hunter-rs/`
 does alongside the release binary. Frontend checks: `npx eslint src/`,
-`npm run check`, `npx vitest run` in `ui-svelte/`.
+`npm run check`, `npx vitest run` in `ui-svelte/`. The Rust tests run
+workers in real bwrap sandboxes, so they need what the daemon needs
+(§ Quick start); a test's scratch directories are shown to the workers it
+starts (`TempDir::new`), and a test of what a worker must not see makes
+its own hidden (`TempDir::hidden`).
 
 Conventions: strict TypeScript on the frontend, with the API types generated
 from `hunter-rs/src/types.rs` by ts-rs into `ui-svelte/src/lib/generated/`
@@ -1386,7 +1429,9 @@ one per unit of work: `cycle-<n>/` for a job-lane cycle (its job's git
 and worker runs; the log line `job <id> runs in cgroup cycle-<n>` ties
 the two), `admin-<duty>-<n>/` for one admin duty run, `gateway-<n>/`
 for the auth broker and gateway, `other/` for the rest (startup, the
-UI, the usage probes). A worker run is ended when it ends; what a git
+UI, the usage probes). A worker run is ended when it ends (what the
+worker left running is killed when the worker exits, with its PID
+namespace, § Worker sandbox); what a git
 command leaves running is not ended per command but with its unit.
 Ending is the old process-group kill made complete: SIGTERM to every
 process at once, up to 10 s for them to exit, then SIGKILL to whatever
@@ -1404,15 +1449,19 @@ ending its cgroup would cut under your own sessions, while
 for the daemon (left as it is), still picks keys and options: their
 `ssh` is the wrapper. Only an ssh named by an absolute path there
 bypasses it. With no `ssh` on the daemon's `PATH` nothing is written.
+A worker finds it too (shown read-only in its sandbox), but has no keys
+or agent to connect with (§ Worker sandbox).
 
 Other long-lived per-user agents the tools start on demand, such as
 gpg-agent for GPG commit signing (and keyboxd, dirmngr), should be
 started by systemd socket activation (`gpg-agent.socket` and friends,
 the default on systemd distributions): then the socket starts them in
-their own unit, outside the daemon's cgroups. Without it, an agent a
-worker's or the daemon's git starts belongs to that worker run or cycle
-and ends with it, cached passphrases included. Hunter does not keep
-such agents alive on purpose: nothing a worker starts may outlive it.
+their own unit, outside the daemon's cgroups. Without it, an agent the
+daemon's git starts belongs to that cycle and ends with it, cached
+passphrases included. Hunter does not keep such agents alive on
+purpose: nothing it starts may outlive it. Workers reach no agent at all
+(§ Worker sandbox): a repo whose commits must be signed cannot be fixed
+by a worker.
 
 For all this the unit has `Delegate=yes`: the daemon may manage the
 cgroup systemd gives it and moves itself into `daemon/` there. At start
@@ -1429,8 +1478,9 @@ Run by hand, give it a cgroup the same way:
 `systemd-run --user --scope --unit=hunter -p Delegate=yes
 ./target/release/hunter --root ../hunter`. A daemon killed outright then
 ends nothing itself. As cheap damage limitation the kernel sends SIGTERM
-(`PR_SET_PDEATHSIG`) to the auth broker and gateway and to each worker's
-omp, so the spending stops; everything else still running — what a
+(`PR_SET_PDEATHSIG`) to the auth broker and gateway, and SIGKILL to each
+worker's bwrap and with it its omp, so the spending stops; everything
+else still running — what a
 worker started, what a git command left — is yours to end (`systemctl
 --user stop hunter.scope`). The daemon records the cgroup it claimed in its
 work root (`<workRoot>/cgroup`) and marks the cgroup with its claim (the
@@ -1449,6 +1499,11 @@ with `systemctl --user stop hunter.service` (its `KillMode=mixed` ends
 its workers), not by killing it by hand, and add `Delegate=yes` to an
 installed unit (`hunter.service`). A worker the old daemon left running
 is in no cgroup the new one checks.
+
+Upgrading to the worker sandbox: install bubblewrap (0.11 or later, 0.12
+recommended),
+allow unprivileged user namespaces, and name exact models in
+`config.json` (§ Configuration: `models`) before you restart the daemon.
 
 Upgrading across migration 022 (`verdict_anchors`): suppressions that
 existed before it have no anchor and stay unconditional until a new verdict
@@ -1475,4 +1530,262 @@ before spending anything, and starts no job while the filesystem holding
 `workRoot` has less than 1 GiB free (retried every 5 minutes), or while
 the picked work's forge or provider is unreachable (retried every 3
 minutes).
+
+### Worker sandbox
+
+Every omp worker, the pre-PR reviewer included, runs under bwrap
+(`hunter-rs/src/sandbox.rs`), in its own user namespace and its own PID
+namespace, with the host's network (the auth gateway listens on
+loopback). Your processes are not there: a worker can neither see nor
+signal, renice, pin or re-prioritize them, though it runs as your uid.
+Its lifetime is still its cgroup's, as above: the run's end sends the
+worker SIGTERM and its cleanup runs. When the worker (omp) exits,
+however it exits, its PID namespace ends with it, so whatever it left
+running is killed at once (SIGKILL, no cleanup grace): nothing a worker
+starts outlives it. It also starts in a Landlock domain scoped to
+abstract unix sockets and signals: no process in the sandbox connects
+to an abstract socket made outside it (your X server's
+`@/tmp/.X11-unix/X0`, an abstract D-Bus bus, which share the host's
+network namespace) or signals a process outside it; the daemon's
+SIGTERM and the cgroup's kill still reach it. What it sees:
+
+- read-only: `/usr`, `/etc`, `/opt`, `/sys`, the `/bin` and `/lib*`
+  links; its own `/proc` mount, showing its own processes only, and a
+  minimal `/dev`. `/run` is empty but
+  for the `resolv.conf` `/etc` links to, so `/run/user/<uid>` with your
+  session's ssh and gpg agents and bus is not there. `/sys/fs/cgroup`
+  shows only the worker's own cgroup (`<unit>/<n>-bwrap`), read-write at
+  its own path: a worker may make cgroups below it and move its own
+  processes there, so hunter's own test suite
+  (`scripts/in-delegated-cgroup.sh`) runs inside a hunter worker, and
+  its `cgroup.kill` ends only itself; no other unit's cgroup, nor the
+  daemon's, is there to reach. What it moves below its cgroup still ends
+  with the run (with its PID namespace, at the latest). A worker that
+  makes its cgroup's files unreadable or unwritable (it has your uid)
+  loses its grace, not its end: at the wall clock or the token cap,
+  after the grace, its bwrap is killed outright and the whole sandbox
+  with it.
+- hidden: the work root and hunter's project directory (its
+  `config.json` holds tokens), wherever anything shown shows them
+  (`/usr`, `/etc`, `/opt`, a tool cache or `PATH` directory holding a
+  checkout, e.g. under `~/go`), get an empty directory put over them
+  after everything else is shown, and the database (`dbPath`, with its
+  journals) an empty file, so a worker sees nothing there but what its
+  own job mounts into it (no other job's files, no database, no
+  `config.json`, no other repo's home layer), and the cache around them
+  stays usable. Your home under `/usr`, `/etc` or
+  `/opt` (a service user's `/opt/hunter`) is covered the same way
+  before the repo's home layer goes on top, and its tools are shown as
+  anywhere else. A work root under `/opt` works.
+- read-write: its chain's workspace `<workRoot>/jobs/<id>/` (tree,
+  transcripts, reviewer outputs), and `/tmp`, which is per-run scratch:
+  `jobs/<id>/tmp/`, made empty for each run and removed when the run
+  ends, however it ends, and with the tree (no symlink in it followed); its
+  own files of `<workRoot>/out/` and no other (moved into
+  `jobs/<id>/out/` for the run and back after it, by rename, or by a copy
+  where the two are on different filesystems: written to a new file
+  renamed into place, never through a symlink a worker left); the clone's
+  `target/` (a `CARGO_TARGET_DIR` you exported for the daemon is neither
+  passed on nor shown); and the clone's `.git` directory, which its
+  worktree commits into, never a path a file in it names (a `.git`
+  file, `commondir`, `objects/info/alternates`: a worker writes those,
+  so nothing they name is shown to the next one). These are mounted where they
+  resolve to, the paths git's worktree files name, and the paths hunter
+  knows them by lead there, so a work root reached through a symlink
+  (`hunter/data -> /mnt/big/data`, a symlinked home) works. Anything
+  hunter mounts inside the workspace has its mount point made
+  beforehand, following no symlink a worker left there. Every worktree
+  hunter makes is registered locked, so a worker's `git worktree prune`
+  (to which every other chain's tree looks missing) leaves them alone;
+  the sweep locks trees made before this, and prunes registrations whose
+  directory is gone only while no job of the repo runs (a worker's own
+  worktrees in its `/tmp` look missing to the daemon).
+- `$HOME`, at your home's path, is not your home but the repo's home
+  layer `<workRoot>/homes/repo-<id>/home`: empty at first, and what a
+  worker writes there stays for the repo's next worker, and only its.
+  Over it, each of your tool caches that exists is an overlay with your
+  directory read-only below and the repo's writable layer above:
+  `~/.rustup`, `~/.cargo/{bin,registry,git,advisory-db,advisory-dbs}`
+  (not `~/.cargo` itself, which holds `credentials.toml`), `~/.bun`,
+  `~/.npm`, `~/.local/share/pnpm`, `~/.cache/{pnpm,ms-playwright,pip}`,
+  `~/.gradle/{caches,wrapper,jdks}`, `~/.jdks`, `~/go`, and
+  `~/.omp/natives` (the native modules and grammars omp extracts at its
+  first start, about 110 MB a repo otherwise; nothing else of `~/.omp`).
+  `sandbox.extraPaths` adds directories to that list, for tool data the
+  list does not know: `"sandbox": {"extraPaths": ["~/.local/share/uv"]}`
+  shows uv's managed Pythons, say (absolute or `~/` paths; one that
+  overlaps a credential path below is refused at startup). Workers start
+  with your toolchains and downloads, and nothing they do
+  changes them. Two caveats of overlays: if one of your caches changes
+  while a worker runs (your own `cargo` updating `~/.cargo/registry`),
+  what that worker sees of it is undefined (overlayfs's rule; in practice
+  it may see a mix); and a file a repo's workers changed or deleted stays
+  their copy, hiding later changes to yours, until the cap clears the
+  layer. The layer counts toward
+  `repoCacheCapGiB`. A layer is mounted by one worker at a time (the job
+  lane runs one job at a time; a second mount is refused). Whatever a
+  worker leaves in the layer where the sandbox mounts something (a
+  `~/.cargo` swapped for a symlink or a file) is removed before the next
+  run, following no symlink, so it cannot stop the repo's later workers.
+- your toolchains on the daemon's `PATH` (the worker's `PATH`), § Tools
+  from your home below: each `PATH` directory as that directory only,
+  never its parent or install prefix, in your home or not
+  (`/data/cargo/bin` on `PATH` does not show
+  `/data/cargo/credentials.toml`): read-only outside your home,
+  copy-on-write in it. `/usr`, `/etc`, `/opt` and the root links are
+  shown anyway, and the whole `/nix/store` when a tool resolves into it.
+  Never one that overlaps a credential path
+  (`~/.ssh`, `~/.gnupg`, `~/.config/gh`, `~/.config/glab-cli`, `~/.omp`
+  but its `natives/`, `~/.local/share/keyrings`, `~/.password-store`,
+  `~/.git-credentials`, `~/.netrc`, `~/.cargo/credentials*`, `~/.docker`,
+  `~/.aws`, `~/.kube`, `~/.config/gcloud`, browser profiles, `/run/user`;
+  `sandbox::CREDENTIALS`, under `HOME` and your account's home, each also
+  where it leads if it is a symlink or lies under one: `~/.ssh ->
+  /data/ssh` keeps `/data/ssh` hidden), or inside the work root or
+  hunter's other directories. A cache or directory that merely holds
+  them is shown, with them covered (above); caches overlapping a
+  credential path are not shown (the daemon warns at startup). A shown directory that is
+  a symlink, or lies under one (`~/.bun -> /data/bun`, `~/bin ->
+  ~/dotfiles/bin`, a symlinked home), is mounted where it resolves to,
+  the path tools are run from, and its path as you name it is a symlink
+  there in the sandbox.
+- `~/.gitconfig`, read-only, is not yours but one the daemon writes for
+  each run: your `user.name` and `user.email` as your effective git config
+  gives them for the repo (read in hunter's clone of it, includes and
+  `includeIf` followed: `hasconfig:remote.*.url:` matches the repo's
+  remote, `onbranch:` the clone's branch, but `gitdir:` matches the
+  clone's path under `<workRoot>/repos/`, not your own checkout), or
+  `hunter <hunter@hunter.invalid>` when it names none, and
+  `commit.gpgsign`/`tag.gpgsign` off. Nothing else of your git config
+  (credential helpers, URL rewrites, signing, filter drivers) reaches a
+  worker, and worker commits are unsigned by design.
+
+#### Repos that use Git LFS
+
+hunter does not support Git LFS: a worker's git has no LFS filter, so
+it would see the files hunter checked out as modified, or commit their
+content in place of the pointers. A repo whose default branch uses it (a
+`.gitattributes` in any directory assigning `filter=lfs`, or a macro
+that does, read from the repo's content, not from your config) starts no
+job at all: no hunt, scan, fix, recheck, engage, harvest or PR review,
+and no resume. Its `sync` fails as `uses Git LFS`, naming the file, and
+is held at once, a paused repo's too (its first fix finds it); the
+Repos page shows the hold with what to do. Nothing counts against its
+findings meanwhile, and other repos go on. Once the repo no longer uses
+LFS, restart it there (`restart` on its `sync` hold): hunter checks
+again against a fresh fetch and, if LFS is still there, stops it again;
+otherwise its findings are offered again, a paused repo's included. A
+PR head or another commit a single job works on that uses LFS while the
+default branch does not fails that job before a worker starts, counted
+against that work only.
+
+Not covered: a submodule's own `.gitattributes` is not read. hunter
+makes trees without checking submodules out, so a worker sees an empty
+directory there; a worker that checks one out itself gets LFS pointer
+files. A repo that relies on another filter driver configured in your
+git config is not supported either: hunter's checkout applies your
+filter, the worker's git has none, so those files read as modified to
+the worker.
+
+#### Where clones are
+
+hunter works in the clones it makes, and only there: a repo's clone is
+always `<workRoot>/repos/repo-<id>`, from the work root and the repo's
+id. The repo's stored `path` is not read (an older database may name
+your own checkout there): hunter never looks at another checkout, so it
+never fetches into, configures, cleans or deletes one. When
+`repos/repo-<id>` is not there, the repo's next job clones it, whatever
+its kind (a hunt, a scan, a recheck, a fix, an engage, a harvest, a PR
+review), as for a new repo; the repo's findings and history stay. A
+directory there that is not a clone of the repo stops its jobs with a
+clear error and is left as it is; remove it to let hunter clone afresh.
+`repos/repo-<id>` may be a symlink, to a clone you moved to another
+disk: every job, the cache cap and the sweep work through it, and
+deleting the repo removes the link, not what it leads to, which stays
+yours to delete. A suspended chain whose tree was made from another
+checkout (before this) does not resume: it fails before a worker
+starts, and no git runs in that checkout. hunter tells its trees by
+their `.git` file, without running git in them; one naming its clone by
+a relative path (git's `worktree.useRelativePaths`) works as well.
+
+#### Tools from your home
+
+Your home is private by default. A worker acts on untrusted repository
+content and reaches the network, so whatever it can read can leak:
+`~/.fly/config.yml`, `~/.pulumi/credentials.json`, your shell history,
+mail and chat data under `~/.local/share`. So of your home (`HOME`, and
+your account's home should the daemon's `HOME` name another) a worker
+sees only what is named: the tool caches above (named by hunter),
+`sandbox.extraPaths` (named by you), and each `PATH` directory in your
+home, as that directory only, never its parent: `~/.fly/bin` on `PATH`
+shows `~/.fly/bin`, not `~/.fly`. These are copy-on-write in the repo's
+layer, so `pip install --user`, `uv tool install` or `pipx install` into
+`~/.local/bin` work and stay with the repo. Outside your home a `PATH`
+directory is shown the same way, as that directory only, read-only:
+never its install prefix, which may hold more than tools
+(`/data/cargo/bin` shows no `/data/cargo/credentials.toml`). A symlink
+in a shown directory that leads anywhere else not shown is not
+followed: `npm` in `~/.nvm/versions/node/v22/bin` (or an nvm or Node
+install outside your home) links into `../lib`, and a Homebrew tool in
+`/home/linuxbrew/.linuxbrew/bin` into its `Cellar`, which are not shown
+until you name them.
+
+Name what your tools need in `sandbox.extraPaths`, in your home or
+not, for instance:
+
+```json
+"sandbox": {"extraPaths": ["~/.nvm", "~/.local/share/uv",
+  "~/.local/share/pnpm", "~/.sdkman/candidates", "~/.pyenv",
+  "/home/linuxbrew/.linuxbrew"]}
+```
+
+(uv's managed Pythons, pnpm's store and global packages, SDKMAN's JDKs,
+pyenv's versions, Homebrew; a version manager's `shims` on `PATH` is
+shown alone, its installed versions only once its root is named). Each
+is shown copy-on-write at its own path, outside your home too. At
+startup the daemon warns about each `PATH` entry a worker will not see,
+and about each executable in a shown `PATH` directory that resolves,
+through any number of symlinks, through something a worker will not
+see: it names the first such link or file, as the link before it names
+it, and the directory to add (`… resolves to …, which they do not see;
+add ~/.local/share/tool to sandbox.extraPaths to show it`). A worker
+program (`ompBin`) whose path, a link on its way or its file nothing
+shows (an npm-global omp linking into
+`~/.npm-global/lib/node_modules/omp`) refuses the start, naming the
+first one and the directory to add, rather than being shown alone or by
+widening. Adding what the hint names shows that link or file at the
+path it was named by; should a later link lead somewhere unseen too, the
+next start names that one.
+
+So a worker has none of your credentials: no ssh keys or agent, no
+`gh`/`glab` login, no git credential store, no gpg, and none of your
+kernel keyring's keys: it starts in a new, empty session keyring of its
+own, where the daemon's (under the systemd user service) links your
+user keyring `_uid.<uid>`, and the keyring's system calls (`keyctl`,
+`add_key`, `request_key`) fail with `ENOSYS` in it, so it cannot link
+your user keyring back in either. Tools that need kernel keys, such as
+a Kerberos `KEYRING:` credential cache, do not work in a worker. It
+still reaches the network, and it pushes nothing itself: the daemon
+pushes.
+
+The sandbox's scope is what the worker process can reach itself: its
+mounts, home, environment, sockets, `/run/user`, `/proc`, cgroups, `/tmp`
+and the config the daemon generates for it. What the daemon does on the
+strength of what a worker left (reading, writing or removing a worker's
+files, symlinks included, and running git in the clone a worker commits
+into: its config, hooks, refs) is the confused-deputy class, closed by
+the change to standalone job repositories, not by this sandbox.
+
+omp runs with an agent directory of its own (`~/.omp` in the layer),
+not yours: your `config.yml`, `models.yml`, logins and sessions are not
+there. It runs on omp's defaults: no learned memories or skills, its
+default tools, and omp's default thinking level (high) rather than
+yours (until hunter ships a worker config of its own), which costs more
+tokens than `auto`. Model names must be exact (§ Configuration).
+
+Inside, `HOME` is the layer, `TMPDIR`/`TMP`/`TEMP` are `/tmp`,
+`SSH_AUTH_SOCK` and every `XDG_*` are gone, and
+`GIT_SSH_COMMAND` is `ssh -F /dev/null` (or the layer's own
+`~/.ssh/config`): in the user namespace root's files read as nobody's,
+and ssh refuses a system config it cannot trust.
 

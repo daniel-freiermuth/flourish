@@ -273,6 +273,15 @@ a cgroup where other tests' children run. (A worker can still start its
 own `systemd-run` and leave its cgroup on purpose; keeping it from the
 user's systemd is the worker sandbox's job.)
 
+CI has **no `omp`** installed, your machine probably has. A test that
+needs one scripts it (`FakeBins::script("omp", …)`) before anything
+looks it up, the startup probe (`sandbox::check`) included. Before you
+hand a change over, run the suite once as CI has it:
+`scripts/in-delegated-cgroup.sh scripts/without-omp.sh cargo nextest run
+--profile ci` (from `hunter-rs/`) replaces every `PATH` directory holding
+an `omp` by a directory of links to its other entries, for the command
+only; no namespace, so uid, ownership and cgroups are as outside.
+
 `tests/runner_engage_test.rs` is the worked example: a real git repo, a
 scripted `gh`, a scripted worker, the real `run_engage`, and assertions
 on what was persisted. Start from it.

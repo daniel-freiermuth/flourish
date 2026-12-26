@@ -61,6 +61,14 @@ struct RawConfig {
     network: RawNetwork,
     #[serde(rename = "authGateway")]
     auth_gateway: RawAuthGateway,
+    sandbox: RawSandbox,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawSandbox {
+    #[serde(rename = "extraPaths")]
+    extra_paths: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -334,6 +342,10 @@ pub struct Config {
     /// Used only for a provider whose workers go through the gateway
     /// (`backends::omp_scavenge::gateway`).
     pub auth_gateway: AuthGatewayConfig,
+    /// sandbox.extraPaths — directories of tool data outside the sandbox's
+    /// own cache list a worker sees copy-on-write, as it sees those
+    /// (`crate::sandbox`): absolute, `~` resolved against `HOME` at load.
+    pub sandbox_extra_paths: Vec<PathBuf>,
 
     pub hunt_max_wall_s: i64,
     pub hunt_max_findings: i64,
@@ -363,6 +375,12 @@ pub struct Config {
 }
 
 impl Config {
+    /// hunter's own paths besides the work root, which no worker may see
+    /// ([`private_paths`]).
+    pub fn private_paths(&self) -> Vec<PathBuf> {
+        private_paths(&self.root, &self.db_path)
+    }
+
     /// (`model_hunt` if kind == "hunt" else `model_fix`) or `model_default`
     /// (`types.Config.model_for`).
     pub fn model_for(&self, kind: &str) -> Option<&str> {
@@ -373,6 +391,43 @@ impl Config {
         };
         specific.or(self.model_default.as_deref())
     }
+
+    /// The configured models that look like short names (no digit in the
+    /// id after the provider: `anthropic/opus`), which a sandboxed omp
+    /// resolves without the operator's omp state and so may resolve to an
+    /// older model than the operator's own omp does. Only a hint for a
+    /// startup warning: ids are not validated.
+    pub fn short_model_names(&self) -> Vec<&str> {
+        [
+            &self.model_default,
+            &self.model_smol,
+            &self.model_hunt,
+            &self.model_fix,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|m| {
+            !m.rsplit('/')
+                .next()
+                .is_some_and(|id| id.contains(|c: char| c.is_ascii_digit()))
+        })
+        .collect()
+    }
+}
+
+/// hunter's own paths besides the work root, which no worker may see
+/// (`crate::sandbox`): the project `root`, whose `config.json` holds
+/// tokens, and the database at `db` with its journal files (the file,
+/// not its directory, which may hold anything).
+fn private_paths(root: &Path, db: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![root.to_owned(), db.to_owned()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut journal = db.as_os_str().to_owned();
+        journal.push(suffix);
+        paths.push(PathBuf::from(journal));
+    }
+    paths
 }
 
 impl Config {
@@ -653,10 +708,44 @@ impl Config {
                 }
             }
         };
+        let work_root = resolve(raw.work_root.as_deref().unwrap_or("data"));
+        let db_path = resolve(raw.db_path.as_deref().unwrap_or("data/hunter.db"));
+        let private = private_paths(&root, &db_path);
+        let sandbox_extra_paths = raw
+            .sandbox
+            .extra_paths
+            .iter()
+            .map(|raw_path| {
+                let path = crate::sandbox::expand_home(raw_path).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{}: sandbox.extraPaths entry {raw_path:?} must be an absolute path \
+                         or start with ~/ (with HOME set)",
+                        cfg_path.display()
+                    )
+                })?;
+                if let Some(secret) = crate::sandbox::credential_overlap(&path) {
+                    anyhow::bail!(
+                        "{}: sandbox.extraPaths entry {raw_path:?} overlaps {}, which holds \
+                         credentials no worker may see",
+                        cfg_path.display(),
+                        secret.display()
+                    );
+                }
+                // One merely holding them is shown but for them (an empty
+                // tmpfs over each, `crate::sandbox`).
+                if let Some(why) = crate::sandbox::own_overlap(&path, &work_root, &private) {
+                    anyhow::bail!(
+                        "{}: sandbox.extraPaths entry {raw_path:?} {why}: no worker may see it",
+                        cfg_path.display(),
+                    );
+                }
+                Ok(path)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         Ok(Self {
-            work_root: resolve(raw.work_root.as_deref().unwrap_or("data")),
-            db_path: resolve(raw.db_path.as_deref().unwrap_or("data/hunter.db")),
+            work_root,
+            db_path,
             serve_port: raw.serve.port.unwrap_or(8377),
             serve_host,
             allowed_hosts,
@@ -681,6 +770,7 @@ impl Config {
             provider_hosts: raw.backend.provider_hosts,
             network_gate: raw.network.gate.unwrap_or(true),
             auth_gateway,
+            sandbox_extra_paths,
             hunt_max_wall_s,
             hunt_max_findings: raw.hunt.max_findings.unwrap_or(8),
             hunt_rehunt_days: raw.hunt.rehunt_days.unwrap_or(90),

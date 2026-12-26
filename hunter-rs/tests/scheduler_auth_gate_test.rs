@@ -26,7 +26,7 @@ async fn fixture(label: &str) -> (TempDir, Store, Config) {
     let dir = TempDir::new(label);
     let (path, pool) = support::fresh_pool(&dir, "auth").await;
     let repo = GitRepo::with_branch(&dir, "feature");
-    let clone = dir.path().join("repo-1");
+    let clone = dir.subdir("repos").join("repo-1");
     std::fs::rename(&repo.work, &clone).unwrap();
     // The clone's origin is the repo's URL, as the daemon's own clone's is,
     // and git is pointed from it to the local bare repo, so a fetch never
@@ -56,7 +56,7 @@ async fn fixture(label: &str) -> (TempDir, Store, Config) {
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     let store = Store::connect(&path).await.unwrap();
     (dir, store, cfg)
 }

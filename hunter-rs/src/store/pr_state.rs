@@ -58,6 +58,7 @@ impl PrSyncPass {
     pub(crate) fn begin(admin: &AdminAuthority) -> Option<Self> {
         let store = admin.store();
         store
+            .shared
             .pr_sync
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()?;
@@ -176,7 +177,7 @@ impl PrSyncPass {
 
 impl Drop for PrSyncPass {
     fn drop(&mut self) {
-        self.store.pr_sync.store(false, Ordering::SeqCst);
+        self.store.shared.pr_sync.store(false, Ordering::SeqCst);
     }
 }
 

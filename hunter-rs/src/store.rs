@@ -811,14 +811,30 @@ pub struct Store {
     /// recovered or drop owed work. Shared by clones, which are the same
     /// handle.
     recovery: Recovery,
-    /// Whether a [`PrSyncPass`] is live on this handle: set by its
-    /// `begin`, cleared by its drop. Shared by clones, which are the same
-    /// handle.
-    pr_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What clones of the handle share: whether a [`PrSyncPass`] is live,
+    /// and where the clones are ([`Shared`]).
+    shared: std::sync::Arc<Shared>,
     /// Who may change each repo clone, and which chain trees runners
     /// hold (`crate::clones`). Shared by clones of the handle, so the HTTP
     /// handlers and the scheduler wait for each other.
     clones: Clones,
+}
+
+/// What a [`Store`] handle's clones share.
+#[derive(Debug, Default)]
+pub(crate) struct Shared {
+    /// Whether a [`PrSyncPass`] is live on this handle: set by its
+    /// `begin`, cleared by its drop.
+    pub(crate) pr_sync: std::sync::atomic::AtomicBool,
+    /// Where every repo's clone is: `<work_root>/repos`
+    /// ([`Store::with_work_root`]), else `repos/` beside the database;
+    /// each repo's at [`Store::repo_dir`] by its id ([`Store::clone_dir`]).
+    /// The row's `path` column is never read for it: hunter works only in
+    /// the clones it makes, so another checkout a row may name is never
+    /// looked at.
+    repos_dir: std::sync::OnceLock<PathBuf>,
+    /// `repos/` beside the database, until a work root is named.
+    beside_db: PathBuf,
 }
 
 /// INSERT one event row on `ex` — the pool, or an open transaction when
@@ -1193,7 +1209,7 @@ impl Store {
             .max_connections(4)
             .connect_with(opts)
             .await?;
-        Ok(Self::new(pool, Recovery::default()))
+        Ok(Self::new(pool, Recovery::default(), db_path))
     }
 
     /// Open the live DB read-write. Runs embedded migrations on connect —
@@ -1207,6 +1223,7 @@ impl Store {
         Ok(Self::new(
             Self::open_rw(db_path).await?,
             Recovery::default(),
+            db_path,
         ))
     }
 
@@ -1218,7 +1235,8 @@ impl Store {
     /// second daemon can reconcile this database while they exist.
     pub async fn connect_exclusive(lock: DaemonLock) -> anyhow::Result<(Self, Unreconciled)> {
         let pool = Self::open_rw(lock.db_path()).await?;
-        let store = Self::new(pool, Recovery::exclusive(lock));
+        let db_path = lock.db_path().to_owned();
+        let store = Self::new(pool, Recovery::exclusive(lock), &db_path);
         let token = crate::recovery::take_unreconciled(&store)
             .ok_or_else(|| anyhow::anyhow!("a store just connected has no startup token"))?;
         Ok((store, token))
@@ -1246,13 +1264,53 @@ impl Store {
         Ok(pool)
     }
 
-    fn new(pool: SqlitePool, recovery: Recovery) -> Self {
+    /// A handle whose clones are under `repos/` beside the database (the
+    /// default layout, `data/hunter.db` and `data/repos/`), until
+    /// [`Self::with_work_root`] names the work root.
+    fn new(pool: SqlitePool, recovery: Recovery, db_path: &Path) -> Self {
         Self {
             pool,
             recovery,
-            pr_sync: std::sync::Arc::default(),
+            shared: std::sync::Arc::new(Shared {
+                pr_sync: std::sync::atomic::AtomicBool::new(false),
+                repos_dir: std::sync::OnceLock::new(),
+                beside_db: db_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("repos"),
+            }),
             clones: Clones::default(),
         }
+    }
+
+    /// This handle, and every clone of it (the startup token's included),
+    /// with its clones under `<work_root>/repos`: what the daemon uses,
+    /// the config's work root and database being separate settings. The
+    /// first one named holds.
+    #[must_use]
+    pub fn with_work_root(self, work_root: &Path) -> Self {
+        let _ = self.shared.repos_dir.set(work_root.join("repos"));
+        self
+    }
+
+    /// The one place a repo's clone directory comes from:
+    /// `<work_root>/repos/repo-<id>` ([`Self::repo_dir`]), whatever the
+    /// row's `path` says. The directory may be a symlink (a clone moved to
+    /// another disk); everything works through it.
+    pub fn clone_dir(&self, repo_id: i64) -> PathBuf {
+        let repos_dir = self
+            .shared
+            .repos_dir
+            .get()
+            .unwrap_or(&self.shared.beside_db);
+        Self::repo_dir(repos_dir, repo_id)
+    }
+
+    /// `repo` with its `path` the clone directory ([`Self::clone_dir`]),
+    /// for every reader of a repo.
+    fn with_clone_dir(&self, mut repo: Repo) -> Repo {
+        repo.path = self.clone_dir(repo.id).to_string_lossy().into_owned();
+        repo
     }
 
     /// This handle's clone locks and tree leases.
@@ -1260,17 +1318,18 @@ impl Store {
         &self.clones
     }
 
-    /// Which clone repo `repo_id`'s row names, for
-    /// [`Lane::lock_clone`](crate::clones::Lane::lock_clone). A row flagged deleted still names one: it
+    /// Which clone repo `repo_id` has ([`Self::clone_dir`]), for
+    /// [`Lane::lock_clone`](crate::clones::Lane::lock_clone). A row flagged deleted still has one: it
     /// stays until its clone is removed.
     pub(crate) async fn clone_ref(&self, repo_id: i64) -> Result<CloneRef, CloneLockError> {
-        let path = sqlx::query_scalar!("SELECT path FROM repos WHERE id = ?1", repo_id)
+        // The row must exist; its `path` is not the clone's.
+        sqlx::query_scalar!("SELECT path FROM repos WHERE id = ?1", repo_id)
             .fetch_optional(&self.pool)
             .await?
             .ok_or(CloneLockError::NoRepo(repo_id))?;
         Ok(CloneRef {
             repo_id,
-            dir: PathBuf::from(path),
+            dir: self.clone_dir(repo_id),
         })
     }
 
@@ -2413,6 +2472,7 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await
+        .map(|repos| repos.into_iter().map(|r| self.with_clone_dir(r)).collect())
     }
 
     pub async fn get_repo_by_id(&self, id: i64) -> sqlx::Result<Option<Repo>> {
@@ -2432,6 +2492,7 @@ impl Store {
         )
         .fetch_optional(&self.pool)
         .await
+        .map(|repo| repo.map(|r| self.with_clone_dir(r)))
     }
 
     pub async fn get_repo_by_name(&self, name: &str) -> sqlx::Result<Option<Repo>> {
@@ -2451,6 +2512,7 @@ impl Store {
         )
         .fetch_optional(&self.pool)
         .await
+        .map(|repo| repo.map(|r| self.with_clone_dir(r)))
     }
 
     pub async fn finding_exists(&self, id: i64) -> sqlx::Result<bool> {
@@ -4002,7 +4064,14 @@ impl Store {
         )
         .fetch_one(&self.pool)
         .await
-        .map(ChainStatus::from)
+        .map(|row| {
+            let mut status = ChainStatus::from(row);
+            // The clone is the repo's own directory, not the row's `path`.
+            if let Some(clone) = &mut status.clone {
+                clone.dir = self.clone_dir(clone.repo_id);
+            }
+            status
+        })
     }
 
     /// Every running job and every checkpoint (see [`Self::chain_status`]),
