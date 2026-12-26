@@ -2183,6 +2183,28 @@ fn fresh_outputs(start: &FixStart, round: u32) -> PathBuf {
     out
 }
 
+/// Run the reviewer on `prompt` in `ws`, then remove the omp agent
+/// directory of its run ([`Workspace::agent_dir`]): nothing resumes a
+/// reviewer's session (a round is never run twice), and the directory
+/// holds omp's databases, so it goes now rather than with the chain. As
+/// itself, should a worker have left a symlink there.
+async fn run_reviewer(
+    rounds: &Rounds<'_>,
+    ws: &Workspace,
+    prompt: &str,
+    (cap, wall): (Option<i64>, i64),
+) -> anyhow::Result<RunResult> {
+    let run = rounds
+        .backend
+        .run(ws, prompt, cap, wall, JobClass::Fix, None)
+        .await;
+    let agent = ws.agent_dir();
+    if let Err(e) = crate::sandbox::remove_layer(&agent) {
+        tracing::warn!("removing {}: {e}", agent.display());
+    }
+    run
+}
+
 /// Run review round `label` of the chain (as people are shown it,
 /// [`shown_round`]) in `start`'s tree under `cap` tokens and
 /// `wall` seconds: a fresh session in a directory of its own
@@ -2313,10 +2335,7 @@ async fn review_round(
         session,
         ..start.ws.clone()
     };
-    let run = rounds
-        .backend
-        .run(&ws, &prompt, cap, wall, JobClass::Fix, None)
-        .await;
+    let run = run_reviewer(rounds, &ws, &prompt, (cap, wall)).await;
     // Unread, the tree to put back stays in the record: the retry puts it
     // back and has the round again, its reviewer too.
     let after = after_review(&start.ws, &run).await?;
@@ -3271,6 +3290,7 @@ fn remaining(cap: Option<i64>, spent: &RunResult) -> Result<Option<i64>, &'stati
 /// Add `run`'s spend to the job's.
 fn add_spend(job: &mut RunResult, run: &RunResult) {
     job.tokens_new += run.tokens_new;
+    job.tokens_worked += run.tokens_worked;
     job.calls += run.calls;
     job.usage_delta = match (job.usage_delta, run.usage_delta) {
         (None, None) => None,

@@ -98,7 +98,7 @@ pub struct ResumePlan {
     after_hold: Option<(HoldReason, String)>,
     /// The predecessor finished and was kept only to publish
     /// ([`kept_to_publish`]): a continuation whose own run does no
-    /// metered work leaves its tree as that attempt finished it, so it
+    /// work (`tokens_worked`: no answer) leaves its tree as that attempt finished it, so it
     /// still publishes.
     publish_only: bool,
     /// Continuing costs no model tokens ([`publishes_for_free`]): no
@@ -2172,7 +2172,7 @@ const MAX_CONSECUTIVE_SAME_FAILURE: i64 = 3;
 /// handing omp one exact path, and a cap kill with no transcript has
 /// nothing to hand it.
 ///
-/// A wallclock kill that did metered work and left a transcript is a
+/// A wallclock kill that did work (`tokens_worked`) and left a transcript is a
 /// pause too. Long work legitimately outlives one wall-clock slot: F#4082's
 /// engage (jobs 4952-4954, 2026-09-30) was killed three times at 45 min
 /// mid-remediation, and each fresh restart threw away ~260k tokens of
@@ -2185,14 +2185,17 @@ const MAX_CONSECUTIVE_SAME_FAILURE: i64 = 3;
 /// A worker that exited unsuccessfully on its own -- a provider error
 /// omp's own retries did not absorb, a dead connection after the host
 /// slept, a SIGTERM from outside -- is a pause too, provided this attempt
-/// did metered work (`tokens_new > 0`) and left a transcript. Job 4912
-/// (2026-09-29) lost 105k tokens of test-gap work to one `aborted`
-/// stream across a laptop suspend, and was then not retried for a day.
-/// The work condition is what keeps configuration errors out: in the
-/// whole job history every `model_not_supported` failure and every rate
-/// limit hit before the first answer spent zero tokens, so it stays
-/// `Failed` instead of being resumed into the same wall. A failure that
-/// repeats after doing work is bounded by the resume give-up ceiling.
+/// did work (`tokens_worked > 0`: its conversation answered) and left a
+/// transcript. Job 4912 (2026-09-29) lost 105k tokens of test-gap work to
+/// one `aborted` stream across a laptop suspend, and was then not retried
+/// for a day. The work condition is what keeps configuration errors out:
+/// in the whole job history every `model_not_supported` failure and every
+/// rate limit hit before the first answer had no answer, so it stays
+/// `Failed` instead of being resumed into the same wall. Work, not spend
+/// (`tokens_new`): with `auto` thinking omp pays the smol model's effort
+/// judgment before the first turn, so a run refused at its first turn has
+/// spent tokens without doing anything. A failure that repeats after
+/// doing work is bounded by the resume give-up ceiling.
 ///
 /// `resume-unavailable` and [`AUTH_UNAVAILABLE`] are `Failed` rather than
 /// `Killed` because nothing was spawned — there was no run to kill, the
@@ -2210,13 +2213,13 @@ fn job_state(rr: &RunResult) -> FinishedState {
         Some("cap" | review::STOPPED | AUTH_UNAVAILABLE) if rr.session_file.is_some() => {
             FinishedState::Suspended
         }
-        Some("wallclock") if rr.session_file.is_some() && rr.tokens_new > 0 => {
+        Some("wallclock") if rr.session_file.is_some() && rr.tokens_worked > 0 => {
             FinishedState::Suspended
         }
         Some("resume-unavailable" | AUTH_UNAVAILABLE) => FinishedState::Failed,
         Some(_) => FinishedState::Killed,
         None if rr.exit_code == Some(0) => FinishedState::Done,
-        None if rr.session_file.is_some() && rr.tokens_new > 0 => FinishedState::Suspended,
+        None if rr.session_file.is_some() && rr.tokens_worked > 0 => FinishedState::Suspended,
         None => FinishedState::Failed,
     }
 }
@@ -2308,6 +2311,7 @@ async fn record_job_at(
         .complete(&JobOutcome {
             state,
             tokens_new: rr.tokens_new,
+            tokens_worked: rr.tokens_worked,
             calls: rr.calls,
             exit_code: rr.exit_code.map(i64::from),
             killed_reason: rr.killed_reason.as_deref(),
@@ -3393,7 +3397,7 @@ async fn open_workspace(
         }
         Err(why) => {
             let note = format!("{TREE_NOT_MADE}: {why}");
-            job.fail_unstarted(&note).await?;
+            job.fail_unstarted(&note, None).await?;
             let _ = store
                 .log_event(
                     "error",
@@ -3497,7 +3501,7 @@ async fn lfs_gate(
     match check {
         LfsCheck::Clear => Ok(Ok(job)),
         LfsCheck::Repo(detail) => {
-            job.fail_unstarted(&detail).await?;
+            job.fail_unstarted(&detail, None).await?;
             record_repo_failure(
                 RepoStreak::Job(store, RepoWorkKind::Sync),
                 (repo.id, &repo.name),
@@ -3522,7 +3526,7 @@ async fn lfs_gate(
         .await?)),
         LfsCheck::Job(why) => {
             let note = format!("{TREE_NOT_MADE}: {why}");
-            job.fail_unstarted(&note).await?;
+            job.fail_unstarted(&note, None).await?;
             let _ = store
                 .log_event(
                     "error",
@@ -3554,7 +3558,7 @@ async fn clone_failed(
     failure: SyncFailure,
     summary: CycleSummary,
 ) -> anyhow::Result<CycleSummary> {
-    job.fail_unstarted(&failure.detail).await?;
+    job.fail_unstarted(&failure.detail, None).await?;
     if failure.network
         && let Some(host) = unreachable_now(cfg, &repo.url, backend).await
     {
@@ -6674,9 +6678,10 @@ async fn runner_failed(
     if let Some(host) = unreachable_now(cfg, repo_url, backend).await {
         log_write_failure(
             running
-                .fail_unstarted(&format!(
-                    "offline: {host} unreachable; {RUNNER_ERROR}: {err}"
-                ))
+                .fail_unstarted(
+                    &format!("offline: {host} unreachable; {RUNNER_ERROR}: {err}"),
+                    None,
+                )
                 .await,
             format_args!("job {job}: failing unstarted"),
         );
@@ -6686,7 +6691,7 @@ async fn runner_failed(
     }
     let detail = format!("{RUNNER_ERROR}: {err}");
     log_write_failure(
-        running.fail_unstarted(&detail).await,
+        running.fail_unstarted(&detail, None).await,
         format_args!("job {job}: failing unstarted"),
     );
     let mut summary = CycleSummary::default();
@@ -6820,7 +6825,7 @@ async fn count_unrestored_tree(
     let (fid, job) = (start.finding.id, start.job);
     let note = format!("{}: {why}", review::TREE_NOT_RESTORED);
     log_write_failure(
-        running.fail_unstarted(&note).await,
+        running.fail_unstarted(&note, None).await,
         format_args!("job {job}: failing unstarted"),
     );
     let mut summary = CycleSummary {
@@ -7451,6 +7456,7 @@ fn unrun(plan: &ResumePlan) -> RunResult {
         exit_code: Some(0),
         killed_reason: None,
         tokens_new: 0,
+        tokens_worked: 0,
         calls: 0,
         session_file: Some(plan.session_file.to_string_lossy().into_owned()),
         duration_s: 0.0,
@@ -7594,7 +7600,7 @@ pub async fn run_fix(
     // continues stays the checkpoint, its resume still runs the step it
     // owes, and an outage that keeps refusing grows no chain.
     if let Some(found) = found
-        && reviewed.rr.tokens_new == 0
+        && reviewed.rr.tokens_worked == 0
         && let Some(outage) = reviewed.offline.clone()
     {
         log_write_failure(
@@ -7603,7 +7609,9 @@ pub async fn run_fix(
         );
         let job = running.id();
         log_write_failure(
-            running.fail_unstarted(&outage.to_string()).await,
+            running
+                .fail_unstarted(&outage.to_string(), Some(&reviewed.rr))
+                .await,
             format_args!("job {job}: failing unstarted"),
         );
         release_claim(claim).await;
@@ -8816,7 +8824,7 @@ struct Published {
 /// Push the worker's commits to the PR branch and post its `PR-REPLY.md`.
 /// Only a finished tree is published: the worker's run ended `Done`, or
 /// it continued an attempt kept only to publish ([`kept_to_publish`]) and
-/// did no metered work, which leaves the tree as that attempt finished it
+/// did no work (`tokens_worked`: no answer), which leaves the tree as that attempt finished it
 /// (a retry whose run failed before its first token, a rate limit).
 async fn push_and_reply(
     lane: &mut Lane,
@@ -9763,7 +9771,7 @@ pub async fn run_engage(
         false
     } else {
         // Its tree is still the kept attempt's ([`push_and_reply`]).
-        let publish_only = resume.is_some_and(ResumePlan::publish_only) && rr.tokens_new == 0;
+        let publish_only = resume.is_some_and(ResumePlan::publish_only) && rr.tokens_worked == 0;
         let published = push_and_reply(lane, &start, state, publish_only).await;
         record_engage(
             store,
@@ -10529,7 +10537,7 @@ pub async fn run_harvest(
             let denied = if handoff {
                 log_write_failure(
                     running
-                        .fail_unstarted(&format!("{RUNNER_ERROR}: {e}"))
+                        .fail_unstarted(&format!("{RUNNER_ERROR}: {e}"), None)
                         .await,
                     format_args!("job {job}: failing unstarted"),
                 );
@@ -11082,13 +11090,15 @@ impl std::fmt::Display for Outage {
 
 /// A worker that never got to the work: its run spawned nothing because
 /// it could not get credentials ([`AUTH_UNAVAILABLE`]), or it failed
-/// without doing any metered work while a host its work needs is
+/// without doing any work (`tokens_worked`: no answer) while a host its work needs is
 /// unreachable or workers cannot get credentials ([`Outage::now`]: the
 /// gateway its token was admitted by went down under it). Its failure is
-/// not counted. Its job is closed `failed` as unstarted, which leaves the
-/// checkpoint it was continuing in place, and the cycle ends as
-/// [`Outage::denial`] (`Break`). Any other run is handed back
-/// (`Continue`) for its outcome to be recorded: one that did metered work
+/// not counted. Its job is closed `failed` as unstarted, with what its run
+/// spent all the same (omp's effort judgment before the first turn, say:
+/// the window's spend either way), which leaves the checkpoint it was
+/// continuing in place, and the cycle ends as [`Outage::denial`]
+/// (`Break`). Any other run is handed back
+/// (`Continue`) for its outcome to be recorded: one that did work
 /// failed at the work, and is counted as before.
 async fn held_unstarted(
     store: &Store,
@@ -11102,7 +11112,7 @@ async fn held_unstarted(
         outage
     } else {
         if !matches!(job_state(rr), FinishedState::Failed | FinishedState::Killed)
-            || rr.tokens_new > 0
+            || rr.tokens_worked > 0
         {
             return ControlFlow::Continue(running);
         }
@@ -11114,12 +11124,12 @@ async fn held_unstarted(
     let job = running.id();
     let notes = match &outage {
         Outage::Unreachable(host) => {
-            format!("offline: {host} unreachable; the worker did no metered work")
+            format!("offline: {host} unreachable; the worker did no work")
         }
         Outage::Auth(why) => why.clone(),
     };
     log_write_failure(
-        running.fail_unstarted(&notes).await,
+        running.fail_unstarted(&notes, Some(rr)).await,
         format_args!("job {job}: failing unstarted"),
     );
     ControlFlow::Break(

@@ -74,7 +74,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::domain::{ClosureClass, FindingStatus, JobState};
 use crate::store::{
-    AdminStore, JobInsertError, JobOutcome, JobStart, JobStore, PrSyncPass, Store, VerdictAnchor,
+    AdminStore, JobInsertError, JobOutcome, JobStart, JobStore, OrphanSpend, PrSyncPass, Store,
+    VerdictAnchor,
 };
 use crate::transition::Moved;
 use crate::types::{Finding, Job};
@@ -651,10 +652,17 @@ impl RunningJob {
         })
     }
 
-    /// Record a job whose worker never ran (`Store::fail_unstarted_job`).
-    pub async fn fail_unstarted(mut self, notes: &str) -> sqlx::Result<()> {
+    /// Record a job whose worker never got to its work
+    /// (`Store::fail_unstarted_job`), with the spend of its run, `run`,
+    /// when there was one: a run that spent before an outage stopped it
+    /// (omp's effort judgment, say) is still the window's spend.
+    pub async fn fail_unstarted(
+        mut self,
+        notes: &str,
+        run: Option<&crate::types::RunResult>,
+    ) -> sqlx::Result<()> {
         self.store
-            .fail_unstarted_job(&Owner(()), self.id, notes)
+            .fail_unstarted_job(&Owner(()), self.id, notes, run)
             .await?;
         self.ended = true;
         Ok(())
@@ -906,10 +914,11 @@ async fn settle_jobs(
     for j in jobs {
         let now = crate::util::now_ms();
         let stranded = StrandedJob(j.id);
-        if let Some((session_file, tokens)) = orphan_work(store, work_root, j).await? {
+        let found = orphan_work(store, work_root, j).await?;
+        if let Some((session_file, spent)) = found.as_ref().filter(|(_, s)| s.worked > 0) {
             let note = format!("{label} -- {cause}; transcript kept for the resume");
             if !store
-                .suspend_orphan(&stranded, &session_file, tokens, &note, now)
+                .suspend_orphan(&stranded, session_file, *spent, &note, now)
                 .await?
             {
                 continue;
@@ -918,16 +927,18 @@ async fn settle_jobs(
                 .log_event(
                     "resume",
                     &format!(
-                        "{label} {} job #{} suspended for resume ({tokens} tok of work in {})",
-                        j.kind, j.id, session_file
+                        "{label} {} job #{} suspended for resume ({} tok of work in {})",
+                        j.kind, j.id, spent.worked, session_file
                     ),
                     Some(j.id),
                     j.finding_id,
                 )
                 .await;
         } else {
+            // No work to continue; what it spent, if anything, is recorded.
+            let spent = found.map(|(_, s)| s);
             if !store
-                .orphan_job(&stranded, &format!("{label} -- {cause}"), now)
+                .orphan_job(&stranded, spent, &format!("{label} -- {cause}"), now)
                 .await?
             {
                 continue;
@@ -970,42 +981,52 @@ async fn chain_workspace(store: &Store, work_root: &Path, j: &Job) -> anyhow::Re
     Ok(Workspace::for_chain(work_root, Path::new(""), origin))
 }
 
-/// `(session_file, tokens)` of the work orphaned job `j` did itself,
-/// when it did any.
+/// `(session_file, spent)` of orphaned job `j`'s own run, when it spent
+/// anything: its spend and, of that, its work ([`OrphanSpend`]). It is
+/// suspended for a resume only when it did work: an orphan that only paid
+/// for omp's effort judgment of `auto` thinking had no answer to continue.
 ///
 /// The chain's session directory is shared by every attempt, so the
-/// ledger there also holds what earlier attempts already recorded --
-/// across kinds, when an engage handed its session to a harvest. That is
-/// subtracted, as the harness meters a resume against its base. A fix
-/// job's recorded spend also holds its pre-PR reviewers', whose
-/// transcripts are in the chain's review directories
-/// (`Workspace::review_sessions`), so those are metered too: without them
-/// an orphan whose ancestors paid for reviews would count too little, or
-/// nothing, and be killed instead of kept.
+/// ledger there also holds what other attempts already recorded -- its
+/// ancestors, across kinds when an engage handed its session to a harvest,
+/// and siblings: an attempt closed unstarted or killed leaves the
+/// checkpoint where it was, so its successor resumes the same predecessor.
+/// That is subtracted, as the harness meters a resume against its base,
+/// for the work as for the spend (`Store::chain_spend_besides`; an attempt
+/// from before `jobs.tokens_worked` counts its spend as work, which can
+/// only make the orphan's own work read lower). A fix job's recorded spend also holds
+/// its pre-PR reviewers', whose transcripts are in the chain's review
+/// directories (`Workspace::review_sessions`), so those are metered too:
+/// without them an orphan whose ancestors paid for reviews would count too
+/// little, or nothing, and be killed instead of kept. A reviewer's answers
+/// are the chain's work as its spend is the chain's spend, as a fix job
+/// records them (`review::add_spend` sums both over the fixer's and its
+/// reviewers' runs), so the other attempts' recorded work, which includes
+/// their reviewers', is subtracted from a sum that includes them too.
 ///
-/// A ledger that cannot be metered gives no spend to record a
-/// suspension against, so the job is treated as having kept no work
-/// (killed) rather than suspended at a made-up figure.
+/// A ledger that cannot be metered gives no spend to record, so the job is
+/// treated as having kept no work (killed) rather than suspended at a
+/// made-up figure.
 async fn orphan_work(
     store: &Store,
     work_root: &Path,
     j: &Job,
-) -> anyhow::Result<Option<(String, i64)>> {
+) -> anyhow::Result<Option<(String, OrphanSpend)>> {
     use crate::backends::omp_scavenge::harness::ledger_dir_usage;
     let ws = chain_workspace(store, work_root, j).await?;
     let metered = ledger_dir_usage(&ws.session).and_then(|own| {
-        let Some((file, tokens, _)) = own else {
+        let Some((file, mut spend)) = own else {
             return Ok(None);
         };
-        let mut reviews: i64 = 0;
         for dir in ws.review_sessions() {
-            if let Some((_, t, _)) = ledger_dir_usage(&dir)? {
-                reviews += t;
+            if let Some((_, review)) = ledger_dir_usage(&dir)? {
+                spend.tokens += review.tokens;
+                spend.worked += review.worked;
             }
         }
-        Ok(Some((file, tokens + reviews)))
+        Ok(Some((file, spend)))
     });
-    let (file, tokens) = match metered {
+    let (file, spend) = match metered {
         Ok(Some(found)) => found,
         Ok(None) => return Ok(None),
         Err(e) => {
@@ -1013,8 +1034,12 @@ async fn orphan_work(
             return Ok(None);
         }
     };
-    let own = tokens - store.ancestor_tokens(j.id).await?;
-    if own <= 0 {
+    let base = store.chain_spend_besides(j.id).await?;
+    let own = OrphanSpend {
+        tokens: spend.tokens - base.tokens,
+        worked: (spend.worked - base.worked).max(0),
+    };
+    if own.tokens <= 0 {
         return Ok(None);
     }
     Ok(Some((file.to_string_lossy().into_owned(), own)))
@@ -1135,10 +1160,13 @@ mod tests {
         assert_eq!(read.len(), 2);
         let ids = (with_work.id(), without.id());
         with_work
-            .fail_unstarted("ended by its owner")
+            .fail_unstarted("ended by its owner", None)
             .await
             .unwrap();
-        without.fail_unstarted("ended by its owner").await.unwrap();
+        without
+            .fail_unstarted("ended by its owner", None)
+            .await
+            .unwrap();
 
         let settled = settle_jobs(store, &work_root, &read, Orphaned::Abandoned)
             .await

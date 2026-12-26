@@ -1,0 +1,261 @@
+# The omp settings every hunter worker runs with. Compiled into the
+# daemon (harness.rs, WORKER_CONFIG) and handed to each worker as
+# `--config`: an overlay above the agent directory's config.yml and the
+# repo's `.omp/config.yml`, read-only in the sandbox. The daemon adds per
+# run (harness::worker_config) every bundled agent's model, thinking
+# level, advisor and prewalk, under `task` at the end of this file, and
+# `modelRoles`:
+# every role omp knows, pinned to hunter's models (config.json `models`,
+# exact ids).
+#
+# A setting omp binds to an environment variable takes the variable over
+# this file, and omp fills unset variables from `.env` files: the daemon
+# pins each such variable to the value set here (harness::SETTING_ENV_PINS;
+# sandbox_test checks every setting here against omp's list).
+#
+# What a repo's `.omp/config.yml` may still change: whatever shapes the
+# work (its tools' behavior, its rules and interceptors, its guards).
+# Pinned here is what it could otherwise use against hunter: another
+# model or more cost (below), any setting that would stop a headless
+# worker from working at all -- a gate that waits for an answer nobody
+# gives in `-p`, a tool every job needs turned off -- and any that would
+# make an unattended run wait for what does not come in time (a usage
+# limit's reset hours away, a stream that went silent): a worker holds
+# the daemon's one job lane until its wall clock ends it, where without
+# the wait it fails at once and the budget gate decides what runs next.
+# A setting a new omp adds goes by the same rule.
+#
+# Every value here is the default of the omp in use (19.8.4), there so
+# a repo's config cannot change it, unless its line says `# not omp's
+# default:` and why: sandbox_test compares them with the installed
+# omp's defaults (`omp config list`), so a pin an omp release leaves
+# behind is found. `null` is always omp's default: it hides every lower
+# layer's value, and omp then uses its own.
+#
+# Measured against omp 18.12.3 with a stub provider: a worker with these
+# settings sends the operator's request controls (thinking `auto`: a
+# reasoning-effort judgment before the turn) and the same tools as an
+# empty home (read, bash, edit, eval, glob, grep, task, wait, todo,
+# web_search, write); the operator's own settings added `learn` and
+# `manage_skill` and memory, an empty home thinks at `high` throughout.
+
+# The operator works at `auto`, where a cheap judgment picks the effort
+# per turn.
+defaultThinkingLevel: auto  # not omp's default: `high`, dearer
+# Every run gets its own session directory (harness.rs); never continue
+# whatever session omp last had for a cwd.
+autoResume: false
+# Nothing a worker learns outlives its job: no lesson capture, no
+# memory backend, no skills (neither the home layer's nor the repo's).
+autolearn:
+  enabled: false
+memory:
+  backend: "off"
+skills:
+  enabled: false  # not omp's default: nothing outlives the job
+# No tool-issue reports into a home nobody reads.
+dev:
+  autoqa: false  # not omp's default: no reports nobody reads
+
+# A worker has no one to answer an approval: omp fails a call that
+# needs one ("requires approval but no interactive UI available"), so a
+# repo that commits approvals for its own interactive use (an approval
+# mode below `yolo`, a per-tool `prompt` or `deny`, bash approval rules,
+# a restricted folder) would leave its workers unable to run a test,
+# commit or delegate. Every gate open, as omp's default `yolo` is, and
+# none of the repo's policies (`null` and `[]` hide them, measured with
+# omp 19.8.4): the sandbox is what confines a worker, not approvals.
+# And the bash tool on, without which nothing is built, tested or
+# committed, and without omp's git guard (off by default): in a
+# repository's own checkout, which is what a worker's job repository
+# is, it refuses starting a merge, rebase, pull or cherry-pick, `commit
+# --amend`, switching branches, `reset` to another commit, `stash` and
+# `clean`, so a worker could not merge its base into its branch.
+# And the shell omp runs bash in, its own: a repo's `shellPath` naming
+# one the sandbox does not have (a Homebrew or Nix path, one in its
+# authors' homes) makes omp refuse to start (`Custom shell path not
+# found`), before any call (measured with omp 19.8.4). And how tools are
+# shown to the model, omp's choice for hunter's model: a repo's
+# `tools.format` names a text dialect for the model its authors use
+# (`glm`, `qwen3`, `xml`), which then replaces native tool calls for
+# hunter's model too.
+shellPath: null
+tools:
+  approvalMode: yolo
+  approval: null
+  restrictedFolders: []
+  format: auto
+bash:
+  enabled: true
+  patterns: []
+  gitGuard: false
+
+# No model but hunter's (the roles and agents added per run): every
+# other setting of omp's that picks a model is pinned to off or to its
+# default, so a repo's .omp/config.yml cannot name one. `null` hides
+# a lower layer's value -- a record's whole, measured: `{}` would merge
+# with the repo's entries, `null` leaves none -- and `[]` replaces an
+# array.
+prewalk:
+  enabled: false
+  auto: "off"
+retry:
+  # Falling back to another model when one fails.
+  modelFallback: false  # not omp's default: no other model
+  fallbackChains: null
+  # Cost: retries of a failed call (omp's default), and no switching to
+  # another account or model ahead of a usage limit.
+  maxRetries: 10
+  usageAwareFallback: false
+  # No waiting out a usage limit, an unattended run's: a wait longer than
+  # `maxDelayMs` (omp's 5 minutes; `0` would lift it) fails the call at
+  # once rather than sleeping until the limit resets, unless
+  # `waitForUsageReset` asks for the sleep (measured with omp 19.8.4: a
+  # repo's `true` slept past the wall clock on a limit hours away).
+  maxDelayMs: 300000
+  waitForUsageReset: false
+# The models the session may use: all (a repo's list could leave out
+# hunter's), from every provider (a repo's `disabledProviders` could
+# disable hunter's, and every worker would fail before its first call),
+# and no presets to switch to, nor one chosen (omp 19.8.4).
+enabledModels: []
+disabledProviders: []
+modelPresets: null
+modelPreset: null
+# Single-purpose models of tools and of the memory backends (off), and
+# the edit mode, omp's (`sloppy`), not `magic`, where another model
+# writes each edit.
+edit:
+  mode: sloppy
+  magic:
+    model: null
+find:
+  verifyModel: null
+spotlight:
+  model: null
+  # Tool output shaped by the Stencil Spotlight service.
+  experiment:
+    enabled: false
+sharpshooter:
+  model: null
+mnemopi:
+  llmModel: null
+
+# Cost: what a request is billed at, how much it may think and carry,
+# and how many requests a run makes, each at omp's default (its
+# standard price) unless said otherwise, so a repo's config cannot
+# raise it. Settings whose other values only lower cost (a lower effort
+# cap, fewer concurrent requests) or that act only in an interactive
+# terminal (recap, completion probes) stay the repo's.
+#
+# Standard processing: no priority/fast tier on any provider, for
+# subagents (`none`, not omp's `inherit`, which follows the main
+# agent's live tier) and the advisor too, nor per agent.
+tier:
+  anthropic: none
+  openai: none
+  google: none
+  devin: none
+  advisor: none
+  subagent: none  # not omp's default: `inherit` follows live tiers
+providers:
+  anthropic:
+    # A refused request retried on Claude Opus server-side.
+    serverSideFallback: false
+    slowMode: "off"
+    # Renewing a Claude session's long-lived prompt cache while it is in
+    # use, as omp does by default (19.8.4).
+    cacheKeepalive: true
+  fireworksTier: standard
+  openrouterVariant: default
+  # The highest effort `auto` may pick: one below the top, so only an
+  # explicit `ultrathink` bills `max`.
+  autoThinkingMaxEffort: xhigh
+  # Prompt caching as omp tunes it: `none` would bill every turn's
+  # whole context uncached, `long` the dearer long-lived cache writes.
+  cacheRetention: auto
+  cacheWarming: idle
+  cacheWarmingStrategy: auto
+  cacheWarmingCompactPercent: 60
+  cacheWarmingCompactTokens: 150000
+  # The stream watchdogs at omp's own limits (`-1`: 15 minutes for the
+  # first event and between events): `0` or a longer one would let a
+  # stream that went silent hold the run longer, up to its wall clock.
+  streamFirstEventTimeoutSeconds: -1
+  streamIdleTimeoutSeconds: -1
+# No premium-priced large context windows, no switch to a larger-context
+# model on overflow.
+extendedContext: false
+contextPromotion:
+  enabled: false
+# Context kept small: compaction on, at omp's thresholds, done locally
+# or by the model's own provider (no `remoteEndpoint`), and no system
+# prompt rendered as images (which loses its prompt caching). Its
+# methods in omp's order (19.8.4): `spotlight` needs the Stencil
+# service, which is off (`spotlight.experiment`) and has no login in the
+# sandbox, so it is skipped; `smolscan`, tried when `shake` frees too
+# little, asks the `smol` role (hunter's `models.smol`) which turns to
+# keep.
+compaction:
+  enabled: true
+  thresholdPercent: -1
+  thresholdTokens: -1
+  reserveTokens: null
+  keepRecentTokens: 20000
+  summaryMaxTokens: null
+  remoteEndpoint: null
+  methodOrder: ["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"]
+  modelThresholdsEnabled: true
+  modelThresholds: null
+snapcompact:
+  systemPrompt: none
+# Thinking budgets of the effort levels.
+thinkingBudgets:
+  minimal: 1024
+  low: 2048
+  medium: 8192
+  high: 16384
+  xhigh: 32768
+  max: 32768
+# No second model reviewing every turn.
+advisor:
+  enabled: false
+# The stream loop guard that stops a model repeating itself.
+model:
+  loopGuard:
+    enabled: true
+# hunter's run has hunter's budget (its token cap), not the repo's.
+session:
+  maxCost: null
+  warnCost: null
+
+# Subagents: no other model (above) and no more of them, deeper, longer
+# or thinking harder than omp's defaults allow.
+task:
+  # Switching an agent to another model mid-run.
+  prewalk: false
+  agentPrewalkAuto: null
+  # A model named per `task` call.
+  perCallModel: "off"
+  perCallModelAllow: []
+  agentServiceTierOverrides: null
+  # Per-agent prompt cache retention (omp 19.8.4), as `cacheRetention`.
+  agentCacheRetentionOverrides: null
+  agentCompactionThresholdOverrides: null
+  # An agent tied to OAuth accounts: a worker has none, only its
+  # `models.yml` key, and omp refuses a pooled agent such a key, so
+  # every subagent of that name would fail (measured with omp 19.8.4).
+  agentAccountPools: null
+  enableEffort: false
+  maxConcurrency: 32
+  maxRecursionDepth: 1
+  softRequestBudget: 200
+  agentSoftRequestBudget: null
+  autoParallel: "off"
+  eager: default
+  # Last in this file: per run (harness::worker_config), each bundled
+  # agent's model and thinking level (`agentModelOverrides`), advisor
+  # and prewalk (`agentAdvisor`, `agentPrewalk`, both `off`), tried
+  # before the agent's own frontmatter, so a repo's agent of the same
+  # name (`.omp/agents/task.md`, which replaces the bundled one) runs
+  # as hunter's, not as its frontmatter says.

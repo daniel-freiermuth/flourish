@@ -555,6 +555,41 @@ async fn zero_progress_handoffs_do_not_exhaust_the_useful_work_retry_limit() {
     );
 }
 
+/// A resumed link that only spent on omp's effort judgment before its
+/// provider refused the first turn (`tokens_worked = 0`, `tokens_new >
+/// 0`) was no try at the work and consumes no retry; one that answered
+/// before it failed was, and does. Rows from before `tokens_worked` was
+/// recorded (NULL) answer by their spend, as they always did.
+#[tokio::test]
+async fn a_resume_that_only_judged_is_not_an_attempt_and_one_that_answered_is() {
+    let (dir, path, pool) = fresh_db().await;
+    seed_repo(&pool, &dir).await;
+    seed_history(&pool).await;
+    let session = seed_session(&dir);
+    let newest = seed_chain(&pool, &session, &[120_000, 900, 3_000, 900, 110_000]).await;
+    // Not cap kills: failures. The first only judged, the second
+    // answered, the third predates the column and spent.
+    for (id, worked) in [
+        (newest - 3, Some(0)),
+        (newest - 2, Some(2_000)),
+        (newest - 1, None),
+    ] {
+        sqlx::query("UPDATE jobs SET killed_reason = NULL, tokens_worked = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(worked)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let store = rw_store(&path).await;
+    let stats = store.resume_chain_stats(newest, None).await.unwrap();
+    assert_eq!(
+        stats.attempts, 4,
+        "the first, the one that answered, the pre-column one with spend, the cap kill"
+    );
+    assert_eq!(stats.total, 120_000 + 900 + 3_000 + 900 + 110_000);
+}
+
 /// Cap kills re-suspend on their own, so they count as attempts even when
 /// they recorded no spend: otherwise nothing would ever end such a chain.
 #[tokio::test]
@@ -1302,6 +1337,7 @@ async fn resume_unavailable_fails_the_attempt_and_gives_up_the_checkpoint() {
         exit_code: None,
         killed_reason: Some("resume-unavailable".to_owned()),
         tokens_new: 0,
+        tokens_worked: 0,
         calls: 0,
         session_file: None,
         duration_s: 0.0,
@@ -1428,6 +1464,7 @@ impl Backend for RecordingBackend {
             exit_code: Some(0),
             killed_reason: None,
             tokens_new: 30_000,
+            tokens_worked: 30_000,
             calls: 4,
             session_file: Some(resume_from.map_or_default(|p| p.to_string_lossy().into_owned())),
             duration_s: 1.0,
@@ -1888,6 +1925,7 @@ fn suspended_at_cap(session: &Path) -> RunResult {
         exit_code: None,
         killed_reason: Some("cap".to_owned()),
         tokens_new: 30_000,
+        tokens_worked: 30_000,
         calls: 3,
         session_file: Some(session.to_string_lossy().into_owned()),
         duration_s: 1.0,
@@ -2468,47 +2506,62 @@ async fn a_no_commit_hunt_whose_watermark_cannot_be_written_fails() {
     assert!(err.to_string().contains("injected write failure"), "{err}");
 }
 
-/// Sparse history dominated by failed handoffs is no cost allowance.
+/// Sparse history dominated by failed handoffs is no cost allowance:
+/// neither failed runs that recorded 0, nor ones refused before their
+/// first answer that recorded only omp's effort judgment (900 spent,
+/// nothing worked). Counted at their spend, those would make 900 the
+/// kind's typical cost, and the give-up ceiling's cost arm would drop
+/// this healthy 230,000-token chain.
 #[tokio::test]
 async fn resume_with_a_zero_cost_estimate_uses_the_attempt_limit_not_a_zero_cost_limit() {
-    let (dir, path, pool) = fresh_db().await;
-    seed_repo(&pool, &dir).await;
-    let session = seed_session(&dir);
-    let newest = seed_chain(&pool, &session, &[120_000, 110_000]).await;
-    for id in [12, 13, 14] {
-        sqlx::query("INSERT INTO jobs (id, kind, repo_id, state, tokens_new, started_at, finished_at) VALUES (?1, 'hunt', 1, 'failed', 0, 1000, 2000)")
+    for (spent, worked) in [(0, None), (900, Some(0))] {
+        let (dir, path, pool) = fresh_db().await;
+        seed_repo(&pool, &dir).await;
+        let session = seed_session(&dir);
+        let newest = seed_chain(&pool, &session, &[120_000, 110_000]).await;
+        for id in [12, 13, 14] {
+            sqlx::query(
+                "INSERT INTO jobs (id, kind, repo_id, state, tokens_new, tokens_worked, \
+                                   started_at, finished_at) \
+                 VALUES (?1, 'hunt', 1, 'failed', ?2, ?3, 1000, 2000)",
+            )
             .bind(id)
+            .bind(spent)
+            .bind(worked)
             .execute(&pool)
             .await
             .unwrap();
-    }
-    sqlx::query("UPDATE jobs SET finished_at = ?1")
-        .bind(hunter::util::now_ms())
-        .execute(&pool)
-        .await
-        .unwrap();
-    let store = rw_store(&path).await;
-    assert_eq!(
-        hunter::scheduler::anticipated_tokens(
-            &store,
+        }
+        sqlx::query("UPDATE jobs SET finished_at = ?1")
+            .bind(hunter::util::now_ms())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let store = rw_store(&path).await;
+        assert_eq!(
+            hunter::scheduler::anticipated_tokens(
+                &store,
+                &support::test_config(dir.path()),
+                1,
+                JobKind::Repo(RepoJobKind::Hunt)
+            )
+            .await
+            .unwrap(),
+            0,
+            "failed runs recording {spent} tokens"
+        );
+        let picked = pick_next(
+            &support::scope(&store),
             &support::test_config(dir.path()),
-            1,
-            JobKind::Repo(RepoJobKind::Hunt)
+            None,
         )
         .await
-        .unwrap(),
-        0
-    );
-    let picked = pick_next(
-        &support::scope(&store),
-        &support::test_config(dir.path()),
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(
-        matches!(picked, Some(Candidate::Resume { plan, .. }) if plan.predecessor_id() == newest)
-    );
+        .unwrap();
+        assert!(
+            matches!(&picked, Some(Candidate::Resume { plan, .. }) if plan.predecessor_id() == newest),
+            "failed runs recording {spent} tokens: {picked:?}"
+        );
+    }
 }
 
 // -- a given-up chain is a failed attempt ------------------------------------
