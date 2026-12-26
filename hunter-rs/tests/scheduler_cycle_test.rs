@@ -16,10 +16,10 @@ use hunter::store::Store;
 use hunter::util::now_ms;
 use support::{GitRepo, ScriptedBackend, TempDir};
 
-/// A writable store on an empty schema, and a config whose disk gate
-/// cannot deny (a real statvfs of the test machine's disk would make the
-/// outcome depend on its free space).
-async fn fixture(label: &str) -> (TempDir, Store, Config) {
+/// A writable store on an empty schema (its database at the returned
+/// path), and a config whose disk gate cannot deny (a real statvfs of the
+/// test machine's disk would make the outcome depend on its free space).
+async fn fixture(label: &str) -> (TempDir, std::path::PathBuf, Store, Config) {
     let dir = TempDir::new(label);
     let (path, pool) = support::fresh_pool(&dir, "cycle").await;
     sqlx::query(
@@ -35,14 +35,14 @@ async fn fixture(label: &str) -> (TempDir, Store, Config) {
     cfg.work_root = dir.subdir("work_root");
     cfg.min_free_disk_bytes = 0;
     let store = Store::connect(&path).await.unwrap();
-    (dir, store, cfg)
+    (dir, path, store, cfg)
 }
 
 #[tokio::test]
 async fn a_cycle_with_no_work_is_idle_and_logs_it() {
-    let (_dir, store, cfg) = fixture("cycle-idle").await;
+    let (_dir, _, store, cfg) = fixture("cycle-idle").await;
 
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &NullBackend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &NullBackend).await;
 
     assert_eq!(summary.kind, None);
     assert_eq!(summary.job_id, None);
@@ -59,21 +59,23 @@ async fn a_cycle_with_no_work_is_idle_and_logs_it() {
     assert_eq!(event.message, "idle: nothing to do");
 }
 
-/// An unknown `force_repo` fails `pick_next`; the cycle turns that into
-/// an error summary and a "cycle crashed" event rather than an `Err`.
+/// A store error fails `pick_next` (here its findings table is gone); the
+/// cycle turns that into an error summary and a "cycle crashed" event
+/// rather than an `Err`.
 #[tokio::test]
 async fn a_crashing_cycle_returns_the_error_and_logs_it() {
-    let (_dir, store, cfg) = fixture("cycle-crash").await;
+    let (_dir, path, store, cfg) = fixture("cycle-crash").await;
+    let pool = support::open_pool(&path).await;
+    sqlx::raw_sql("DROP TABLE findings")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
 
-    let summary = run_cycle(
-        &mut support::jobs(&store),
-        &cfg,
-        &NullBackend,
-        Some("nosuch"),
-    )
-    .await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &NullBackend).await;
 
-    assert_eq!(summary.error.as_deref(), Some(r#"unknown repo "nosuch""#));
+    let error = summary.error.as_deref().unwrap_or_default();
+    assert!(error.contains("no such table: findings"), "{summary:?}");
     assert_eq!(summary.kind, None);
     assert_eq!(summary.idle, None);
     let events = store.recent_events(10).await.unwrap();
@@ -82,7 +84,8 @@ async fn a_crashing_cycle_returns_the_error_and_logs_it() {
         .find(|e| e.kind == "error")
         .expect("error event");
     assert!(
-        crash.message.starts_with("cycle crashed: ") && crash.message.contains("nosuch"),
+        crash.message.starts_with("cycle crashed: ")
+            && crash.message.contains("no such table: findings"),
         "{}",
         crash.message
     );
@@ -98,11 +101,11 @@ async fn a_crashing_cycle_returns_the_error_and_logs_it() {
 /// empty cycle.
 #[tokio::test]
 async fn a_cycle_started_inside_a_lane_returns_the_refusal() {
-    let (_dir, store, cfg) = fixture("cycle-nested").await;
+    let (_dir, _, store, cfg) = fixture("cycle-nested").await;
     let mut jobs = support::jobs(&store);
 
     let summary = store
-        .lane(async |_| run_cycle(&mut jobs, &cfg, &NullBackend, None).await)
+        .lane(async |_| run_cycle(&mut jobs, &cfg, &NullBackend).await)
         .await
         .unwrap();
 
@@ -164,13 +167,7 @@ async fn a_cycle_settles_the_jobs_its_runner_abandoned_and_no_others() {
     )
     .await;
 
-    let summary = run_cycle(
-        &mut support::jobs(&store),
-        &cfg,
-        &ScriptedBackend::noop(),
-        None,
-    )
-    .await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &ScriptedBackend::noop()).await;
 
     assert!(summary.error.is_some(), "the prompt failed: {summary:?}");
     let jobs = store.list_jobs(10).await.unwrap();
@@ -212,7 +209,7 @@ async fn a_failed_settle_is_the_cycles_error_and_is_retried_before_the_next() {
     let mut authority = support::jobs(&store);
     let backend = ScriptedBackend::noop();
 
-    let failed = run_cycle(&mut authority, &cfg, &backend, None).await;
+    let failed = run_cycle(&mut authority, &cfg, &backend).await;
 
     let error = failed.error.as_deref().unwrap_or_default();
     assert!(
@@ -236,7 +233,7 @@ async fn a_failed_settle_is_the_cycles_error_and_is_retried_before_the_next() {
         .expect("still running")
         .id;
 
-    let still_failing = run_cycle(&mut authority, &cfg, &backend, None).await;
+    let still_failing = run_cycle(&mut authority, &cfg, &backend).await;
 
     let error = still_failing.error.as_deref().unwrap_or_default();
     assert!(
@@ -252,7 +249,7 @@ async fn a_failed_settle_is_the_cycles_error_and_is_retried_before_the_next() {
         .await
         .unwrap();
     pool.close().await;
-    run_cycle(&mut authority, &cfg, &backend, None).await;
+    run_cycle(&mut authority, &cfg, &backend).await;
 
     let jobs = store.list_jobs(10).await.unwrap();
     let first = &jobs.iter().find(|j| j.job.id == abandoned).unwrap().job;

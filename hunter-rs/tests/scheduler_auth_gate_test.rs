@@ -122,7 +122,7 @@ async fn a_cycle_is_held_while_the_auth_gateway_is_down() {
     };
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_held(&store, &summary, before).await;
     assert!(
@@ -137,7 +137,7 @@ async fn a_cycle_is_held_while_the_auth_gateway_is_down() {
     assert!(store.list_jobs(100).await.unwrap().is_empty(), "no job row");
     assert!(!ran.exists(), "no worker ran");
     assert!(
-        pick_next(&support::scope(&store), &cfg, None)
+        pick_next(&support::scope(&store), &cfg)
             .await
             .unwrap()
             .is_some(),
@@ -206,7 +206,7 @@ async fn a_cycle_is_held_while_another_process_holds_the_gateway_port() {
     };
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_held(&store, &summary, before).await;
     assert_eq!(summary.denied.as_deref(), Some(taken_reason.as_str()));
@@ -235,7 +235,7 @@ async fn a_run_refused_its_credentials_is_held_not_counted() {
     });
 
     let before = hunter::util::now_ms();
-    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+    let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
     assert_held(&store, &summary, before).await;
     assert_eq!(summary.denied.as_deref(), Some(why));
@@ -255,7 +255,7 @@ async fn a_run_refused_its_credentials_is_held_not_counted() {
         .streak;
     assert_eq!(streak, 0, "not the work's failure");
     assert!(
-        pick_next(&support::scope(&store), &cfg, None)
+        pick_next(&support::scope(&store), &cfg)
             .await
             .unwrap()
             .is_some(),
@@ -277,7 +277,7 @@ async fn the_overdrive_wrapper_holds_work_while_workers_get_no_credentials() {
         );
 
         let before = hunter::util::now_ms();
-        let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend, None).await;
+        let summary = run_cycle(&mut support::jobs(&store), &cfg, &backend).await;
 
         assert_held(&store, &summary, before).await;
         assert!(
