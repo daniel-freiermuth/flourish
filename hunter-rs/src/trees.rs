@@ -37,7 +37,14 @@ const OWNER: u32 = 0o700;
 /// leading to it, and the first such error is returned; the rest goes all
 /// the same.
 pub fn remove(path: &Path) -> io::Result<()> {
-    walk(path, true, |at, name, is_dir| {
+    remove_at(AT_FDCWD, path.as_os_str())
+}
+
+/// [`remove`] of the entry `name` in the directory `at`: reached through
+/// `at`, so no symlink on the way to it is followed either (a worker's
+/// file in a tree opened beneath its root, `crate::worker_files`).
+pub fn remove_at(at: BorrowedFd<'_>, name: &std::ffi::OsStr) -> io::Result<()> {
+    walk((at, name), true, |at, name, is_dir| {
         let flag = if is_dir {
             UnlinkatFlags::RemoveDir
         } else {
@@ -56,7 +63,7 @@ pub fn allocated_bytes(roots: impl Iterator<Item = PathBuf>) -> u64 {
     let mut counted = std::collections::HashSet::new();
     let mut total = 0;
     for root in roots {
-        let walked = walk(&root, false, |at, name, is_dir| {
+        let walked = walk((AT_FDCWD, root.as_os_str()), false, |at, name, is_dir| {
             let stat = lstat_at(at, name)?;
             if is_dir || counted.insert(id(&stat)) {
                 total += u64::try_from(stat.st_blocks).unwrap_or(0) * 512;
@@ -112,7 +119,8 @@ fn hoist(
     Ok(free)
 }
 
-/// Call `visit` for `root` and everything under it: with the open directory
+/// Call `visit` for `root` (an entry of a directory, its name there; a
+/// path from the working directory) and everything under it: with the open directory
 /// an entry is in, its name there, and whether it is a directory itself,
 /// which is visited after everything in it. A failure on one entry does not
 /// keep the walk from the others; the first is returned. A `root` that is
@@ -120,19 +128,19 @@ fn hoist(
 /// what is nested below [`DEEPEST`] is moved up into `root` and visited
 /// there.
 fn walk(
-    root: &Path,
+    (at, root): (BorrowedFd<'_>, &std::ffi::OsStr),
     flatten: bool,
     mut visit: impl FnMut(BorrowedFd<'_>, &CStr, bool) -> io::Result<()>,
 ) -> io::Result<()> {
-    let name = c_name(root)?;
-    match lstat_at(AT_FDCWD, &name) {
+    let name = c_name(Path::new(root))?;
+    match lstat_at(at, &name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
-        Ok(stat) if !is_dir(&stat) => return visit(AT_FDCWD, &name, false),
+        Ok(stat) if !is_dir(&stat) => return visit(at, &name, false),
         Ok(_) => {}
     }
     let mut failed = None;
-    let mut dir = enter(AT_FDCWD, &name)?;
+    let mut dir = enter(at, &name)?;
     let (top, mut hoisted) = (dir.try_clone()?, 0);
     let mut levels = vec![Level {
         name,
@@ -174,13 +182,13 @@ fn walk(
             if id(&fstat(&up)?) != parent {
                 return Err(io::Error::other(format!(
                     "{} was changed while it was walked",
-                    root.display()
+                    Path::new(root).display()
                 )));
             }
             dir = up;
             visit(dir.as_fd(), &done.name, true)
         } else {
-            visit(AT_FDCWD, &done.name, true)
+            visit(at, &done.name, true)
         };
         if let Err(e) = visited {
             failed.get_or_insert(e);
@@ -251,7 +259,23 @@ const DIRECTORY: OFlag = OFlag::O_PATH
 /// worker any mode.
 fn enter(at: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
     let dir = openat(at, name, DIRECTORY, Mode::empty())?;
-    let mode = fstat(&dir)?.st_mode & 0o7777;
+    reclaim(&dir)?;
+    Ok(dir)
+}
+
+/// [`reclaim_dir`] of the entry `name` in `at` and, if it is a directory,
+/// of every directory under it, each reached by descriptor and never
+/// through a symlink (a symlink or a file there is left as it is). Errors
+/// as [`remove`]'s: one directory that fails does not keep the walk from
+/// the others.
+pub fn reclaim_all(at: BorrowedFd<'_>, name: &std::ffi::OsStr) -> io::Result<()> {
+    walk((at, name), false, |_, _, _| Ok(()))
+}
+
+/// [`reclaim_dir`] of the directory `dir` is open as, whatever its name is
+/// now (`O_PATH` included: a directory of mode 000 opens no other way).
+pub fn reclaim(dir: &OwnedFd) -> io::Result<()> {
+    let mode = fstat(dir)?.st_mode & 0o7777;
     if mode & OWNER != OWNER {
         // By the descriptor, so it is this very directory whatever its name
         // is now; `fchmod` takes no `O_PATH` one.
@@ -260,7 +284,7 @@ fn enter(at: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
             std::fs::Permissions::from_mode(mode | OWNER),
         )?;
     }
-    Ok(dir)
+    Ok(())
 }
 
 fn lstat_at(at: BorrowedFd<'_>, name: &CStr) -> io::Result<FileStat> {

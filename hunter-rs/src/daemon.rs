@@ -645,9 +645,9 @@ pub async fn supervise_duty<F, Fut>(
     }
 }
 
-/// Turn off automatic maintenance in every clone of the daemon's own on
-/// disk (`workspace::quiet_clones`). Startup only, before the first job;
-/// best effort, since a fetch runs with it off regardless.
+/// Put the git directory of every clone of the daemon's own on disk back
+/// to what hunter makes it (`workspace::quiet_clones`). Startup only,
+/// before the first job; best effort per clone.
 async fn quiet_clones(store: &Store) {
     let quieted = store
         .lane(async |lane| crate::workspace::quiet_clones(lane).await)
@@ -655,7 +655,7 @@ async fn quiet_clones(store: &Store) {
         .map_err(anyhow::Error::from)
         .and_then(|r| r.map_err(anyhow::Error::from));
     if let Err(e) = quieted {
-        tracing::warn!("turning off automatic maintenance in the clones failed: {e}");
+        tracing::warn!("resetting the clones' git directories failed: {e}");
     }
 }
 
@@ -884,6 +884,9 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
     });
     let (store, unreconciled) = Store::connect_exclusive(lock).await?;
     let store = Arc::new(store.with_work_root(&cfg.work_root));
+    // No git of the daemon's in a clone before its git directory is reset
+    // (`quiet_clones`, below), whatever step runs first.
+    crate::clones::await_resets(&cfg.work_root.join("repos"));
     // Every process the daemon starts runs in a cgroup of its own, below
     // the one the daemon runs in, inside the cgroup of its unit of work
     // (`crate::child`): that is what keeps any of them from outliving it.
@@ -958,12 +961,14 @@ pub async fn run_daemon(cfg: Config) -> anyhow::Result<()> {
     // A flagged repo is already invisible, but its row is what records
     // that `repos/repo-<id>` is still on disk, so it may only be dropped
     // once those files are gone -- which is what this does.
+    // Before any git in a clone: the notes' migration asks git whether a
+    // clone tracks its `NOTES.md`.
+    quiet_clones(&store).await;
     crate::server::migrate_repo_notes(&cfg.work_root);
     let reaped = crate::server::reap_deleted_repos(&admin, &cfg.work_root, &repo_notes).await;
     if reaped > 0 {
         tracing::info!("reclaimed {reaped} repo director(ies) left by earlier deletions");
     }
-    quiet_clones(&store).await;
     // Without the cache cap: measuring every clone and clearing tens of
     // gigabytes would hold up the start, and the admin lane's own sweep
     // runs it beside the lanes once they are up (`workspace::sweep` f).

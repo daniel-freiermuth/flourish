@@ -1398,6 +1398,52 @@ pub fn private_cgroup(label: &str) -> PathBuf {
     dir
 }
 
+/// The real git on the `PATH`, as the file it resolves to, for a fake
+/// one that records and runs it: a path a git jail shows (the system's),
+/// not a link elsewhere to it (`scripts/without-omp.sh` links every entry
+/// of `/usr/bin` from under `/tmp`, which no jail shows).
+pub fn real_git() -> String {
+    let found = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let found = String::from_utf8(found.stdout).unwrap();
+    std::fs::canonicalize(found.trim())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The real bwrap on the `PATH`, for a stand-in that fails some of the
+/// jail's commands and runs everything else with it.
+pub fn real_bwrap() -> String {
+    let found = std::process::Command::new("sh")
+        .args(["-c", "command -v bwrap"])
+        .output()
+        .unwrap();
+    String::from_utf8(found.stdout).unwrap().trim().to_owned()
+}
+
+/// A bwrap stand-in for `bins` that fails, as bwrap itself does when it
+/// cannot start (exit 1, saying so), the `n`th jailed `symbolic-ref` for
+/// each `n` in `failing` (counted in `counter`), and runs every other
+/// command with the real bwrap (`real`, found before the stand-in was on
+/// the `PATH`).
+pub fn bwrap_failing_branch_reads(bins: &FakeBins, real: &str, counter: &Path, failing: &[u32]) {
+    let failing: Vec<String> = failing.iter().map(u32::to_string).collect();
+    bins.script(
+        "bwrap",
+        &format!(
+            "case \" $* \" in *\" symbolic-ref \"*) n=$(cat '{c}' 2>/dev/null || echo 0); \
+             n=$((n + 1)); echo $n > '{c}'; case \" {f} \" in *\" $n \"*) echo 'bwrap: \
+             Creating new namespace failed: Resource temporarily unavailable' >&2; exit 1;; \
+             esac;; esac\nexec '{real}' \"$@\"",
+            c = counter.display(),
+            f = failing.join(" "),
+        ),
+    );
+}
+
 /// Make the default branch `branch` of `clone`'s origin use Git LFS: a
 /// `.gitattributes` assigning `filter=lfs`, committed in a throwaway tree
 /// of the clone, pushed through the clone's own remote (its URL rewrites
@@ -1646,6 +1692,27 @@ enum Broken {
         /// The clone's own configuration, which mending puts back.
         was: String,
     },
+    /// Its git directory one the daemon cannot reset
+    /// ([`FakeBins::unreset_clone`], [`FakeBins::gut_clone`]).
+    Unreset {
+        /// What mending does to the clone: make its `.git` writable again,
+        /// or remove what is there, which the next job clones afresh.
+        fix: Mend,
+        url: String,
+        /// The origin the clone was made from, which mending leads the URL
+        /// to: the reset leaves the clone the repo's URL alone as its
+        /// origin ([`record_origin`]'s local one goes).
+        origin: String,
+        route: Option<[EnvGuard; 3]>,
+    },
+}
+
+/// How [`Broken::Unreset`] is mended.
+enum Mend {
+    /// `.git` writable again.
+    Writable(PathBuf),
+    /// The directory removed.
+    Removed(PathBuf),
 }
 
 impl BrokenClone {
@@ -1661,6 +1728,23 @@ impl BrokenClone {
                 *route = Some(bins.route(url, Path::new(origin)));
             }
             Broken::Foreign { config, was } => std::fs::write(config, was).unwrap(),
+            Broken::Unreset {
+                fix,
+                url,
+                origin,
+                route,
+            } => {
+                match fix {
+                    Mend::Writable(git_dir) => {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::Permissions::from_mode(0o755);
+                        std::fs::set_permissions(git_dir, mode).unwrap();
+                    }
+                    Mend::Removed(dir) => std::fs::remove_dir_all(dir).unwrap(),
+                }
+                drop(route.take());
+                *route = Some(bins.route(url, Path::new(origin)));
+            }
         }
     }
 }
@@ -1707,6 +1791,53 @@ impl FakeBins {
             self.env("GIT_CONFIG_KEY_0", Path::new(&rule)),
             self.env("GIT_CONFIG_VALUE_0", Path::new(url)),
         ]
+    }
+
+    /// Make hunter's clone of `repo_id` one whose git directory the daemon
+    /// cannot reset (its `.git` is not writable), as startup finds it
+    /// (`workspace::quiet_clones`): every job of the repo is refused until
+    /// a reset succeeds.
+    pub async fn unreset_clone(&self, store: &Store, repo_id: i64) -> BrokenClone {
+        use std::os::unix::fs::PermissionsExt;
+        let clone = store.clone_dir(repo_id);
+        let origin = local_origin(&clone);
+        let url = store.get_repo_by_id(repo_id).await.unwrap().unwrap().url;
+        let git_dir = clone.join(".git");
+        let mode = std::fs::Permissions::from_mode(0o555);
+        std::fs::set_permissions(&git_dir, mode).unwrap();
+        hunter::workspace::quiet_clones(store.test_lane())
+            .await
+            .unwrap();
+        BrokenClone {
+            repo_id,
+            key: "clone not reset",
+            how: Broken::Unreset {
+                fix: Mend::Writable(git_dir),
+                url,
+                origin,
+                route: None,
+            },
+        }
+    }
+
+    /// Make hunter's clone of `repo_id` a directory without a `.git`, its
+    /// files left: nothing git would read as the clone's, so every job of
+    /// the repo is refused as for a clone not reset.
+    pub async fn gut_clone(&self, store: &Store, repo_id: i64) -> BrokenClone {
+        let clone = store.clone_dir(repo_id);
+        let origin = local_origin(&clone);
+        let url = store.get_repo_by_id(repo_id).await.unwrap().unwrap().url;
+        std::fs::remove_dir_all(clone.join(".git")).unwrap();
+        BrokenClone {
+            repo_id,
+            key: "clone not reset",
+            how: Broken::Unreset {
+                fix: Mend::Removed(clone),
+                url,
+                origin,
+                route: None,
+            },
+        }
     }
 
     /// Remove hunter's own clone of `repo_id`, and lead its URL nowhere,

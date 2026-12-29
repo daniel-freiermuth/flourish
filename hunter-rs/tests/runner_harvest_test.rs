@@ -2385,6 +2385,55 @@ async fn a_harvest_whose_clone_keeps_failing_does_not_starve_another_repo() {
     .await;
 }
 
+/// N cycles make progress past a harvest whose repo's clone is one whose
+/// git directory the daemon cannot reset ([`support::assert_progress`]):
+/// every job of the repo is refused under `clone not reset`, counted on its
+/// `sync`, until the reset succeeds.
+#[tokio::test]
+async fn a_harvest_whose_clone_cannot_be_reset_does_not_starve_another_repo() {
+    let bins = FakeBins::acquire("harvest-unreset");
+    gh_default(&bins);
+    let f = fixture("harvest-unreset", FindingStatus::Merged).await;
+    f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    let broken = bins.unreset_clone(&f.store, rid).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
+/// N cycles make progress past a harvest whose repo's clone is a directory
+/// without a `.git` ([`support::assert_progress`]): refused as a clone not
+/// reset, until it is made afresh.
+#[tokio::test]
+async fn a_harvest_whose_clone_has_no_git_directory_does_not_starve_another_repo() {
+    let bins = FakeBins::acquire("harvest-gutted");
+    gh_default(&bins);
+    let f = fixture("harvest-gutted", FindingStatus::Merged).await;
+    f.store.mark_pr_merged(f.fid, 7, 2).await.unwrap();
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    let broken = bins.gut_clone(&f.store, rid).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
 /// N cycles make progress past a harvest whose repo's clone is another
 /// repository's ([`support::assert_progress`]).
 #[tokio::test]

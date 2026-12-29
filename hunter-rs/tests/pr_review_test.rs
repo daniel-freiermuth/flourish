@@ -889,6 +889,102 @@ async fn a_first_round_with_nothing_to_review_is_recorded_not_retried() {
     assert!(!matches!(pick, Some(Candidate::Pr { .. })), "{pick:?}");
 }
 
+/// The jail failing on every read of a PR review's tree, before the
+/// reviewer (`before`: none runs) or after it, asked twice (a round that
+/// gave nothing is no clean one): each round fails, counted toward the
+/// review's hold, its retry waits out the backoff, and the
+/// [`PR_REVIEW_HOLD_AT`]th holds the review, which is then not picked:
+/// no reviewer is paid for again without end.
+async fn unread_pr_review_rounds(label: &str, before: bool) {
+    let real = support::real_bwrap();
+    let bins = FakeBins::acquire(label);
+    let f = fixture(label).await;
+    gh(&bins, &f, true);
+    let counter = f.cfg.work_root.join("branch-reads");
+    // Each round reads the branch once before the reviewer and twice
+    // after; one that fails before reads it once.
+    let rounds = u32::try_from(PR_REVIEW_HOLD_AT).unwrap();
+    let failing: Vec<u32> = if before {
+        (1..=rounds).collect()
+    } else {
+        (0..rounds).flat_map(|k| [3 * k + 2, 3 * k + 3]).collect()
+    };
+    support::bwrap_failing_branch_reads(&bins, &real, &counter, &failing);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    let id = request(&f, &head, true).await;
+    let backend = ScriptedBackend::seeing(|run| {
+        std::fs::write(run.tree.parent().unwrap().join("pr-review.json"), "[]").unwrap();
+        support::done()
+    });
+
+    for n in 1..=PR_REVIEW_HOLD_AT {
+        if n > 1 {
+            let pick = pick_next(&support::scope(&f.store), &f.cfg, None)
+                .await
+                .unwrap();
+            assert!(!matches!(pick, Some(Candidate::Pr { .. })), "{n}: {pick:?}");
+            backoff_passed(&f, id).await;
+        }
+
+        let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+
+        let said = summary.failure.as_deref().or(summary.error.as_deref());
+        assert!(
+            said.is_some_and(|s| s.contains("git could not answer")),
+            "{n}: {summary:?}"
+        );
+        let review = f.store.get_pr_review(id).await.unwrap().unwrap();
+        assert_eq!(review.failures, n, "{review:?}");
+    }
+    let review = f.store.get_pr_review(id).await.unwrap().unwrap();
+    assert!(review.held, "{review:?}");
+    // Each counted round moved the review on: no loop to guard against.
+    assert_eq!(support::guard_events(&f.store).await, Vec::<String>::new());
+    let runs = if before { 0 } else { rounds as usize };
+    assert_eq!(backend.runs().len(), runs);
+    let pick = pick_next(&support::scope(&f.store), &f.cfg, None)
+        .await
+        .unwrap();
+    assert!(!matches!(pick, Some(Candidate::Pr { .. })), "{pick:?}");
+}
+
+#[tokio::test]
+async fn an_unread_tree_before_a_pr_review_fails_its_round() {
+    unread_pr_review_rounds("prr-unread-before", true).await;
+}
+
+#[tokio::test]
+async fn an_unread_tree_after_a_pr_review_fails_its_round() {
+    unread_pr_review_rounds("prr-unread-after", false).await;
+}
+
+/// The jail failing once on the read of a PR review's tree after its
+/// reviewer ran: read once more, it answers, and the round stands, clean
+/// as the reviewer found it.
+#[tokio::test]
+async fn an_unread_tree_after_a_pr_review_is_read_again() {
+    let real = support::real_bwrap();
+    let bins = FakeBins::acquire("prr-reread");
+    let f = fixture("prr-reread").await;
+    gh(&bins, &f, true);
+    let counter = f.cfg.work_root.join("branch-reads");
+    support::bwrap_failing_branch_reads(&bins, &real, &counter, &[2]);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    request(&f, &head, true).await;
+    // Nothing to report: only a tree read unchanged makes that a verdict.
+    let backend = ScriptedBackend::seeing(|run| {
+        std::fs::write(run.tree.parent().unwrap().join("pr-review.json"), "[]").unwrap();
+        support::done()
+    });
+
+    let summary = run_cycle(&mut support::jobs(&f.store), &f.cfg, &backend, None).await;
+
+    assert_eq!(summary.outcome.as_deref(), Some("reviewed"), "{summary:?}");
+    assert_eq!(f.store.list_pr_review_rounds().await.unwrap().len(), 1);
+}
+
 /// A watched PR force-pushed back to its merge-base has a new head with
 /// no commits: its round is that head's, not one for replies, so with
 /// nothing to review it runs no reviewer and is recorded as an empty
@@ -9902,6 +9998,41 @@ async fn a_pr_review_whose_clone_keeps_failing_does_not_starve_another_repo() {
     set_view(&f, "OPEN", &head, "outsider");
     request(&f, &head, true).await;
     let broken = bins.break_clone(&f.store, f.rid).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(&f.store, &f.cfg, &reporting(), &bins, broken, good).await;
+}
+
+/// N cycles make progress past a PR review whose repo's clone is one whose
+/// git directory the daemon cannot reset ([`support::assert_progress`]):
+/// every job of the repo is refused under `clone not reset`, counted on its
+/// `sync`, until the reset succeeds.
+#[tokio::test]
+async fn a_pr_review_whose_clone_cannot_be_reset_does_not_starve_another_repo() {
+    let bins = FakeBins::acquire("prr-unreset");
+    let f = fixture("prr-unreset").await;
+    gh(&bins, &f, true);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    request(&f, &head, true).await;
+    let broken = bins.unreset_clone(&f.store, f.rid).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(&f.store, &f.cfg, &reporting(), &bins, broken, good).await;
+}
+
+/// N cycles make progress past a PR review whose repo's clone is a
+/// directory without a `.git` ([`support::assert_progress`]): refused as a
+/// clone not reset, until it is made afresh.
+#[tokio::test]
+async fn a_pr_review_whose_clone_has_no_git_directory_does_not_starve_another_repo() {
+    let bins = FakeBins::acquire("prr-gutted");
+    let f = fixture("prr-gutted").await;
+    gh(&bins, &f, true);
+    let head = rev(&f.origin_work, "HEAD");
+    set_view(&f, "OPEN", &head, "outsider");
+    request(&f, &head, true).await;
+    let broken = bins.gut_clone(&f.store, f.rid).await;
     let good = support::add_good_repo(&f.store, &f.cfg).await;
 
     support::assert_progress(&f.store, &f.cfg, &reporting(), &bins, broken, good).await;

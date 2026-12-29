@@ -932,6 +932,49 @@ async fn a_recheck_whose_clone_keeps_failing_does_not_starve_another_repo() {
     .await;
 }
 
+/// N cycles make progress past a recheck whose repo's clone is one whose
+/// git directory the daemon cannot reset ([`support::assert_progress`]):
+/// every job of the repo is refused under `clone not reset`, counted on its
+/// `sync`, until the reset succeeds.
+#[tokio::test]
+async fn a_recheck_whose_clone_cannot_be_reset_does_not_starve_another_repo() {
+    let f = fixture("recheck-unreset", FindingStatus::Rechecking).await;
+    let bins = support::FakeBins::acquire("recheck-unreset");
+    let broken = bins.unreset_clone(&f.store, 1).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
+/// N cycles make progress past a recheck whose repo's clone is a directory
+/// without a `.git` ([`support::assert_progress`]): refused as a clone not
+/// reset, until it is made afresh.
+#[tokio::test]
+async fn a_recheck_whose_clone_has_no_git_directory_does_not_starve_another_repo() {
+    let f = fixture("recheck-gutted", FindingStatus::Rechecking).await;
+    let bins = support::FakeBins::acquire("recheck-gutted");
+    let broken = bins.gut_clone(&f.store, 1).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
 /// N cycles make progress past a recheck whose repo's clone is another
 /// repository's ([`support::assert_progress`]).
 #[tokio::test]

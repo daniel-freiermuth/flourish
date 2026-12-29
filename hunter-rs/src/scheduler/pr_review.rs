@@ -261,7 +261,7 @@ pub(super) async fn run_pr_review(
     let resolved = permit
         .blocking(move |hold| {
             let head = crate::workspace::resolve(hold.clone_dir(), &pr_ref)?;
-            let upstream = format!("origin/{base_ref}");
+            let upstream = format!("refs/remotes/origin/{base_ref}");
             let (rc, out) = hold.git(&["merge-base", &upstream, &head], 60);
             if rc != 0 {
                 return None;
@@ -391,8 +391,8 @@ pub(super) async fn run_pr_review(
 
     let out = ws.root.join("pr-review.json");
     let earlier_out = ws.root.join("pr-review-earlier.json");
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(&earlier_out);
+    let _ = crate::worker_files::remove_beside(&out);
+    let _ = crate::worker_files::remove_beside(&earlier_out);
     let prompt = playbooks::build_pr_review_prompt(
         &cfg.root,
         &repo,
@@ -425,7 +425,23 @@ pub(super) async fn run_pr_review(
             return Err(super::counted(e));
         }
     };
-    let before = tree_state(&ws.tree).await;
+    // A tree git could not read (the jail not starting, say) has nothing
+    // to hold the reviewer against: none runs, and the round fails as one
+    // without a prompt does, counted toward the review's hold, so its
+    // retry waits the growing backoff.
+    let before = match tree_state(&ws).await {
+        Ok(before) => before,
+        Err(why) => {
+            let why = why.to_string();
+            log_write_failure(
+                running.fail_unstarted(&why).await,
+                format_args!("job {job}: failing unstarted"),
+            );
+            close_workspace(lane, ws).await;
+            count_failure(store, &review, Some(job), (&base, &head), &why).await;
+            return Err(super::counted(anyhow::anyhow!("{label}: {why}")));
+        }
+    };
     let model = cfg.model_for("fix");
     let work = WorkOf::Pr {
         review: &review,
@@ -442,7 +458,11 @@ pub(super) async fn run_pr_review(
             return denied.ok_or_else(|| super::counted(e));
         }
     };
-    let after = tree_state(&ws.tree).await;
+    // Asked once more before the paid run is given up for it.
+    let after = match tree_state(&ws).await {
+        Err(_) => tree_state(&ws).await,
+        read => read,
+    };
     let running = match held_unstarted(store, cfg, backend, &repo.url, (work, running), &rr).await {
         ControlFlow::Continue(running) => running,
         ControlFlow::Break(denied) => {
@@ -461,7 +481,7 @@ pub(super) async fn run_pr_review(
     // that changed it needs no undo. What it wrote on a tree it changed is
     // still about the PR's commits, as a stopped reviewer's is; only its
     // silence is no verdict (below).
-    let changed = !before.readable() || before != after;
+    let changed = after.as_ref().is_ok_and(|after| *after != before);
     let stopped = state == JobState::Suspended;
     let verdict = match (state, parse_review(&out)) {
         (JobState::Done, Ok((issues, dropped))) if dropped > 0 && issues.is_empty() => {
@@ -488,6 +508,13 @@ pub(super) async fn run_pr_review(
     // confirms fixes reports no issue.
     let gave = |issues: &[ReportedIssue]| {
         !issues.is_empty() || matches!(&judged, Some(Ok(v)) if !v.is_empty())
+    };
+    // Nothing given on a tree git could not read after it ran (asked
+    // twice) is no clean round, nor one that changed the tree: it fails
+    // as what it is, counted toward the review's hold.
+    let verdict = match (verdict, &after) {
+        (Ok(issues), Err(why)) if !gave(&issues) => Err(why.to_string()),
+        (verdict, _) => verdict,
     };
     let verdict = match verdict {
         Ok(issues) if stopped && !gave(&issues) => Err(format!("worker {state}")),

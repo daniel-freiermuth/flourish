@@ -146,9 +146,8 @@ fn changed_since(clone: &Path, anchor: &VerdictAnchor, at: &str) -> Option<Chang
         return Some(Changed::Unknown { since });
     }
     let files: Vec<String> = out
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .split('\0')
+        .filter(|path| !path.is_empty())
         .map(str::to_owned)
         .collect();
     (!files.is_empty()).then_some(Changed::Files { since, files })
@@ -291,7 +290,10 @@ pub async fn apply_reconfirmations(
     at: &str,
 ) {
     let path = reconfirmed_path(out_path);
-    let parsed = match std::fs::read_to_string(&path) {
+    // A worker's output under `out/`: never read through a symlink.
+    let parsed = match crate::worker_files::read_beside(&path)
+        .and_then(|bytes| String::from_utf8(bytes).map_err(std::io::Error::other))
+    {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => Err(e.to_string()),
         Ok(text) => serde_json::from_str::<Vec<Reconfirmed>>(&text).map_err(|e| e.to_string()),
