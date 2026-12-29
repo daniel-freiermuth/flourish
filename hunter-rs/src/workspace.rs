@@ -98,7 +98,7 @@ impl Workspace {
         Self {
             origin_id,
             tree: root.join("tree"),
-            session: root.join("session"),
+            session: root.join(SESSION_DIR),
             root,
             clone: clone.to_owned(),
             outputs: Vec::new(),
@@ -178,6 +178,54 @@ impl Workspace {
             .filter(|p| p.is_dir())
             .collect()
     }
+
+    /// The omp agent directory of a run in this workspace (the harness's
+    /// `PI_CODING_AGENT_DIR`): `agent-<session dir>` beside the session
+    /// directory ([`agent_dir_of`]), so one per session -- `agent-session`
+    /// for the chain's own, `agent-review-<job>-<round>` for a reviewer's.
+    pub fn agent_dir(&self) -> PathBuf {
+        agent_dir_of(&self.session)
+    }
+}
+
+/// The chain's own session directory's name, in its root.
+const SESSION_DIR: &str = "session";
+
+/// The omp agent directory of the session in `session`
+/// ([`Workspace::agent_dir`]). Each holds omp's databases (its
+/// `models.db` alone is ~4.6 MB), so none outlives the session: a review
+/// round's goes when the round ends (it is never resumed), the chain's
+/// own, and a round's a dead daemon left, when the chain's tree is
+/// released ([`release_tree`]).
+fn agent_dir_of(session: &Path) -> PathBuf {
+    let name = session
+        .file_name()
+        .map_or_else(|| SESSION_DIR.into(), |n| n.to_string_lossy().into_owned());
+    session.with_file_name(format!("agent-{name}"))
+}
+
+/// The omp agent directories hunter makes in the chain's root `root`: the
+/// chain session's (`agent-session`) and each review round's
+/// (`agent-review-<job>-<round>`), by name, whatever each is now (a
+/// worker's symlink in its place included); nothing else there.
+fn agent_dirs_in(root: &Path) -> Vec<PathBuf> {
+    let own = agent_dir_of(&root.join(SESSION_DIR));
+    let review = agent_dir_of(&root.join(REVIEW_PREFIX));
+    let review = review.file_name().map(|n| n.to_string_lossy().into_owned());
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            *path == own
+                || review.as_deref().is_some_and(|prefix| {
+                    path.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+                })
+        })
+        .collect()
 }
 
 /// What every reviewer session directory's name starts with.
@@ -448,8 +496,9 @@ fn add_tree(
     Ok(at)
 }
 
-/// Remove chain `origin_id`'s tree and its refs in its clone. Never
-/// touches `session/`.
+/// Remove chain `origin_id`'s tree and its refs in its clone, and the omp
+/// agent directories of its sessions ([`agent_dirs_in`]: nothing resumes
+/// one after this). Never touches `session/`.
 ///
 /// Private on purpose: this does no state check, so the only ways to reach
 /// it are [`release_if_idle`] and [`sweep`], which do, and [`create`]
@@ -462,13 +511,22 @@ fn add_tree(
 fn release_tree(clone: Option<&CloneHold>, tree: &Path, origin_id: i64) {
     // The chain's `/tmp` goes with its tree: each run clears it, and a run
     // cut short by a dead daemon leaves it to this.
-    if let Some(root) = tree.parent()
-        && let Err(e) = crate::sandbox::clear_scratch(root)
-    {
-        tracing::warn!(
-            "clearing {}: {e}",
-            crate::sandbox::scratch_dir(root).display()
-        );
+    if let Some(root) = tree.parent() {
+        if let Err(e) = crate::sandbox::clear_scratch(root) {
+            tracing::warn!(
+                "clearing {}: {e}",
+                crate::sandbox::scratch_dir(root).display()
+            );
+        }
+        // Every session's: the chain's own, and a review round's that a
+        // dead daemon left (the round's end removes it, its retry is
+        // another job's). Each as itself: a worker may have left a
+        // symlink in its place.
+        for agent in agent_dirs_in(root) {
+            if let Err(e) = crate::trees::remove(&agent) {
+                tracing::warn!("removing {}: {e}", agent.display());
+            }
+        }
     }
     if let Err(e) = crate::trees::remove(tree) {
         tracing::warn!("removing the tree {}: {e}", tree.display());

@@ -86,7 +86,8 @@
 //!   `~/.gitconfig`, which the daemon writes for each run
 //!   ([`worker_gitconfig`]): the operator's commit identity and no other
 //!   setting of theirs (no filter drivers: a repo whose content uses Git
-//!   LFS gets no worker, `clones::uses_lfs`).
+//!   LFS gets no worker, `clones::uses_lfs`); and the files the caller
+//!   adds ([`Sandbox::ro_file`]: omp's worker config and `models.yml`).
 //!
 //! The program is run by the path it was found at (`ompBin`, or on
 //! `PATH`), not the file it resolves to, so a shim that dispatches on its
@@ -129,8 +130,17 @@
 //! `credentials.toml`), only its `bin`, `registry`, `git` and advisory
 //! databases; of `~/.omp` only `natives/`, the native modules and
 //! grammars omp extracts on first start (a hundred megabytes a repo,
-//! otherwise), and no config, login or session. omp's own agent
-//! directory is the layer's `~/.omp`: its defaults, no operator settings.
+//! otherwise), and no config, login or session. omp's agent directory
+//! is not in the layer but in the chain's workspace, one per session
+//! (`backends::omp_scavenge::harness`): what one worker leaves there
+//! never reaches another chain's; nor do the places in the home omp
+//! itself reads instructions, plugins, servers and variables from, which
+//! the harness has shown per session over the layer's ([`SessionHome`]).
+//! That keeps what omp loads there from carrying over by accident; the
+//! repo's jobs still share the rest of the layer (README § What a repo's
+//! jobs share), and omp also reads `AGENTS.md`, `CLAUDE.md`, `.omp/` and
+//! `.editorconfig` in the directories above the work folder, walking up
+//! from the tree, which is not covered.
 //! Everything in the layer counts toward the repo's `repoCacheCapGiB`
 //! and goes with the clone's untracked files when over it
 //! (`workspace::sweep` step f).
@@ -221,6 +231,10 @@ const TMP_DIR: &str = "tmp";
 /// In a chain's workspace root: where the run's [`Workspace::outputs`]
 /// are while it runs ([`Staged`]).
 const OUTPUTS_DIR: &str = "out";
+
+/// In the startup probe's home layer: a file that is at `$HOME` when the
+/// layer is shown there ([`probe_in`]).
+const PROBE_HOME: &str = ".hunter-probe-home";
 
 /// In [`HOMES_DIR`]: the scratch directory of the startup probe.
 const PROBE_DIR: &str = ".probe";
@@ -383,10 +397,10 @@ impl Args {
         self.arg(op).arg(src).arg(dest)
     }
 
-    /// `--bind-fd fd dest`: a bind of the directory `fd` is open on
-    /// ([`own_dir`]) at `dest`.
-    fn bind_fd(&mut self, fd: &OwnedFd, dest: &Path) -> &mut Self {
-        self.dests.push((dest.to_owned(), Some(MountKind::Dir)));
+    /// `--bind-fd fd dest`: a bind of what `fd` is open on, a directory
+    /// ([`own_dir`]) or a file of `kind` ([`own_beneath`]), at `dest`.
+    fn bind_fd(&mut self, fd: &OwnedFd, dest: &Path, kind: MountKind) -> &mut Self {
+        self.dests.push((dest.to_owned(), Some(kind)));
         self.arg("--bind-fd")
             .arg(fd.as_raw_fd().to_string())
             .arg(dest)
@@ -559,7 +573,11 @@ const SYSTEM_DIRS: &[&str] = &["/usr", "/etc", "/opt"];
 /// tokens, the session's keyrings and browser profiles. Neither a `PATH`
 /// entry nor a `sandbox.extraPaths` entry inside one of these, or holding
 /// one, is shown ([`credential_overlap`]). `~/.omp` but its `natives/`
-/// (one of [`CACHES`]).
+/// (one of [`CACHES`]). What a worker's `~/.omp` holds besides is the
+/// repo's layer, never the operator's directory; the daemon's own omp
+/// settings and gateway `models.yml` ([`Sandbox::ro_file`]) are files it
+/// writes for the worker in `<work_root>/worker-omp/`, not the
+/// operator's, so no credential of theirs.
 pub const CREDENTIALS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -1185,6 +1203,12 @@ impl View {
             .map(Path::to_owned)
     }
 
+    /// Whether `path` is a directory of this view, given or resolved, or
+    /// lies in one ([`Self::seen`]).
+    fn shows(&self, path: &Path) -> bool {
+        self.seen.iter().any(|dir| path.starts_with(dir))
+    }
+
     /// Show `dir` at the path it resolves to, its given path leading
     /// there ([`Self::links`]).
     fn add(&mut self, dir: PathBuf, show: Show) {
@@ -1411,6 +1435,18 @@ fn overlay_name(homes: &[PathBuf], dir: &Path) -> String {
 /// ([`trees::reclaim_dir`]), as `base` has: neither the daemon nor bwrap
 /// gets past it otherwise. Nothing for a `dest` outside `home`.
 fn make_way(base: &Path, home: &Path, dest: &Path) -> io::Result<()> {
+    make_way_keeping(base, home, dest, None)
+}
+
+/// [`make_way`], keeping what is at `dest` itself when it is a real
+/// directory or regular file of `keep`: the mount hides it, and it stays
+/// in the layer as it was (a symlink or anything else there still goes).
+fn make_way_keeping(
+    base: &Path,
+    home: &Path,
+    dest: &Path,
+    keep: Option<MountKind>,
+) -> io::Result<()> {
     let Ok(rel) = dest.strip_prefix(home) else {
         return Ok(());
     };
@@ -1425,7 +1461,16 @@ fn make_way(base: &Path, home: &Path, dest: &Path) -> io::Result<()> {
             Err(_) => return Ok(()),
         }
     }
-    last.map_or(Ok(()), |last| trees::remove(&at.join(last)))
+    let Some(last) = last else {
+        return Ok(());
+    };
+    let at = at.join(last);
+    let kept = fs::symlink_metadata(&at).is_ok_and(|meta| match keep {
+        Some(MountKind::Dir) => meta.is_dir(),
+        Some(MountKind::File) => meta.is_file(),
+        None => false,
+    });
+    if kept { Ok(()) } else { trees::remove(&at) }
 }
 
 /// A chain's `jobs/<origin>/tmp`, which a worker's run has as `/tmp`.
@@ -1471,6 +1516,139 @@ impl Drop for Scratch {
     }
 }
 
+/// What a worker's session keeps of its own under `$HOME`
+/// ([`Sandbox::for_worker`]): each of `paths` (relative to `$HOME`, a
+/// directory or a file) shown read-write from `<within>/<dir>/<path>`,
+/// over whatever the repo's home layer has there, which stays in the
+/// layer, hidden, and no run sees. For what the layer would otherwise
+/// carry from one worker to the repo's every later one. `within` is a
+/// directory the daemon trusts (the chain's workspace root) and `dir` a
+/// path beneath it, in which each path is made where missing (an empty
+/// directory or file) and opened without following a symlink anywhere
+/// beneath `within` ([`own_beneath`]): a link a worker put in its place,
+/// or above it, is removed and the source made afresh, never followed to
+/// a directory of the operator's. Bound by that descriptor, so bwrap
+/// binds what was checked; what the sandbox shows inside one (omp's
+/// native modules in `~/.omp`) has its way made in the session's copy.
+/// A path the sandbox shows itself, or in a directory it shows (an
+/// `extraPaths` entry `~/.agents`, a symlink there the view links), is
+/// the view's: the operator's to show, and not one bwrap can mount twice.
+pub struct SessionHome<'a> {
+    pub within: &'a Path,
+    pub dir: PathBuf,
+    pub paths: &'a [(&'a str, MountKind)],
+}
+
+/// One of a [`SessionHome`]'s paths as bound: where the sandbox shows it
+/// (`at`, under `$HOME`), the session's copy it shows, and its kind.
+struct Shadow {
+    at: PathBuf,
+    src: PathBuf,
+    kind: MountKind,
+}
+
+impl SessionHome<'_> {
+    /// Bind each path over `home`, by the descriptor of the session's
+    /// copy ([`own_beneath`]), which `fds` keeps for bwrap.
+    fn bind(
+        &self,
+        args: &mut Args,
+        fds: &mut Vec<OwnedFd>,
+        home: &Path,
+        view: &View,
+    ) -> io::Result<Vec<Shadow>> {
+        let mut shadows = Vec::new();
+        for (at, kind) in self.paths {
+            if view.shows(&home.join(at)) {
+                continue;
+            }
+            let rel = self.dir.join(at);
+            let fd = own_beneath(self.within, &rel, *kind)?;
+            let at = home.join(at);
+            args.bind_fd(&fd, &at, *kind);
+            fds.push(fd);
+            shadows.push(Shadow {
+                at,
+                src: self.within.join(rel),
+                kind: *kind,
+            });
+        }
+        Ok(shadows)
+    }
+}
+
+/// The worker's home, in order: what the sandbox covers of the homes a
+/// system directory shows ([`View::cover_homes`]), then the repo's home
+/// `layer` (`base`, shown at `home`), and right on it, before anything
+/// shown in it, the session's own paths ([`SessionHome`]), so what the
+/// view shows in them lands on them; then the view, omp's native modules
+/// ([`layer_natives`]), and hunter's own covered after every mount of the
+/// view and before the job's, which land in it ([`View::cover_own`]). The
+/// bound session paths, for [`make_way_for`].
+fn mount_home(
+    args: &mut Args,
+    fds: &mut Vec<OwnedFd>,
+    view: &View,
+    (layer, base, home): (&Path, &Path, &Path),
+    session: Option<&SessionHome<'_>>,
+) -> io::Result<Vec<Shadow>> {
+    view.cover_homes(args);
+    // Never through a link the sandbox has too: such a home, or work
+    // root below, stops the daemon's start ([`refuse_shown_links`]).
+    args.bind("--bind", base, home);
+    let shadows = session.map_or_else(
+        || Ok(Vec::new()),
+        |session| session.bind(args, fds, home, view),
+    )?;
+    mount_view(args, view, layer)?;
+    layer_natives(args, fds, (base, home), &shadows, view)?;
+    view.cover_own(args);
+    Ok(shadows)
+}
+
+/// omp's native modules stay the repo's when a session's own `~/.omp`
+/// covers them and no cache of the operator's is shown there (`view`):
+/// the layer's (`base`, shown at `home`), opened as [`own_beneath`] does
+/// (the layer is a worker's to write) and bound by descriptor, so each
+/// session does not extract them anew.
+fn layer_natives(
+    args: &mut Args,
+    fds: &mut Vec<OwnedFd>,
+    (base, home): (&Path, &Path),
+    shadows: &[Shadow],
+    view: &View,
+) -> io::Result<()> {
+    let natives = home.join(OMP_NATIVES);
+    let covered = shadows.iter().any(|s| natives.starts_with(&s.at));
+    let shown =
+        view.dirs.iter().any(|(dir, _)| *dir == natives) || view.links.contains_key(&natives);
+    if covered && !shown {
+        let fd = own_beneath(base, Path::new(OMP_NATIVES), MountKind::Dir)?;
+        args.bind_fd(&fd, &natives, MountKind::Dir);
+        fds.push(fd);
+    }
+    Ok(())
+}
+
+/// [`make_way`] for every destination of `args` in the home layer `base`,
+/// shown at `home`: one in a session's own path ([`Shadow`]) is made way
+/// for in that copy, and what the layer has at a session's path stays in
+/// it, hidden ([`make_way_keeping`]).
+fn make_way_for(args: &Args, (base, home): (&Path, &Path), shadows: &[Shadow]) -> io::Result<()> {
+    for (dest, _) in &args.dests {
+        if let Some(s) = shadows
+            .iter()
+            .find(|s| *dest != s.at && dest.starts_with(&s.at))
+        {
+            make_way(&s.src, &s.at, dest)?;
+            continue;
+        }
+        let keep = shadows.iter().find(|s| s.at == *dest).map(|s| s.kind);
+        make_way_keeping(base, home, dest, keep)?;
+    }
+    Ok(())
+}
+
 /// A worker's sandbox, prepared: its directories made, its home layer
 /// claimed, its outputs staged. Keep it until the worker has ended:
 /// dropping it clears the run's `/tmp`, puts the outputs back and lets go
@@ -1487,8 +1665,8 @@ pub struct Sandbox {
     /// more can be added ([`Args::mount_points`]).
     workspace: PathBuf,
     _scratch: Scratch,
-    /// Directories bound by descriptor (`--bind-fd`, [`own_dir`]), which
-    /// bwrap inherits ([`Self::command`]).
+    /// What is bound by descriptor (`--bind-fd`, [`own_dir`],
+    /// [`own_beneath`]), which bwrap inherits ([`Self::command`]).
     fds: Vec<OwnedFd>,
     _staged: Option<Staged>,
     _claim: Claim,
@@ -1500,7 +1678,9 @@ impl Sandbox {
     /// the work root `work_root`, building into `build_cache`, with the
     /// operator's `extra_paths` (module docs). `private` are hunter's own
     /// paths besides the work root (`Config::private_paths`), covered with
-    /// it wherever something shows them ([`View::hidden`]). An
+    /// it wherever something shows them ([`View::hidden`]).
+    /// `session` names what the worker's session keeps of its own under
+    /// `$HOME`, shown over the repo's home layer ([`SessionHome`]). An
     /// error when it cannot be made: the program not found, a path that
     /// is not absolute, no `HOME`, a directory that cannot be made, or
     /// the repo's home layer already mounted by another worker.
@@ -1511,6 +1691,7 @@ impl Sandbox {
         build_cache: &Path,
         extra_paths: &[PathBuf],
         program: impl AsRef<OsStr>,
+        session: Option<&SessionHome<'_>>,
     ) -> io::Result<Self> {
         let (found, file) = resolve(program.as_ref())?;
         let home = std::env::var_os("HOME")
@@ -1555,7 +1736,7 @@ impl Sandbox {
         // leftovers, a symlink a worker put in its place) goes first.
         let scratch = Scratch::make(&ws.root)?;
         let tmp = own_dir(&scratch_dir(&ws.root))?;
-        args.bind_fd(&tmp, Path::new("/tmp"));
+        args.bind_fd(&tmp, Path::new("/tmp"), MountKind::Dir);
         let mut fds = vec![tmp];
         // In test builds, directories shown whole as `/opt` is: after
         // `/tmp`, under which they lie.
@@ -1568,15 +1749,7 @@ impl Sandbox {
             extra_paths,
             Some((found.clone(), file)),
         );
-        // What the sandbox covers ([`View::hidden`]): the homes a system
-        // directory shows, before the home layer; hunter's own, after
-        // every mount of the view and before the job's, which land in it.
-        view.cover_homes(&mut args);
-        // Never through a link the sandbox has too: such a home, or work
-        // root below, stops the daemon's start ([`refuse_shown_links`]).
-        args.bind("--bind", &base, &home);
-        mount_view(&mut args, &view, &layer)?;
-        view.cover_own(&mut args);
+        let shadows = mount_home(&mut args, &mut fds, &view, (&layer, &base, &home), session)?;
         let gitconfig = worker_gitconfig(&layer, &ws.clone)?;
         args.bind("--ro-bind", &gitconfig, home.join(".gitconfig"));
         // A program outside anything shown is refused, not shown alone:
@@ -1602,7 +1775,7 @@ impl Sandbox {
         let staged = Staged::stage(ws)?;
         if let Some(staged) = &staged {
             let stage = staged.stage.try_clone()?;
-            args.bind_fd(&stage, &staged.dir);
+            args.bind_fd(&stage, &staged.dir, MountKind::Dir);
             fds.push(stage);
         }
         if let Some(wrapper) = crate::child::ssh_wrapper_dir() {
@@ -1629,9 +1802,7 @@ impl Sandbox {
         // the layer can make bwrap fail for every later worker of the repo.
         // (Those in the workspace are made ready by `command`, right before
         // the spawn, so one added after this is covered too.)
-        for (dest, _) in &args.dests {
-            make_way(&base, &home, dest)?;
-        }
+        make_way_for(&args, (&base, &home), &shadows)?;
         Ok(Self {
             args,
             program: found,
@@ -1641,6 +1812,19 @@ impl Sandbox {
             _staged: staged,
             _claim: claim,
         })
+    }
+
+    /// Show the daemon's file `src` read-only at `dest`, over whatever
+    /// is there, for every [`Self::command`] made after this. The file is
+    /// a mount point in the sandbox: the worker can neither change, remove
+    /// nor replace it. A `dest` in the workspace, which the worker writes
+    /// (`models.yml` in its agent directory), is recorded with every other
+    /// destination and made ready by [`Self::command`] before the spawn,
+    /// following no symlink a worker planted there or above it
+    /// ([`Args::mount_points`], [`mount_point`]); one elsewhere is in the
+    /// sandbox's own tree (`/run`), which no worker writes.
+    pub fn ro_file(&mut self, src: &Path, dest: &Path) {
+        self.args.bind("--ro-bind", src, dest);
     }
 
     /// The program, to run in this sandbox: a [`crate::child::Command`]
@@ -1980,6 +2164,77 @@ fn own_dir(path: &Path) -> io::Result<OwnedFd> {
             io::Error::from(e).kind(),
             format!("{} is not a directory of its own", path.display()),
         )
+    })
+}
+
+/// The directory or regular file (`kind`) at `rel` beneath `within`, a
+/// directory the daemon trusts (a chain's workspace root), made where
+/// missing, and opened component by component, each as itself
+/// (`O_NOFOLLOW`), so no symlink anywhere beneath `within` is followed.
+/// Whatever a worker put there instead (a symlink, a FIFO, a file where a
+/// directory belongs) is removed without following it
+/// ([`crate::worker_files::remove_all`]) and the path made afresh, once.
+/// An `O_PATH` descriptor, to bind by ([`Args::bind_fd`]).
+fn own_beneath(within: &Path, rel: &Path, kind: MountKind) -> io::Result<OwnedFd> {
+    use rustix::fs::{FileType, OFlags};
+    use rustix::io::Errno;
+    let made = || -> rustix::io::Result<OwnedFd> {
+        let mut dir = rustix::fs::open(within, flags::DIR, Mode::empty())?;
+        let mut parts = rel.iter().peekable();
+        while let Some(name) = parts.next() {
+            if parts.peek().is_none() && kind == MountKind::File {
+                match rustix::fs::openat(
+                    &dir,
+                    name,
+                    flags::NEW.union(flags::ITSELF),
+                    Mode::RUSR.union(Mode::WUSR),
+                ) {
+                    Ok(_) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e),
+                }
+                let file = rustix::fs::openat(
+                    &dir,
+                    name,
+                    OFlags::PATH.union(flags::ITSELF),
+                    Mode::empty(),
+                )?;
+                let stat = rustix::fs::fstat(&file)?;
+                return if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+                    Ok(file)
+                } else {
+                    Err(Errno::INVAL)
+                };
+            }
+            match rustix::fs::mkdirat(&dir, name, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(e),
+            }
+            dir = rustix::fs::openat(&dir, name, flags::DIR_ITSELF, Mode::empty())?;
+        }
+        Ok(dir)
+    };
+    made().or_else(|_| {
+        // The first component beneath `within` that is not a real
+        // directory goes (all above it are, checked in order), or the
+        // path itself where every one above it is.
+        let mut at = within.to_owned();
+        for name in rel {
+            at.push(name);
+            let real_dir = fs::symlink_metadata(&at).is_ok_and(|meta| meta.is_dir());
+            if !real_dir || at == within.join(rel) {
+                crate::worker_files::remove_all(within, &at)?;
+                break;
+            }
+        }
+        made().map_err(|e| {
+            io::Error::new(
+                io::Error::from(e).kind(),
+                format!(
+                    "{} is not a {kind:?} of its own",
+                    within.join(rel).display()
+                ),
+            )
+        })
     })
 }
 
@@ -2437,13 +2692,18 @@ fn move_at(from_dir: impl AsFd, from: &Path, to_dir: impl AsFd, to: &Path) -> io
 /// and forbids a namespace only the jail makes (systemd's
 /// `RestrictNamespaces=` without `net`, say) would start a daemon whose
 /// every git in a job repo fails, and no fix, review or engage could end.
-/// `private` as [`Sandbox::for_worker`] takes them, hidden as there.
+/// `private` as [`Sandbox::for_worker`] takes them, hidden as there; and
+/// `session`, the paths under `$HOME` each worker's session has of its own
+/// ([`SessionHome`]), shown as for a worker, so what would make every
+/// worker's sandbox fail there (a path the view shows too) stops the
+/// daemon here.
 pub fn check(
     project_root: &Path,
     work_root: &Path,
     private: &[PathBuf],
     program: &str,
     extra_paths: &[PathBuf],
+    session: &[(&str, MountKind)],
 ) -> anyhow::Result<()> {
     bwrap()?;
     setpriv()?;
@@ -2477,7 +2737,7 @@ pub fn check(
     let hidden: Vec<PathBuf> = std::iter::once(work_root.to_path_buf())
         .chain(private.iter().cloned())
         .collect();
-    let probed = probe_in(&probe, &hidden, program, extra_paths).map_err(|e| {
+    let probed = probe_in(&probe, &hidden, program, (extra_paths, session)).map_err(|e| {
         anyhow::anyhow!(
             "cannot start a worker sandbox for {} ({e}). hunter runs every worker under bwrap \
              and starts none without it. Needs bubblewrap 0.11 or later (0.12 recommended), \
@@ -2576,12 +2836,15 @@ fn landlock_scopes() -> anyhow::Result<()> {
 /// alternates, naming the clone's objects as the daemon does, lead to
 /// them (a work root reached through a symlink, [`clone_objects`]).
 /// `private` hidden as a worker's are: the probe's work root is `probe`,
-/// in the real one.
+/// in the real one. `session`'s paths shown from the probe's workspace as
+/// a worker's session's are from its agent directory, and checked there
+/// where the home layer is shown at `$HOME` (one covered as hunter's own,
+/// the home being its root, is not: its workers run with an empty home).
 fn probe_in(
     probe: &Path,
     private: &[PathBuf],
     program: &str,
-    extra_paths: &[PathBuf],
+    (extra_paths, session): (&[PathBuf], &[(&str, MountKind)]),
 ) -> io::Result<()> {
     use std::io::Read as _;
     let ws = Workspace::for_chain(probe, &probe.join("clone"), 0).of_repo(0);
@@ -2598,6 +2861,11 @@ fn probe_in(
     let (upper, work, seen) = (probe.join("upper"), probe.join("work"), probe.join("seen"));
     fs::create_dir_all(&upper)?;
     fs::create_dir_all(&work)?;
+    let session = SessionHome {
+        within: &ws.root,
+        dir: PathBuf::from("agent-session/user-home"),
+        paths: session,
+    };
     let mut sandbox = Sandbox::for_worker(
         probe,
         private,
@@ -2605,8 +2873,13 @@ fn probe_in(
         &probe.join("target"),
         extra_paths,
         program,
+        Some(&session),
     )?;
     sandbox.args.overlay(&lower, &upper, &work, &seen);
+    // Where the home layer is shown at `$HOME` (not covered as hunter's
+    // own, a home that is hunter's root): the session's paths are checked
+    // there.
+    fs::write(home_layer(probe, 0).join(HOME_DIR).join(PROBE_HOME), b"")?;
     let found = std::mem::replace(&mut sandbox.program, PathBuf::from("/bin/sh"));
     let mut cmd = sandbox.command()?;
     cmd.arg("-c")
@@ -2614,10 +2887,16 @@ fn probe_in(
             "test -e \"$0\" || { echo \"the overlay $0 is not there\" >&2; exit 1; }\n\
              test -x \"$1\" || { echo \"$1, the worker program, is not there to run\" >&2; exit 1; }\n\
              objects=$(cat .git/objects/info/alternates)\n\
-             test -d \"$objects\" || { echo \"the clone's objects $objects, which a job repo borrows, are not there\" >&2; exit 1; }",
+             test -d \"$objects\" || { echo \"the clone's objects $objects, which a job repo borrows, are not there\" >&2; exit 1; }\n\
+             shift\n\
+             test -e \"$HOME/$1\" || exit 0\n\
+             shift\n\
+             for path; do test -e \"$HOME/$path\" || { echo \"$HOME/$path, which each worker's session has of its own, is not there\" >&2; exit 1; }; done",
         )
         .arg(seen.join("probe"))
         .arg(found)
+        .arg(PROBE_HOME)
+        .args(session.paths.iter().map(|(at, _)| at))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

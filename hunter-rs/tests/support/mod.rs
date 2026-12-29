@@ -895,6 +895,7 @@ pub fn done() -> RunResult {
         exit_code: Some(0),
         killed_reason: None,
         tokens_new: 1_000,
+        tokens_worked: 1_000,
         calls: 1,
         session_file: None,
         duration_s: 0.1,

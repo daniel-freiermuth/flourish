@@ -102,6 +102,7 @@ fn stopped_worker(reason: &'static str, leaves_session: bool) -> ScriptedBackend
             exit_code: None,
             killed_reason: Some(reason.to_owned()),
             tokens_new: 30_000,
+            tokens_worked: 30_000,
             calls: 4,
             session_file: session,
             duration_s: 1.0,
@@ -309,6 +310,7 @@ fn died_worker(tokens_new: i64, leaves_session: bool) -> ScriptedBackend {
             exit_code: Some(1),
             killed_reason: None,
             tokens_new,
+            tokens_worked: tokens_new,
             calls: 26,
             session_file: session,
             duration_s: 1.0,
@@ -497,6 +499,7 @@ async fn a_killed_resume_of_an_analysis_chain_is_counted() {
             exit_code: None,
             killed_reason: Some(if fresh { "cap" } else { "unmetered" }.to_owned()),
             tokens_new: 30_000,
+            tokens_worked: 30_000,
             calls: 4,
             session_file: session,
             duration_s: 1.0,
@@ -1734,6 +1737,74 @@ async fn the_loop_guard_trips_on_cycles_that_move_nothing_on_and_lets_go() {
             "#{fid}: 4 cycles in a row left its work as it was (the last: done)"
         )),
         "{errors:?}"
+    );
+}
+
+/// What a cycle spent is no move on: a job of the finding that recorded
+/// spend and work (`tokens_new`, `tokens_worked`) and nothing else leaves
+/// its place's mark as it was, so the guard counts a worker that ran and
+/// recorded nothing however much it paid; the checkpoint a paused run
+/// leaves for its resume (`finding_work.checkpoint_job_id`) is one.
+#[tokio::test]
+async fn spend_and_work_alone_leave_the_work_mark_as_it_was() {
+    use hunter::store::JobPlace;
+    let (dir, store, _cfg) = two_repos_for_selection("loop-guard-spend", true).await;
+    let (fid, _) = store
+        .upsert_finding(
+            1,
+            &FindingInsert {
+                fingerprint: "fp-spend".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                summary: "a bug".to_owned(),
+                ..Default::default()
+            },
+            "bug",
+            None,
+        )
+        .await
+        .unwrap();
+    let place = JobPlace::Finding(fid);
+    let before = store.work_mark(place).await.unwrap();
+    let pool = support::open_pool(dir.join("rotation-select.db")).await;
+    for (id, state, worked) in [(40, "failed", 0), (41, "done", 5_000)] {
+        sqlx::query(
+            "INSERT INTO jobs (id, kind, repo_id, finding_id, state, tokens_new, \
+                               tokens_worked, calls, started_at, finished_at) \
+             VALUES (?1, 'fix', 1, ?2, ?3, 8000, ?4, 3, 1, 2)",
+        )
+        .bind(id)
+        .bind(fid)
+        .bind(state)
+        .bind(worked)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(store.work_mark(place).await.unwrap(), before, "spend alone");
+
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, repo_id, finding_id, state, tokens_new, tokens_worked, \
+                           started_at, finished_at) \
+         VALUES (42, 'fix', 1, ?1, 'suspended', 8000, 5000, 1, 2)",
+    )
+    .bind(fid)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO finding_work (finding_id, kind, streak, checkpoint_job_id) \
+         VALUES (?1, 'fix', 0, 42) \
+         ON CONFLICT (finding_id, kind) DO UPDATE SET checkpoint_job_id = 42",
+    )
+    .bind(fid)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_ne!(
+        store.work_mark(place).await.unwrap(),
+        before,
+        "a pause's checkpoint moves the work on"
     );
 }
 

@@ -197,12 +197,11 @@ fn test_defaults_load_from_a_config_naming_only_the_model() {
     assert_eq!(cfg.root, Path::new(dir.path()));
 }
 
-/// Anthropic workers reach the provider through the auth gateway with
-/// `--api-key`, which omp accepts only with `--model`: a config whose hunt
-/// or fix workers would get no model is refused at load, naming the key.
-/// Other providers' workers keep omp's own default model.
+/// Workers have no model settings of their own and are told their model
+/// with `--model`, whichever the provider: a config whose hunt or fix
+/// workers would get no model is refused at load, naming the key.
 #[test]
-fn models_are_required_for_anthropic() {
+fn models_are_required_for_every_provider() {
     let dir = TempDir::new("cfg-models");
     for missing in [
         "{}",
@@ -210,6 +209,8 @@ fn models_are_required_for_anthropic() {
         r#"{"models": {"hunt": "opus"}}"#,
         r#"{"models": {"fix": "opus"}}"#,
         r#"{"backend": {"llmProvider": "anthropic"}, "models": {"default": null}}"#,
+        r#"{"backend": {"llmProvider": "openai-codex"}}"#,
+        r#"{"backend": {"llmProvider": "github-copilot"}, "models": {"hunt": "gpt-4.1"}}"#,
     ] {
         let e = format!("{:#}", load_raw(&dir, missing).expect_err(missing));
         assert!(e.contains("models.default"), "{missing}: {e}");
@@ -219,8 +220,8 @@ fn models_are_required_for_anthropic() {
     for named in [
         r#"{"models": {"default": "opus"}}"#,
         r#"{"models": {"hunt": "opus", "fix": "sonnet"}}"#,
-        r#"{"backend": {"llmProvider": "openai-codex"}}"#,
-        r#"{"backend": {"llmProvider": "github-copilot"}}"#,
+        r#"{"backend": {"llmProvider": "openai-codex"}, "models": {"default": "openai-codex/gpt-5.6-sol"}}"#,
+        r#"{"backend": {"llmProvider": "github-copilot"}, "models": {"default": "github-copilot/gpt-4.1"}}"#,
     ] {
         load_raw(&dir, named).expect(named);
     }

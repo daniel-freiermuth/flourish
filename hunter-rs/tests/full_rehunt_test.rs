@@ -176,6 +176,7 @@ fn suspended_at_cap(tree: &Path) -> RunResult {
         exit_code: None,
         killed_reason: Some("cap".to_owned()),
         tokens_new: 30_000,
+        tokens_worked: 30_000,
         calls: 3,
         session_file: Some(file.to_string_lossy().into_owned()),
         duration_s: 1.0,

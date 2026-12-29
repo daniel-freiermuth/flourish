@@ -284,6 +284,7 @@ fn suspended_at_cap(session: &Path) -> RunResult {
         exit_code: None,
         killed_reason: Some("cap".to_owned()),
         tokens_new: 30_000,
+        tokens_worked: 30_000,
         calls: 3,
         session_file: Some(file.to_string_lossy().into_owned()),
         duration_s: 1.0,
@@ -367,6 +368,7 @@ async fn suspend_then_resume_a_hunt(f: &Fixture) -> (String, String, Seen, Seen,
             exit_code: Some(0),
             killed_reason: None,
             tokens_new: 1_600,
+            tokens_worked: 1_600,
             calls: 1,
             session_file: Some(file.to_string_lossy().into_owned()),
             duration_s: 1.0,
@@ -481,8 +483,11 @@ async fn made_workspace(f: &Fixture, id: i64, state: &str, finished_at: i64) -> 
 }
 
 /// The sweep keeps a checkpoint's tree, releases a terminal chain's tree
-/// but keeps its transcript, and removes the whole workspace once the
-/// chain finished more than the retention period ago.
+/// with every session's omp agent directory (the chain's own and a review
+/// round's a dead daemon left, each as itself: a link there is removed,
+/// not followed, and one its worker closed goes too) but keeps its
+/// transcript, and removes the whole workspace once the chain finished
+/// more than the retention period ago.
 #[tokio::test]
 async fn the_sweep_releases_only_finished_chains_and_ages_out_their_sessions() {
     let f = fixture("ws-sweep", "main").await;
@@ -502,11 +507,34 @@ async fn the_sweep_releases_only_finished_chains_and_ages_out_their_sessions() {
     // The work item lets go of it: given up, superseded, or the repo's
     // work started over. The row stays `suspended`, as it ended.
     support::point_repo_checkpoint(&f.pool, 1, "hunt", None).await;
+    let outside = support::TempDir::new("ws-sweep-outside");
+    std::fs::write(outside.join("keep"), "the operator's\n").unwrap();
+    for agent in ["agent-session", "agent-review-10-1"] {
+        std::fs::create_dir_all(ws.root.join(agent)).unwrap();
+        std::fs::write(ws.root.join(agent).join("models.db"), "omp's").unwrap();
+    }
+    std::os::unix::fs::symlink(outside.path(), ws.root.join("agent-review-10-2")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let closed = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(ws.root.join("agent-review-10-1"), closed).unwrap();
+    }
     let report = workspace::sweep(&support::admin(&f.store), &f.cfg.work_root, now, None)
         .await
         .unwrap();
     assert_eq!(report.trees_released, 1);
     assert!(!ws.tree.exists(), "a finished chain's tree is released");
+    for agent in ["agent-session", "agent-review-10-1", "agent-review-10-2"] {
+        assert!(
+            std::fs::symlink_metadata(ws.root.join(agent)).is_err(),
+            "{agent} outlived the chain"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep")).unwrap(),
+        "the operator's\n",
+        "the link was not followed"
+    );
     assert!(
         git(&f.clone, &["for-each-ref", "refs/hunter/chains/10"]).is_empty(),
         "and its refs in the clone go with it"
@@ -2658,6 +2686,7 @@ async fn a_jail_covers_the_database_a_system_directory_shows() {
         std::slice::from_ref(&db),
         "sh",
         &[],
+        &[],
     )
     .unwrap();
     let ws = a_job_repo(&f, 7).await;
@@ -3860,6 +3889,7 @@ async fn a_cold_job_fetches_the_clone_but_never_moves_its_checkout() {
         exit_code: Some(0),
         killed_reason: None,
         tokens_new: 1_000,
+        tokens_worked: 1_000,
         calls: 1,
         session_file: None,
         duration_s: 1.0,

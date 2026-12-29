@@ -4,7 +4,17 @@
 use std::fs;
 use std::path::PathBuf;
 
-use hunter::backends::omp_scavenge::harness;
+use hunter::backends::omp_scavenge::harness::{self, Spend};
+
+/// A [`Spend`] of `tokens` over `calls`, `worked` of them the
+/// conversation's turns'.
+fn spend(tokens: i64, calls: i64, worked: i64) -> Spend {
+    Spend {
+        tokens,
+        calls,
+        worked,
+    }
+}
 
 mod support;
 use support::TempDir;
@@ -27,9 +37,8 @@ fn test_ledger_usage_sums_tokens() {
         ),
     )
     .unwrap();
-    let (tokens, calls) = harness::ledger_usage(&file).unwrap();
-    assert_eq!(tokens, 525); // (100+50+25) + (200+100+50)
-    assert_eq!(calls, 2);
+    // (100+50+25) + (200+100+50), all turns
+    assert_eq!(harness::ledger_usage(&file).unwrap(), spend(525, 2, 525));
 }
 
 #[test]
@@ -46,10 +55,8 @@ fn test_ledger_usage_skips_non_assistant() {
         ),
     )
     .unwrap();
-    let (tokens, calls) = harness::ledger_usage(&file).unwrap();
     // Only the assistant record counts
-    assert_eq!(tokens, 15);
-    assert_eq!(calls, 1);
+    assert_eq!(harness::ledger_usage(&file).unwrap(), spend(15, 1, 15));
 }
 
 /// omp appends a record and its newline separately, so the meter can
@@ -68,7 +75,7 @@ fn test_ledger_usage_tolerates_a_torn_final_line() {
         ),
     )
     .unwrap();
-    assert_eq!(harness::ledger_usage(&file).unwrap(), (175, 1));
+    assert_eq!(harness::ledger_usage(&file).unwrap(), spend(175, 1, 175));
 }
 
 /// A broken line with records after it is not a write in progress: the
@@ -121,7 +128,7 @@ fn test_ledger_usage_empty_file() {
     let dir = TempDir::new("lu-empty");
     let file = dir.join("empty.jsonl");
     fs::write(&file, "").unwrap();
-    assert_eq!(harness::ledger_usage(&file).unwrap(), (0, 0));
+    assert_eq!(harness::ledger_usage(&file).unwrap(), Spend::default());
 }
 
 #[test]
@@ -133,7 +140,70 @@ fn test_ledger_usage_no_usage_field() {
         r#"{"timestamp":"2026-07-23T15:00:00.000Z","message":{"role":"assistant","content":"hi"}}"#,
     )
     .unwrap();
-    assert_eq!(harness::ledger_usage(&file).unwrap(), (0, 0));
+    assert_eq!(harness::ledger_usage(&file).unwrap(), Spend::default());
+}
+
+/// omp's side calls -- here the effort judgment of `auto` thinking, a
+/// record as omp 19 writes it -- leave no assistant message but a
+/// `model_usage` record with the usage at the top level. It is spend:
+/// its tokens and the call count, beside the turn's; it is not work,
+/// which is the turn's alone.
+#[test]
+fn test_ledger_usage_counts_side_calls() {
+    let dir = TempDir::new("lu-side");
+    let file = dir.join("test.jsonl");
+    fs::write(
+        &file,
+        concat!(
+            r#"{"type":"model_usage","id":"92da9c96","parentId":"04ea22c1","timestamp":"2026-12-04T06:14:30.500Z","runtime":{"version":"19.4.2"},"purpose":"auto-thinking","api":"anthropic-messages","provider":"anthropic","model":"claude-haiku-4-5","usage":{"input":425,"output":4,"cacheRead":0,"cacheWrite":0,"totalTokens":429,"cost":{"input":0.00085,"output":4e-05,"cacheRead":0,"cacheWrite":0,"total":0.00089}}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","usage":{"input":10,"output":45,"cacheRead":0,"cacheWrite":11128}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        harness::ledger_usage(&file).unwrap(),
+        spend(429 + 11_183, 2, 11_183)
+    );
+}
+
+/// A worker its provider refused at the conversation's first turn, after
+/// omp's effort judgment: spend (the judgment), no work (the refused
+/// turn is an assistant message with all-zero usage).
+#[test]
+fn test_ledger_usage_a_turn_refused_after_the_judgment_spent_but_did_no_work() {
+    let dir = TempDir::new("lu-refused");
+    let file = dir.join("test.jsonl");
+    fs::write(
+        &file,
+        concat!(
+            r#"{"type":"model_usage","purpose":"auto-thinking","usage":{"input":425,"output":4,"cacheWrite":0}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","stopReason":"error","errorMessage":"model_not_supported","usage":{"input":0,"output":0,"cacheWrite":0}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(harness::ledger_usage(&file).unwrap(), spend(429, 2, 0));
+}
+
+/// A side call's usage that lacks a token field is unmeterable, as a
+/// turn's is: not free.
+#[test]
+fn test_ledger_usage_rejects_a_side_call_missing_a_token_field() {
+    let dir = TempDir::new("lu-side-drift");
+    let file = dir.join("test.jsonl");
+    fs::write(
+        &file,
+        concat!(
+            r#"{"type":"model_usage","purpose":"auto-thinking","usage":{"input":425,"output":4}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let err = harness::ledger_usage(&file).unwrap_err();
+    assert!(format!("{err:#}").contains("cacheWrite"), "got: {err:#}");
 }
 
 // ============================================================
@@ -194,9 +264,9 @@ fn test_ledger_dir_usage_counts_nested_subagent_transcripts() {
     // Not a ledger: sibling artifacts omp keeps next to subagent transcripts.
     fs::write(run.join(stem).join("Recovery.md"), "notes").unwrap();
 
-    let (session_file, tokens, calls) = harness::ledger_dir_usage(&run).unwrap().unwrap();
-    assert_eq!(tokens, 175 + 1300 + 15 + 3);
-    assert_eq!(calls, 4);
+    let (session_file, total) = harness::ledger_dir_usage(&run).unwrap().unwrap();
+    let tokens = 175 + 1300 + 15 + 3;
+    assert_eq!(total, spend(tokens, 4, tokens));
     assert_eq!(
         session_file, top,
         "the run's own transcript, not a subagent's"
@@ -232,6 +302,6 @@ fn test_ledger_dir_usage_ignores_scratch_jsonl() {
 
     assert_eq!(
         harness::ledger_dir_usage(&run).unwrap(),
-        Some((top, 175, 1))
+        Some((top, spend(175, 1, 175)))
     );
 }
