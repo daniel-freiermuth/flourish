@@ -281,3 +281,141 @@ async fn a_repos_scan_tree_has_one_lease_at_a_time() {
         .await
         .unwrap();
 }
+
+/// A repo at `dir` whose one commit has `files` (path, content); its sha.
+fn repo_with(dir: &std::path::Path, files: &[(&str, &str)]) -> String {
+    std::fs::create_dir_all(dir).unwrap();
+    support::git(dir, &["init", "-q"]);
+    for (path, content) in files {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
+    support::git(dir, &["add", "-A"]);
+    support::git(dir, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    support::git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+/// A repo's name, its files, and the `.gitattributes` that uses LFS.
+type LfsCase<'a> = (&'a str, &'a [(&'a str, &'a str)], Option<&'a str>);
+
+/// Git LFS is found by the repo's content at the commit: a `.gitattributes`
+/// assigning `filter=lfs` in a subdirectory, or a macro defining it; not a
+/// comment, an unset (`-filter=lfs` is no assignment, nor `!filter`), a
+/// pattern that only names it, or another filter. A commit git cannot read
+/// is an error, not "no LFS".
+#[test]
+fn git_lfs_is_found_by_the_repos_attributes_at_the_commit() {
+    use hunter::clones::uses_lfs;
+    let dir = TempDir::new("lfs-detect");
+    let cases: &[LfsCase] = &[
+        (
+            "sub",
+            &[(
+                "assets/deep/.gitattributes",
+                "*.psd filter=lfs diff=lfs -text\n",
+            )],
+            Some("assets/deep/.gitattributes"),
+        ),
+        (
+            "macro",
+            &[(
+                ".gitattributes",
+                "[attr]big filter=lfs diff=lfs\n*.bin big\n",
+            )],
+            Some(".gitattributes"),
+        ),
+        (
+            "quoted",
+            &[(".gitattributes", "\"a \\\" b.bin\" filter=lfs\n")],
+            Some(".gitattributes"),
+        ),
+        (
+            // The attributes start right after the closing quote.
+            "quoted-tight",
+            &[(".gitattributes", "\"a b.bin\"filter=lfs\n")],
+            Some(".gitattributes"),
+        ),
+        (
+            // An odd number of characters before the closing quote.
+            "quoted-odd",
+            &[(".gitattributes", "\"abc\" filter=lfs\n")],
+            Some(".gitattributes"),
+        ),
+        (
+            // An escaped quote does not end the pattern, which only names
+            // the filter.
+            "quoted-escaped",
+            &[(".gitattributes", "\"a \\\" filter=lfs b\" text\n")],
+            None,
+        ),
+        (
+            "none",
+            &[(
+                ".gitattributes",
+                "# *.bin filter=lfs\n  #x filter=lfs\n*.bin -filter=lfs\n*.png !filter\n\
+                 filter=lfs text\n\"filter=lfs\" text\n*.c filter=indent\n",
+            )],
+            None,
+        ),
+        ("plain", &[("README", "filter=lfs in prose\n")], None),
+    ];
+    for (name, files, want) in cases {
+        let repo = dir.join(name);
+        let sha = repo_with(&repo, files);
+        assert_eq!(uses_lfs(&repo, &sha).unwrap().as_deref(), *want, "{name}");
+    }
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    assert!(uses_lfs(&dir.join("plain"), missing).is_err());
+}
+
+/// The LFS check reads the repo's content whatever the operator's git
+/// config and the repo's own attributes say about `git grep`: line numbers,
+/// columns, color, a pattern type, full names and submodule recursion
+/// turned on change nothing (a commented-out LFS line stays a comment),
+/// and a `.gitattributes` covered by `* -diff` or `* binary` is read all
+/// the same (`-I` skipped it as binary).
+#[test]
+fn git_lfs_is_found_whatever_grep_config_and_diff_attributes_say() {
+    use hunter::clones::uses_lfs;
+    let dir = TempDir::new("lfs-grep-pinned");
+    let configured = |name: &str, files: &[(&str, &str)]| {
+        let repo = dir.join(name);
+        let sha = repo_with(&repo, files);
+        for (key, value) in [
+            ("grep.lineNumber", "true"),
+            ("grep.column", "true"),
+            ("color.grep", "always"),
+            ("grep.patternType", "perl"),
+            ("grep.fullName", "false"),
+            ("submodule.recurse", "true"),
+        ] {
+            support::git(&repo, &["config", key, value]);
+        }
+        (repo, sha)
+    };
+
+    let (repo, sha) = configured(
+        "commented",
+        &[(".gitattributes", "# *.psd filter=lfs diff=lfs -text\n")],
+    );
+    assert_eq!(uses_lfs(&repo, &sha).unwrap(), None, "a comment is no use");
+
+    for (name, attributes) in [
+        (
+            "no-diff",
+            "* -diff\n*.psd filter=lfs diff=lfs merge=lfs -text\n",
+        ),
+        (
+            "binary",
+            "* binary\n*.psd filter=lfs diff=lfs merge=lfs -text\n",
+        ),
+    ] {
+        let (repo, sha) = configured(name, &[("sub/.gitattributes", attributes)]);
+        assert_eq!(
+            uses_lfs(&repo, &sha).unwrap().as_deref(),
+            Some("sub/.gitattributes"),
+            "{name}"
+        );
+    }
+}

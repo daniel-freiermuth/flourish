@@ -916,6 +916,37 @@ while :; do sleep 0.1; done"#,
     assert!(!cgroup.exists(), "{} left", cgroup.display());
 }
 
+/// A program that nests cgroups below its own, lifting the limit on its own
+/// cgroup first, gets no deeper than the unit's limit, so they all go with
+/// it.
+#[test]
+fn cgroups_nested_below_a_childs_are_bounded_and_go_with_it() {
+    support::private_cgroup("child-nested-cgroups");
+    let dir = TempDir::new("child-nested-cgroups");
+    let mut child = start_sh(
+        dir.path(),
+        r#"at=$PWD
+cd "/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)"
+echo max > cgroup.max.depth
+n=0
+while [ $n -lt 100 ] && mkdir c; do cd c; n=$((n+1)); done
+echo $n > "$at/part" && mv "$at/part" "$at/n"
+sleep 60"#,
+    );
+    let cgroup = cgroup_of(child.id());
+    assert!(eventually(GONE_WITHIN, || dir.join("n").exists()));
+
+    child.kill_tree();
+
+    let n: usize = std::fs::read_to_string(dir.join("n"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((8..40).contains(&n), "{n} cgroups deep");
+    assert!(!cgroup.exists());
+}
+
 /// How many processes are in the cgroup `dir` itself.
 fn members_of(dir: &Path) -> usize {
     std::fs::read_to_string(dir.join("cgroup.procs"))

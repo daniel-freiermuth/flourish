@@ -247,6 +247,7 @@ impl Recovered {
                 store: self.store,
                 status: crate::activity::JobStatus::default(),
                 holdback: crate::scheduler::EngageHoldback::default(),
+                guard: crate::scheduler::LoopGuard::default(),
                 stop: None,
             },
             admin,
@@ -266,6 +267,8 @@ pub struct JobAuthority {
     /// The engages the lane's cycles may not pick yet
     /// ([`Self::hold_back_engages`]).
     holdback: crate::scheduler::EngageHoldback,
+    /// What the lane's last cycles ended with ([`Self::observe`]).
+    guard: crate::scheduler::LoopGuard,
     /// The daemon's shutdown latch ([`Self::stop_on`]): what a runner
     /// with several worker runs asks before starting the next one.
     stop: Option<tokio::sync::watch::Receiver<bool>>,
@@ -293,6 +296,16 @@ impl JobAuthority {
         self.holdback = holdback;
     }
 
+    /// Note the cycle that ended with `summary`: a place the lane's cycles
+    /// keep failing or skipping on with nothing counted is passed over by
+    /// the cycles opened from now on, for a while
+    /// ([`crate::scheduler::LoopGuard`]).
+    pub async fn observe(&mut self, summary: &crate::scheduler::CycleSummary) {
+        self.guard
+            .observe(&self.store, summary, crate::util::now_ms())
+            .await;
+    }
+
     /// Let this lane's cycles see `stop`, the daemon's shutdown latch
     /// ([`CycleScope::stopping`]).
     pub fn stop_on(&mut self, stop: tokio::sync::watch::Receiver<bool>) {
@@ -305,6 +318,7 @@ impl JobAuthority {
         CycleScope {
             store: JobStore::of(&Owner(()), self.store.clone()),
             holdback: self.holdback.clone(),
+            cooling: self.guard.cooling(crate::util::now_ms()),
             stop: self.stop.clone(),
             _jobs: PhantomData,
         }
@@ -318,6 +332,7 @@ impl JobAuthority {
         CycleScope {
             store: JobStore::of(&Owner(()), self.store.clone()),
             holdback: crate::scheduler::EngageHoldback::default(),
+            cooling: Vec::new(),
             stop: self.stop,
             _jobs: PhantomData,
         }
@@ -499,6 +514,8 @@ pub struct CycleScope<'a> {
     store: JobStore,
     /// The engages this cycle may not pick ([`JobAuthority::hold_back_engages`]).
     holdback: crate::scheduler::EngageHoldback,
+    /// The places this cycle passes over ([`JobAuthority::observe`]).
+    cooling: Vec<crate::store::JobPlace>,
     stop: Option<tokio::sync::watch::Receiver<bool>>,
     _jobs: PhantomData<&'a mut JobAuthority>,
 }
@@ -512,6 +529,12 @@ impl CycleScope<'_> {
     /// The engages this cycle may not pick yet: `pick_next` skips them.
     pub const fn engage_holdback(&self) -> &crate::scheduler::EngageHoldback {
         &self.holdback
+    }
+
+    /// The places the lane's [`crate::scheduler::LoopGuard`] has this cycle
+    /// pass over: `select` takes them as busy.
+    pub fn cooling(&self) -> &[crate::store::JobPlace] {
+        &self.cooling
     }
 
     /// Whether the daemon is shutting down. A cycle already running

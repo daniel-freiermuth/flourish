@@ -84,7 +84,7 @@ impl Fixture {
         // production poll would make each of these tests a 2 s test.
         let mut cfg = support::load_config(dir.path());
         cfg.poll_s = 0.02;
-        let ws = Workspace::for_chain(&cfg.work_root, &dir.join("clone"), 1);
+        let ws = Workspace::for_chain(&cfg.work_root, &dir.join("clone"), 1).of_repo(1);
         std::fs::create_dir_all(&ws.tree).expect("create the chain's tree");
 
         Self {
@@ -302,9 +302,10 @@ fn worker_without_a_ledger_is_flagged_unmetered_despite_exit_zero() {
     assert_eq!(res.session_file, None);
 }
 
-/// A daemon killed outright stops its worker's spending at least: omp is
-/// started with SIGTERM as its parent-death signal, from the thread that
-/// waits for the whole run (`Command::die_with_spawner`).
+/// A daemon killed outright stops its worker's spending at least: bwrap,
+/// started from the thread that waits for the whole run, dies with it
+/// (`Command::die_with_spawner`), and omp dies with bwrap: SIGKILL, from
+/// `--die-with-parent` (`hunter::sandbox`).
 #[test]
 fn the_worker_is_started_to_die_with_the_daemon() {
     let fx = Fixture::new("pdeathsig");
@@ -321,8 +322,8 @@ fn the_worker_is_started_to_die_with_the_daemon() {
         .collect();
     assert_eq!(
         signals,
-        ["15"],
-        "SIGTERM; the worker said {:?}",
+        ["9"],
+        "SIGKILL; the worker said {:?}",
         res.stdout_tail
     );
 }
@@ -412,6 +413,136 @@ fn cap_kill_fires_while_the_worker_is_still_running() {
         res.duration_s < 5.0,
         "killed on crossing the cap, not after the worker's own sleep: {}s",
         res.duration_s
+    );
+}
+
+/// A capped worker gets SIGTERM and the time to act on it, as the
+/// cgroup's end promises every process in it: bwrap, which would die of
+/// that SIGTERM and SIGKILL the worker with it (`--die-with-parent`),
+/// ignores it and waits for the worker instead (`hunter::sandbox`).
+#[test]
+fn a_capped_worker_gets_sigterm_and_its_cleanup_runs() {
+    let fx = Fixture::new("cap-term");
+    fx.bins.script(
+        "omp",
+        &format!(
+            "trap 'sleep 0.3; touch termed; exit 0' TERM\n{ledger}\
+             while :; do sleep 0.05; done",
+            ledger = ledger_sh(&[(400_000, 50_000, 50_000)])
+        ),
+    );
+
+    let res = fx.run(Some(1_000), 30);
+
+    assert_eq!(res.killed_reason.as_deref(), Some("cap"));
+    assert!(
+        fx.ws.tree.join("termed").exists(),
+        "the worker's SIGTERM handler ran: {:?}",
+        res.stdout_tail
+    );
+}
+
+/// Shell that takes the files the daemon ends a run through from the
+/// worker's own cgroup (bound into its sandbox read-write; worker and
+/// daemon are one uid) and `touch`es `locked` once that worked:
+/// `cgroup.events` unreadable (once read as an empty cgroup),
+/// `cgroup.kill`, `cgroup.procs` and `cgroup.freeze` too. It ignores
+/// SIGTERM, so only a SIGKILL ends it. Then whatever the test puts
+/// between, then [`KEEP_LOCKING`].
+const CGROUP_LOCKOUT: &str = "trap '' TERM\n\
+    cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
+    lock() { chmod 000 \"$cg/cgroup.events\" \"$cg/cgroup.kill\" \"$cg/cgroup.procs\" \
+    \"$cg/cgroup.freeze\"; }\n\
+    lock && touch locked\n";
+
+/// Keep taking them, so no change back by the daemon holds.
+const KEEP_LOCKING: &str = "while :; do lock 2>/dev/null; done\n";
+
+/// `fx`'s run with `cap_tokens` and `max_wall_s`, which must end within a
+/// minute: a run that hangs fails the test rather than the suite.
+fn ending_run(fx: &Fixture, cap_tokens: Option<i64>, max_wall_s: i64) -> RunResult {
+    let (cfg, ws) = (fx.cfg.clone(), fx.ws.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(harness::run_worker(
+            &cfg,
+            &ws,
+            PROMPT,
+            cap_tokens,
+            max_wall_s,
+            None,
+            None,
+            None,
+            &Leash::default(),
+        ));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the run did not end")
+}
+
+/// A worker that takes its cgroup's files from the daemon is still ended
+/// at the wall clock: after the grace its bwrap is killed outright, and
+/// with it every process of the sandbox, whatever the files say.
+#[test]
+fn a_worker_locking_its_cgroup_still_ends_at_the_wall_clock() {
+    let fx = Fixture::new("cgroup-lockout-wall");
+    fx.bins.script(
+        "omp",
+        &format!(
+            "{CGROUP_LOCKOUT}{}{KEEP_LOCKING}",
+            ledger_sh(&[(1000, 200, 50)])
+        ),
+    );
+
+    let res = ending_run(&fx, Some(1_000_000), 2);
+
+    assert!(fx.ws.tree.join("locked").exists(), "{}", res.stdout_tail);
+    assert_eq!(res.killed_reason.as_deref(), Some("wallclock"));
+    assert_eq!(support::processes_in(&fx.ws.tree), 0);
+}
+
+/// The same at the token cap.
+#[test]
+fn a_worker_locking_its_cgroup_still_ends_at_the_cap() {
+    let fx = Fixture::new("cgroup-lockout-cap");
+    fx.bins.script(
+        "omp",
+        &format!(
+            "{CGROUP_LOCKOUT}{}{KEEP_LOCKING}",
+            ledger_sh(&[(400_000, 50_000, 50_000)])
+        ),
+    );
+
+    let res = ending_run(&fx, Some(1_000), 30);
+
+    assert!(fx.ws.tree.join("locked").exists(), "{}", res.stdout_tail);
+    assert_eq!(res.killed_reason.as_deref(), Some("cap"));
+    assert_eq!(support::processes_in(&fx.ws.tree), 0);
+}
+
+/// A worker that took its cgroup's files once, and leaves them so, has
+/// them taken back at its end (`child::reclaim`): its SIGTERM reaches it
+/// through the cgroup, and its cleanup runs.
+#[test]
+fn a_worker_that_locked_its_cgroup_once_still_gets_its_sigterm() {
+    let fx = Fixture::new("cgroup-lockout-reclaimed");
+    fx.bins.script(
+        "omp",
+        &format!(
+            "{CGROUP_LOCKOUT}trap 'touch termed; exit 0' TERM\n{}\
+             while :; do sleep 0.05; done",
+            ledger_sh(&[(400_000, 50_000, 50_000)])
+        ),
+    );
+
+    let res = ending_run(&fx, Some(1_000), 30);
+
+    assert!(fx.ws.tree.join("locked").exists(), "{}", res.stdout_tail);
+    assert_eq!(res.killed_reason.as_deref(), Some("cap"));
+    assert!(
+        fx.ws.tree.join("termed").exists(),
+        "the worker's SIGTERM handler ran: {}",
+        res.stdout_tail
     );
 }
 
@@ -674,7 +805,9 @@ fn a_workers_git_runs_ssh_without_connection_sharing() {
     let _own = fx.bins.unset_env("GIT_SSH_COMMAND");
     let _own_ssh = fx.bins.unset_env("GIT_SSH");
     fx.bins.script("ssh", "exit 1");
-    let work = TempDir::new("worker-ssh-work");
+    // Hidden like a real work root: the sandbox shows the wrapper's
+    // directory of its own accord (`child::ssh_wrapper_dir`).
+    let work = TempDir::hidden("worker-ssh-work");
     hunter::child::install_ssh_wrapper(work.path());
     fx.bins.script(
         "omp",
@@ -699,6 +832,11 @@ fn a_workers_git_runs_ssh_without_connection_sharing() {
     assert_eq!(calls.len(), 1, "git ran ssh once: {calls:?}");
     assert!(
         calls[0].windows(2).any(|w| w == ["-o", "ControlPath=none"]),
+        "{calls:?}"
+    );
+    // In its sandbox ssh reads no system config it cannot trust there.
+    assert!(
+        calls[0].windows(2).any(|w| w == ["-F", "/dev/null"]),
         "{calls:?}"
     );
 }
@@ -735,7 +873,12 @@ fn a_worker_that_ended_in_time_is_not_killed_at_the_wall_clock_by_its_leftovers(
 /// that a cap kill.
 #[test]
 fn a_worker_that_ended_is_not_capped_by_its_leftovers() {
-    let fx = Fixture::new("leftover-cap");
+    let mut fx = Fixture::new("leftover-cap");
+    // No meter tick while it runs: the first look after the spawn is the
+    // one its exit wakes. A tick between its last ledger write and its
+    // exit (the sandbox's bwrap, which the harness waits for, exits a
+    // moment after omp) would rightly cap a worker still running.
+    fx.cfg.poll_s = 600.0;
     fx.bins.script(
         "omp",
         &format!(
@@ -814,18 +957,23 @@ fn a_cut_leash_kills_the_worker() {
 /// beside the sources would be empty every time: a full cold compile
 /// inside the job's wall-clock limit, and up to a gigabyte of disk per
 /// live chain. The clone's own `target/` is already warm and gitignored.
-/// Unset first because the test runner may itself have been started with
-/// a `CARGO_TARGET_DIR`, which the harness deliberately passes through.
+/// A `CARGO_TARGET_DIR` the daemon was started with (the operator's own,
+/// holding builds of their other projects) is neither passed on nor
+/// shown.
 #[test]
 fn a_worker_builds_into_its_clones_shared_cargo_target() {
     let fx = Fixture::new("cargo-target");
-    let _unset = fx.bins.unset_env("CARGO_TARGET_DIR");
+    let own = TempDir::hidden("cargo-target-own");
+    std::fs::write(own.join("other-project"), "build\n").unwrap();
+    let _own = fx.bins.env("CARGO_TARGET_DIR", own.path());
     let seen = fx.ws.tree.join("cargo-target-dir");
     fx.bins.script(
         "omp",
         &format!(
-            "printf '%s' \"$CARGO_TARGET_DIR\" > '{seen}'\n{ledger}exit 0",
+            "printf '%s' \"$CARGO_TARGET_DIR\" > '{seen}'\n\
+             test -e '{own}/other-project' && printf ' own' >> '{seen}'\n{ledger}exit 0",
             seen = seen.display(),
+            own = own.path().display(),
             ledger = ledger_sh(&[(1000, 200, 50)])
         ),
     );

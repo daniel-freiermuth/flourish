@@ -44,7 +44,7 @@ const LAST_TEST_GAP_AT: i64 = 1000;
 async fn fixture(label: &str, url: &str, cloned: bool) -> (TempDir, Store, Config) {
     let dir = TempDir::new(label);
     let (path, pool) = support::fresh_pool(&dir, "net").await;
-    let clone = dir.path().join("repo-1");
+    let clone = dir.subdir("repos").join("repo-1");
     if cloned {
         let repo = GitRepo::with_branch(&dir, "feature");
         std::fs::rename(&repo.work, &clone).unwrap();
@@ -77,7 +77,7 @@ async fn fixture(label: &str, url: &str, cloned: bool) -> (TempDir, Store, Confi
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     cfg.min_free_disk_bytes = 0;
     // The shared test config has it off; these tests are about it.
     cfg.network_gate = true;
@@ -285,7 +285,7 @@ async fn reachable_hosts_let_the_candidate_run() {
 async fn add_beta(dir: &TempDir, store: &Store, url: &str) -> TempDir {
     let remote = TempDir::new("net-beta-origin");
     let repo = GitRepo::with_branch(&remote, "feature");
-    let clone = dir.path().join("repo-2");
+    let clone = dir.subdir("repos").join("repo-2");
     std::fs::rename(&repo.work, &clone).unwrap();
     let origin = repo.origin.to_string_lossy().to_string();
     support::git(&clone, &["remote", "set-url", "origin", url]);

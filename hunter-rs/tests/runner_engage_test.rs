@@ -267,6 +267,9 @@ async fn fixture(label: &str) -> Fixture {
         .unwrap();
     let repo_dir = hunter::store::Store::repo_dir(&repos_root, rid);
     std::fs::rename(&repo.work, &repo_dir).unwrap();
+    support::record_origin(&repo_dir, REPO_URL);
+    // The row names a checkout elsewhere, which hunter never looks at.
+    support::point_row_elsewhere(&db, rid, &repo_dir).await;
     // No test reaches a forge. A push or `ls-remote` to the repo's URL that
     // a test does not route ([`push_to`]) lands on a path that does not
     // exist, failing at once and offline, as a forge that does not answer
@@ -324,7 +327,7 @@ async fn fixture(label: &str) -> Fixture {
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     Fixture {
         _dir: dir,
         db,
@@ -419,6 +422,7 @@ async fn successful_close_records_the_withdrawal() {
         suppressed.is_empty(),
         "a withdrawn finding must not feed the suppression corpus: {suppressed:?}"
     );
+    support::assert_repo_elsewhere_untouched(&f.store, after.repo_id);
 }
 
 /// A withdrawal files no follow-ups: the harvest of the closed PR owns
@@ -1280,7 +1284,7 @@ async fn a_clone_of_a_different_repository_is_refused() {
     let playbooks = dir.subdir("playbooks");
     std::fs::write(playbooks.join("hunt.md"), "hunt {{WORKTREE}}\n").unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     // Never reached: the sync refuses before any worker is spawned, which
     // is itself part of the contract.
     let backend = ScriptedBackend::writing("findings.json", "[]");
@@ -1350,7 +1354,7 @@ async fn an_insteadof_rewrite_of_the_origin_is_not_refused() {
     )
     .unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     let backend = ScriptedBackend::writing("findings.json", "[]");
     let summary = hunter::scheduler::run_hunt(
         &support::scope(&store),
@@ -1403,7 +1407,7 @@ async fn a_hunt_refused_because_its_repo_was_deleted_names_what_it_skipped() {
     let playbooks = dir.subdir("playbooks");
     std::fs::write(playbooks.join("hunt.md"), "hunt {{WORKTREE}}\n").unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     // Never reached: the job row is refused before any worker is spawned.
     let backend = ScriptedBackend::writing("findings.json", "[]");
     let summary = hunter::scheduler::run_hunt(
@@ -5130,11 +5134,13 @@ async fn a_failed_pr_view_counts_only_while_the_forge_is_reachable() {
     for counted in [false, true] {
         let mut f = fixture("engage-view-offline").await;
         let pool = support::open_pool(&f.db).await;
+        let url = format!("https://{host}/acme/widget");
         sqlx::query("UPDATE repos SET url = ?1")
-            .bind(format!("https://{host}/acme/widget"))
+            .bind(&url)
             .execute(&pool)
             .await
             .unwrap();
+        support::record_origin(&f.store.clone_dir(1), &url);
         f.cfg.network_gate = true;
         let down: &[&str] = if counted { &[] } else { &[host] };
         let never = ScriptedBackend::new(|_| panic!("no worker without the PR")).offline(down);
@@ -5176,12 +5182,14 @@ async fn paused_then_served_at(
         .unwrap();
     assert_eq!(paused.outcome.as_deref(), Some("suspended"), "{paused:?}");
     let pool = support::open_pool(&f.db).await;
+    let url = format!("https://{host}/acme/widget");
     sqlx::query("UPDATE repos SET url = ?1, forge = ?2")
-        .bind(format!("https://{host}/acme/widget"))
+        .bind(&url)
         .bind(forge)
         .execute(&pool)
         .await
         .unwrap();
+    support::record_origin(&f.store.clone_dir(1), &url);
     if forge == "gitlab" {
         sqlx::query("UPDATE findings SET pr_url = ?1")
             .bind(format!("https://{host}/acme/widget/-/merge_requests/7"))
@@ -5905,4 +5913,127 @@ async fn continue_held(f: &Fixture) -> String {
     .await
     .unwrap();
     resumed.runs()[0].prompt.clone()
+}
+
+/// With `worktree.useRelativePaths` (git 2.48 and later), git writes the
+/// tree's gitfile with a relative `gitdir`: hunter still knows the tree
+/// as one of its clone's, runs git in it, and the engage pushes.
+#[tokio::test]
+async fn an_engage_works_in_a_tree_whose_gitfile_is_relative() {
+    let f = fixture("engage-relative-gitdir").await;
+    let bins = FakeBins::acquire("engage-relative-gitdir");
+    bins.ok("gh", PR_VIEW_JSON);
+    let origin = push_to(&f, None).await;
+    let clone = f.store.clone_dir(1);
+    git(&clone, &["config", "worktree.useRelativePaths", "true"]);
+    let gitfile = Arc::new(OnceLock::new());
+    let slot = Arc::clone(&gitfile);
+    let (backend, _seen) = recording(move |cwd| {
+        let _ = slot.set(std::fs::read_to_string(cwd.join(".git")).unwrap_or_default());
+        commit_in(cwd);
+    });
+
+    let summary = f.run(&backend).await.unwrap();
+
+    assert_eq!(summary.outcome.as_deref(), Some("engaged"), "{summary:?}");
+    let gitfile = gitfile.get().expect("the worker ran");
+    assert!(
+        gitfile.starts_with("gitdir: ../"),
+        "the tree's gitfile is relative: {gitfile}"
+    );
+    assert_eq!(
+        git(&origin, &["log", "-1", "--format=%s", BRANCH]).trim(),
+        "address review",
+    );
+}
+
+/// With no clone at all, a cold engage clones it before fetching the PR
+/// head, and runs.
+#[tokio::test]
+async fn an_engage_with_no_clone_clones_it_and_runs() {
+    let f = fixture("engage-no-clone").await;
+    let bins = FakeBins::acquire("engage-no-clone");
+    bins.ok("gh", PR_VIEW_JSON);
+    let finding = f.store.get_finding(f.fid).await.unwrap().unwrap();
+    let _route = bins.remove_clone(&f.store, finding.repo_id).await;
+    let backend = ScriptedBackend::writing("WITHDRAW.md", "superseded by #9");
+
+    let summary = hunter::scheduler::run_engage(
+        &support::scope(&f.store),
+        f.store.test_lane(),
+        &f.cfg,
+        Attempt::Cold(&finding),
+        &backend,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(summary.outcome.as_deref(), Some("withdrawn"), "{summary:?}");
+    support::assert_cloned(&f.store, finding.repo_id);
+    support::assert_repo_elsewhere_untouched(&f.store, finding.repo_id);
+}
+
+/// N cycles make progress past an engage whose repo's clone cannot be
+/// made ([`support::assert_progress`]).
+#[tokio::test]
+async fn an_engage_whose_clone_keeps_failing_does_not_starve_another_repo() {
+    let f = fixture("engage-stuck").await;
+    let bins = FakeBins::acquire("engage-stuck");
+    bins.ok("gh", PR_VIEW_JSON);
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    let broken = bins.break_clone(&f.store, rid).await;
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
+/// N cycles make progress past an engage whose repo's clone is another
+/// repository's ([`support::assert_progress`]).
+#[tokio::test]
+async fn an_engage_whose_clone_is_another_repositorys_does_not_starve_another_repo() {
+    let f = fixture("engage-foreign").await;
+    let bins = FakeBins::acquire("engage-foreign");
+    bins.ok("gh", PR_VIEW_JSON);
+    let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+    let broken = support::misplace_clone(&f.store, rid);
+    let good = support::add_good_repo(&f.store, &f.cfg).await;
+
+    support::assert_progress(
+        &f.store,
+        &f.cfg,
+        &ScriptedBackend::noop(),
+        &bins,
+        broken,
+        good,
+    )
+    .await;
+}
+
+/// An engage whose failures are counted nowhere (the write is refused), its
+/// worker's or its runner's error, is passed over by the job lane after the
+/// fourth, and another repo's work runs
+/// ([`support::assert_loop_passed_over`]).
+#[tokio::test]
+async fn an_engage_that_counts_nothing_is_passed_over() {
+    let bins = support::FakeBins::acquire("engage-loop");
+    for errs in [false, true] {
+        bins.ok("gh", PR_VIEW_JSON);
+        let f = fixture("engage-loop").await;
+        let rid = f.store.get_finding(f.fid).await.unwrap().unwrap().repo_id;
+        let other = support::add_good_repo(&f.store, &f.cfg).await;
+        support::refuse_counts(&f.db, rid).await;
+        let stuck = hunter::store::JobPlace::Finding(f.fid);
+        let backend = support::failing_worker(errs);
+
+        support::assert_loop_passed_over(&f.store, &f.cfg, &backend, stuck, other).await;
+    }
+    drop(bins);
 }

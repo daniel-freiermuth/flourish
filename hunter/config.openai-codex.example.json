@@ -9,5 +9,6 @@
   "serve": { "port": 8377 },
   "feedback": { "bots": [] },
   "models": { "default": "gpt-5.6-sol", "smol": "gpt-5.6-luna", "hunt": null, "fix": null },
-  "backend": { "type": "omp-scavenge", "llmProvider": "openai-codex" }
+  "backend": { "type": "omp-scavenge", "llmProvider": "openai-codex" },
+  "sandbox": { "extraPaths": ["~/.local/share/uv"] }
 }

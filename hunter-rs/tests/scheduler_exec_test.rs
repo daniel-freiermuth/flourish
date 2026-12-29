@@ -576,7 +576,7 @@ async fn a_settled_claim_is_not_released_again_under_a_later_claim() {
     seed_findings(&pool).await;
     let store = rw_store(&path).await;
     let jobs = support::jobs(&store);
-    let work_root = dir.subdir("work_root");
+    let work_root = dir.path().to_owned();
     drop(support::scope(&store).claim_fix(2).await.unwrap().unwrap());
     let released = jobs.settle_unsettled(&work_root).await.unwrap();
     assert_eq!(released.requeued, 1);
@@ -738,7 +738,7 @@ async fn a_settled_claim_spares_a_finding_a_running_job_works_on() {
         .unwrap()
         .job;
     let jobs = support::jobs(&store);
-    let work_root = dir.subdir("work_root");
+    let work_root = dir.path().to_owned();
 
     let spared = jobs.settle_unsettled(&work_root).await.unwrap();
 
@@ -1109,7 +1109,7 @@ async fn reconcile_suspends_an_orphan_that_did_work_and_kills_one_that_did_not()
     let (dir, path, pool) = fresh_db().await;
     seed_repo(&pool).await;
     let prior = rw_store(&path).await;
-    let work_root = dir.subdir("work_root");
+    let work_root = dir.path().to_owned();
     let mut ids = Vec::new();
     // Two kinds: one repo runs one job per kind at a time.
     for kind in [
@@ -1185,7 +1185,7 @@ async fn reconcile_counts_only_the_orphans_own_work_in_a_handed_off_transcript()
         .await
         .unwrap();
         let store = rw_store(&path).await;
-        let work_root = dir.subdir("work_root");
+        let work_root = dir.path().to_owned();
         let session = work_root.join("jobs").join("10").join("session");
         std::fs::create_dir_all(&session).unwrap();
         let lines = vec![CALL_1600; 1 + extra_calls].join("\n") + "\n";
@@ -1229,7 +1229,7 @@ async fn reconcile_settles_a_fix_orphan_whose_step_record_is_not_json() {
         .await
         .unwrap();
         let store = rw_store(&path).await;
-        let work_root = dir.subdir("work_root");
+        let work_root = dir.path().to_owned();
         let session = work_root.join("jobs").join("10").join("session");
         std::fs::create_dir_all(&session).unwrap();
         if calls > 0 {
@@ -1275,7 +1275,7 @@ async fn reconcile_meters_a_reviewed_fix_chain_across_its_review_sessions() {
         .await
         .unwrap();
         let store = rw_store(&path).await;
-        let work_root = dir.subdir("work_root");
+        let work_root = dir.path().to_owned();
         let root = work_root.join("jobs").join("10");
         let session = root.join("session");
         std::fs::create_dir_all(&session).unwrap();
@@ -1404,7 +1404,7 @@ async fn repo_with_an_undecodable_finding(
     }
     let row = store.get_repo_by_id(rid).await.unwrap().unwrap();
     let mut cfg = support::load_config(dir.path());
-    cfg.work_root = dir.subdir("work_root");
+    cfg.work_root = dir.path().to_owned();
     (path, store, row, cfg)
 }
 

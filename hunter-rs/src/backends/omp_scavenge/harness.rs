@@ -207,57 +207,59 @@ pub fn ctx_at_suspension(session_file: &Path) -> Option<i64> {
 /// directory that cannot be listed is an error: a partial sum would read
 /// as spend that never happened being free.
 pub fn ledger_dir_usage(run_dir: &Path) -> anyhow::Result<Option<(PathBuf, i64, i64)>> {
-    let entries = match fs::read_dir(run_dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(e).with_context(|| format!("listing {}", run_dir.display()));
+    let (mut session, mut tokens, mut calls) = (None, 0, 0);
+    // A list, not recursion: a worker writes these directories, and may
+    // nest them as deep as a path goes.
+    let mut dirs = vec![run_dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("listing {}", dir.display()));
+            }
+        };
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+            let p = entry.path();
+            // `DirEntry::file_type` does not follow symlinks, so a link
+            // cannot send the walk outside the run directory or around a
+            // cycle.
+            let is_dir = entry
+                .file_type()
+                .with_context(|| format!("listing {}", dir.display()))?
+                .is_dir();
+            if is_dir {
+                subdirs.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                files.push(p);
+            }
         }
-    };
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut subdirs: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.with_context(|| format!("listing {}", run_dir.display()))?;
-        let p = entry.path();
-        // `DirEntry::file_type` does not follow symlinks, so a link cannot
-        // send the walk outside the run directory or around a cycle.
-        let is_dir = entry
-            .file_type()
-            .with_context(|| format!("listing {}", run_dir.display()))?
-            .is_dir();
-        if is_dir {
-            subdirs.push(p);
-        } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            files.push(p);
-        }
-    }
-    if files.is_empty() {
-        return Ok(None);
-    }
-    // omp names sessions by creation instant, so sorting by name puts the
-    // run's first — the one worth recording as `session_file`.
-    files.sort();
-    let (mut tokens, mut calls) = (0, 0);
-    for f in &files {
-        let (t, c) = ledger_usage(f)?;
-        tokens += t;
-        calls += c;
-    }
-    // Nested transcripts are subagents' spend: summed, but never the
-    // `session_file`. A directory is walked only when the transcript it
-    // belongs to sits next to it.
-    for d in subdirs {
-        let mut transcript = d.as_os_str().to_owned();
-        transcript.push(".jsonl");
-        if files.binary_search(&PathBuf::from(transcript)).is_err() {
-            continue;
-        }
-        if let Some((_, t, c)) = ledger_dir_usage(&d)? {
+        // omp names sessions by creation instant, so sorting by name puts
+        // the run's first — the one worth recording as `session_file`.
+        files.sort();
+        for f in &files {
+            let (t, c) = ledger_usage(f)?;
             tokens += t;
             calls += c;
         }
+        // Nested transcripts are subagents' spend: summed, but never the
+        // `session_file`. A directory is walked only when the transcript it
+        // belongs to sits next to it.
+        dirs.extend(subdirs.into_iter().filter(|d| {
+            let mut transcript = d.as_os_str().to_owned();
+            transcript.push(".jsonl");
+            files.binary_search(&PathBuf::from(transcript)).is_ok()
+        }));
+        // The first directory listed is the run's own: with no ledger in
+        // it, nothing else is walked.
+        if session.is_none() {
+            session = files.into_iter().next();
+        }
     }
-    Ok(Some((files.swap_remove(0), tokens, calls)))
+    Ok(session.map(|file| (file, tokens, calls)))
 }
 
 // ---------------------------------------------------------------------------
@@ -372,8 +374,11 @@ pub struct WorkerAuth<'a> {
 /// no token bound — the ramp found no ceiling to impose — and `max_wall_s`
 /// is then the only thing that stops a worker that will not stop itself.
 ///
-/// `ws` is the chain's workspace: the worker runs in `ws.tree` and omp
-/// writes its transcript into `ws.session`, which the harness meters.
+/// `ws` is the chain's workspace: the worker runs in `ws.tree`, in its
+/// sandbox (`crate::sandbox`), which shows it the workspace and
+/// `ws.outputs`, and omp writes its transcript into `ws.session`, which
+/// the harness meters. A sandbox that cannot be prepared fails the run
+/// as a spawn error does (exit 127, nothing started).
 ///
 /// `resume_from` is the session file of an earlier attempt to continue,
 /// inside `ws.session`. `None` starts cold in that (empty) directory.
@@ -503,14 +508,56 @@ pub fn run_worker(
         };
     }
 
-    // Build command: [omp_bin, "-p", prompt] + optional flags
-    let mut cmd = crate::child::command(&cfg.omp_bin);
-    // A daemon killed outright stops the spender at least: omp gets
-    // SIGTERM. This thread spawns it and returns only after waiting for
-    // it (every way out of the loop below ends with `kill_tree` or the
-    // wait after it; an unwind drops the running `Child`, which kills
-    // it), so the signal never comes mid-run. What omp started stays in
-    // its cgroup for the operator (or systemd) to end.
+    // Every chain builds in a fresh tree, so a tree-local `target/` would
+    // start every chain with a full cold compile inside its wall-clock
+    // limit, and cost up to a gigabyte of disk per live chain. Point cargo
+    // at the clone's own warm `target/` instead (`Workspace::build_cache`).
+    // It grows with every build of every chain; the sweep clears it, with
+    // the clone's other untracked files, once they pass `repoCacheCapGiB`
+    // (`workspace::sweep` step f).
+    // Set for every repo: an unused variable costs a non-Rust worker
+    // nothing, and detecting the language would be a second guess at what
+    // the worker will build. Always the clone's: a `CARGO_TARGET_DIR` the
+    // operator exported for the daemon is neither passed on (it is not in
+    // the allowlist below) nor shown, as it holds builds of their other
+    // projects.
+    let build_cache = ws.build_cache();
+    // The worker runs in its sandbox (`crate::sandbox`), which this keeps
+    // prepared -- its home layer claimed, its outputs staged -- until the
+    // run is over: declared before the worker, so dropped after it.
+    let sandbox = match crate::sandbox::Sandbox::for_worker(
+        &cfg.work_root,
+        &cfg.private_paths(),
+        ws,
+        &build_cache,
+        &cfg.sandbox_extra_paths,
+        &cfg.omp_bin,
+    )
+    .and_then(|sandbox| sandbox.command().map(|cmd| (sandbox, cmd)))
+    {
+        Ok(made) => made,
+        Err(e) => {
+            return RunResult {
+                exit_code: Some(127),
+                killed_reason: None,
+                tokens_new: 0,
+                calls: 0,
+                session_file: None,
+                // No worker ran, as for the other failures before the spawn.
+                duration_s: 0.0,
+                stdout_tail: format!("spawn error: {e}"),
+                usage_delta: None,
+            };
+        }
+    };
+    let (_sandbox, mut cmd) = sandbox;
+    // A daemon killed outright stops the spender at least: bwrap, and
+    // with it omp, gets SIGKILL. This thread spawns it and returns only
+    // after waiting for it (every way out of the loop below ends with
+    // `kill_tree` or the wait after it; an unwind drops the running
+    // `Child`, which kills it), so the signal never comes mid-run. What
+    // omp started stays in its cgroup for the operator (or systemd) to
+    // end.
     cmd.die_with_spawner();
     cmd.arg("-p").arg(prompt);
     cmd.arg(format!("--session-dir={}", run_dir.display()));
@@ -552,48 +599,26 @@ pub fn run_worker(
         cmd.arg("--api-key").arg(auth.api_key);
     }
 
-    // Build a minimal env so the worker doesn't inherit the full daemon env
-    // (especially ANTHROPIC_ API keys/tokens). The gateway's endpoint is
-    // the one provider variable a worker gets, and only through `auth`.
-    let allowlist: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "LANG",
-        "LC_ALL",
-        "TERM",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "SSH_AUTH_SOCK",
-    ];
-    let allowed_prefixes: &[&str] = &["OMP_", "XDG_"];
+    // Build a minimal env: the allowlist below and hunter's own variables,
+    // nothing else of the daemon's. In particular no `OMP_*`: the
+    // daemon's `OMP_AUTH_BROKER_URL`/`_TOKEN` would make the worker's omp
+    // a client of the operator's broker, whose snapshot holds every login
+    // -- around the run's gateway token -- and the provider keys
+    // (`ANTHROPIC_*`, ...) the same. The gateway's endpoint is the one
+    // provider variable a worker gets, and only through `auth`. `HOME`
+    // and the temporary directory are the sandbox's, set inside it; there
+    // is no ssh agent and no runtime directory to name.
+    let allowlist: &[&str] = &["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM"];
     cmd.env_clear();
     for (k, v) in std::env::vars() {
-        if allowlist.contains(&k.as_str()) || allowed_prefixes.iter().any(|p| k.starts_with(p)) {
+        if allowlist.contains(&k.as_str()) {
             cmd.env(&k, &v);
         }
     }
     if let Some(auth) = auth {
         cmd.env(auth.base_url_env, &auth.base_url);
     }
-    // Every chain builds in a fresh tree, so a tree-local `target/` would
-    // start every chain with a full cold compile inside its wall-clock
-    // limit, and cost up to a gigabyte of disk per live chain. Point cargo
-    // at the clone's own warm `target/` instead (`Workspace::build_cache`).
-    // It grows with every build of every chain; the sweep clears it, with
-    // the clone's other untracked files, once they pass `repoCacheCapGiB`
-    // (`workspace::sweep` step f).
-    // Set for every repo: an unused variable costs a non-Rust worker
-    // nothing, and detecting the language would be a second guess at what
-    // the worker will build. An operator who exported their own for the
-    // daemon keeps it — it is not in the allowlist above, so it is passed
-    // through here rather than inherited.
-    match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(own) => cmd.env("CARGO_TARGET_DIR", own),
-        None => cmd.env("CARGO_TARGET_DIR", ws.build_cache()),
-    };
+    cmd.env("CARGO_TARGET_DIR", &build_cache);
     // Explicitly null, never inherited: omp reads a piped stdin as extra
     // prompt text and blocks on EOF before it initialises the session --
     // "Reading prompt from piped stdin (waiting for EOF)". A worker that
@@ -671,10 +696,11 @@ pub fn run_worker(
         }
         if exited {
             // End the tree even though the worker left of its own
-            // accord. `exited` is about omp itself: what it left may
-            // still run in its cgroup, and gets its SIGTERM and grace
-            // now; it holds the inherited stdout and stderr the joins
-            // below read to EOF. No-op when the cgroup is already empty,
+            // accord. `exited` is about omp itself: what it left died with
+            // its sandbox's PID namespace (`crate::sandbox`), but the
+            // cgroup is still ended, as for every child, so nothing that
+            // could hold the inherited stdout and stderr the joins below
+            // read to EOF is left. No-op when the cgroup is already empty,
             // which is the norm.
             proc.kill_tree();
             break;

@@ -41,9 +41,9 @@ use std::ops::ControlFlow;
 
 use super::review::{Judged, parse_review, parse_verdicts, tree_state};
 use super::{
-    BudgetDecision, CycleSummary, Fetcher, WorkOf, budget_gate, close_workspace, fetch_held,
-    held_unstarted, job_refused, log_write_failure, offline_denial, open_workspace, record_job,
-    runner_failed, unreachable_now,
+    BudgetDecision, CycleSummary, Fetcher, WorkOf, budget_gate, clone_gate, close_workspace,
+    fetch_held, held_unstarted, job_refused, log_write_failure, offline_denial, open_workspace,
+    record_job, runner_failed, unreachable_now,
 };
 use crate::backend::{Backend, JobClass};
 use crate::clones::{Lane, Unheld};
@@ -232,17 +232,14 @@ pub(super) async fn run_pr_review(
         )));
     }
 
-    // The permit only now, after every forge read.
+    // The permit only now, after every forge read. A repo no job has
+    // cloned yet (one added disabled, whose scans never ran) is cloned
+    // first; one that cannot be cloned, or whose clone is another
+    // repository's, is the repo's ([`clone_gate`]).
     let permit = lane.lock_clone(repo.id).await?;
-    // A repo no job has cloned yet (one added disabled, whose scans never
-    // ran) is cloned first, as a scan's sync would: the fetch below needs
-    // a clone to fetch into.
-    if !permit.clone_dir().exists()
-        && let Err(failure) = super::sync_repo(store, &permit, Fetcher::Job).await?
-    {
-        drop(permit);
-        let ctx = (cfg, backend, &repo);
-        return prefetch_failed(store, ctx, &review, "clone", &failure.detail).await;
+    let kind = (PrJobKind::Review.into(), None);
+    if let Some(stopped) = clone_gate(store, (cfg, backend), (&permit, &repo), kind).await? {
+        return Ok(stopped);
     }
     let refspec = fg.pr_head_refspec(n);
     let base_ref = if pr.base_ref.is_empty() {
@@ -370,7 +367,7 @@ pub(super) async fn run_pr_review(
     let job = created.job.id();
     let (ws, _pinned, running) = match open_workspace(
         store,
-        cfg,
+        (cfg, backend),
         (permit, &repo),
         created,
         None,
@@ -382,6 +379,8 @@ pub(super) async fn run_pr_review(
     .await?
     {
         Ok(opened) => opened,
+        // The repo is stopped, counted on its `sync` (`stop_repo`).
+        Err(failed) if failed.skipped.is_some() => return Ok(failed),
         Err(mut failed) => {
             let why = failed.failure.clone().unwrap_or_default();
             let on_hold = count_failure(store, &review, Some(job), (&base, &head), &why).await;
@@ -423,7 +422,7 @@ pub(super) async fn run_pr_review(
             );
             close_workspace(lane, ws).await;
             count_failure(store, &review, Some(job), (&base, &head), &why).await;
-            return Err(e);
+            return Err(super::counted(e));
         }
     };
     let before = tree_state(&ws.tree).await;
@@ -440,7 +439,7 @@ pub(super) async fn run_pr_review(
         Err(e) => {
             let denied = runner_failed(store, (cfg, backend, &repo.url), (work, running), &e).await;
             close_workspace(lane, ws).await;
-            return denied.ok_or(e);
+            return denied.ok_or_else(|| super::counted(e));
         }
     };
     let after = tree_state(&ws.tree).await;
@@ -832,12 +831,30 @@ async fn prefetch_failed(
         return Ok(offline_denial(store, KIND, None, None, host).await);
     }
     let why = format!("{what} failed: {e}");
-    // No job ran, so no range was resolved: the round names what the
-    // review knew.
+    count_unranged(store, review, &why).await;
+    let err = anyhow::anyhow!("pr_review {} #{}: {why}", repo.name, review.pr_number);
+    Err(super::counted(err))
+}
+
+/// [`count_failure`] for a round no job of which resolved a range: it
+/// names what the review knew.
+async fn count_unranged(store: &JobStore, review: &PrReviewRow, why: &str) {
     let head = review.head_sha.as_deref().unwrap_or_default();
     let base = review.last_reviewed_sha.as_deref().unwrap_or_default();
-    count_failure(store, review, None, (base, head), &why).await;
-    anyhow::bail!("pr_review {} #{}: {why}", repo.name, review.pr_number)
+    count_failure(store, review, None, (base, head), why).await;
+}
+
+/// Count an error the round of review `id` returned without counting it (a
+/// store read or write that failed) as a failed round, `why` naming it:
+/// uncounted, the review would stay due and be picked again every cycle.
+/// Nothing for a review that is gone or cannot be read, nor where the
+/// count itself fails: the job lane's `LoopGuard` is what is left then.
+pub(super) async fn count_cycle_error(store: &JobStore, id: i64, why: &str) {
+    match store.get_pr_review(id).await {
+        Ok(Some(review)) => count_unranged(store, &review, why).await,
+        Ok(None) => {}
+        Err(e) => tracing::warn!("PR review {id}: {why}, not counted: {e}"),
+    }
 }
 
 /// Record a failed round of `review` and log it; true when the review is
